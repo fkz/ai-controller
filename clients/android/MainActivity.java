@@ -6,6 +6,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.view.WindowInsets;
 import android.webkit.*;
+import android.widget.FrameLayout;
 import java.io.*;
 import java.net.*;
 import java.util.concurrent.*;
@@ -21,15 +22,22 @@ public class MainActivity extends Activity {
         super.onCreate(bundle);
         ui = new WebView(this);
         ui.setBackgroundColor(0xff14171c);
-        ui.setOnApplyWindowInsetsListener((view, insets) -> {
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
+        // WebView padding doesn't reliably move the HTML viewport. Resize the
+        // entire WebView, including fixed elements like the project drawer.
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xff14171c);
+        root.addView(ui, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
                 android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars()
                     | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
                 view.setPadding(edges.left, edges.top, edges.right, edges.bottom);
-            }
-            return insets;
-        });
-        setContentView(ui);
+                return WindowInsets.CONSUMED;
+            });
+        }
+        setContentView(root);
+        root.requestApplyInsets();
         ui.getSettings().setJavaScriptEnabled(true);
         ui.getSettings().setAllowFileAccess(false);
         ui.getSettings().setAllowContentAccess(false);
