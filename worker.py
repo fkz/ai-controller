@@ -179,9 +179,11 @@ def connect(p, access=None):
         script = """
         set -eu
         umask 077
-        trap 'rm -f -- "$CODEX_HOME/auth.json"' EXIT
+        auth=$(mktemp "$CODEX_HOME/auth.json.XXXXXXXX")
+        trap 'rm -f -- "$auth" "$CODEX_HOME/auth.json"' EXIT
         IFS= read -r credential
-        printf '%s\\n' "$credential" | /usr/local/bin/codex login --with-access-token >/dev/null 2>&1
+        printf '%s\\n' "$credential" > "$auth"
+        mv -Tf -- "$auth" "$CODEX_HOME/auth.json"
         unset credential
         /usr/local/bin/codex-acp
         """

@@ -1,6 +1,7 @@
 """One private Codex home per controller. Never expose the auth cache via HTTP."""
 
 import contextlib
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -17,14 +18,18 @@ def home():
     return worker.STATE / "codex-login"
 
 
-def cached():
+def cached_tokens():
     try:
         record = json.loads((home() / "auth.json").read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        return None
+        return {}
     if record.get("auth_mode") != "chatgpt":
-        return None
-    return (record.get("tokens") or {}).get("access_token")
+        return {}
+    return record.get("tokens") or {}
+
+
+def cached():
+    return cached_tokens().get("access_token")
 
 
 class LoginRequired(Exception):
@@ -174,11 +179,28 @@ def access():
                 result = rpc(proc, 2, "account/read", {"refreshToken": True})
                 if (result.get("account") or {}).get("type") != "chatgpt":
                     raise LoginRequired("ChatGPT login required")
-            token = cached()
+            tokens = cached_tokens()
+            token = tokens.get("access_token")
+            account_id = tokens.get("account_id")
+            if not account_id:
+                raise LoginRequired("ChatGPT account missing")
             if not token or "\n" in token or "\r" in token:
                 raise LoginRequired("ChatGPT login required")
         except Exception:
             failure = True
             raise LoginRequired("Check ChatGPT login") from None
         failure = False
-        return token
+        # External ChatGPT auth uses the access JWT for its account claims.
+        # Never forward the managed ID token or refresh token.
+        return json.dumps(
+            {
+                "auth_mode": "chatgptAuthTokens",
+                "tokens": {
+                    "access_token": token,
+                    "account_id": account_id,
+                    "id_token": token,
+                    "refresh_token": "",
+                },
+                "last_refresh": datetime.now(timezone.utc).isoformat(),
+            }
+        )

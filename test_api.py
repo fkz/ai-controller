@@ -120,7 +120,12 @@ class Lifecycle(unittest.TestCase):
             json.dumps(
                 {
                     "auth_mode": "chatgpt",
-                    "tokens": {"access_token": "access", "refresh_token": "private"},
+                    "tokens": {
+                        "access_token": "access",
+                        "refresh_token": "private",
+                        "account_id": "acct",
+                        "id_token": "personal",
+                    },
                 }
             )
         )
@@ -128,7 +133,14 @@ class Lifecycle(unittest.TestCase):
         with patch.object(account, "server"), patch.object(
             account, "rpc", return_value={"account": {"type": "chatgpt"}}
         ):
-            self.assertEqual(account.access(), "access")
+            credential = account.access()
+            auth = json.loads(credential)
+            self.assertEqual(auth["auth_mode"], "chatgptAuthTokens")
+            self.assertEqual(auth["tokens"]["access_token"], "access")
+            self.assertEqual(auth["tokens"]["account_id"], "acct")
+            self.assertNotIn("private", credential)
+            self.assertNotIn("personal", credential)
+            self.assertNotIn("\n", credential)
 
     def test_subscription_login(self):
         with patch.object(api, "start"), patch.object(
