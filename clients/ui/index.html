@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>AI Controller</title>
+<link rel="stylesheet" href="style.css">
+<body>
+<aside>
+  <div class="brand"><b class="logo">›_</b> AI Controller</div>
+  <button id="newProject" class="primary">＋ Neues Projekt</button>
+  <small>PROJEKTE</small>
+  <nav id="list"></nav>
+  <button id="settings">⚙ &nbsp; Verbindung</button>
+</aside>
+<main>
+<header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><span id="status"></span><button id="toggle" hidden></button></header>
+<section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><span id="auth"></span></section>
+<div id="warning" hidden></div>
+<div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
+<div id="feed"></div>
+<form id="composer" hidden><div class="box"><textarea id="prompt" rows="2" placeholder="Aufgabe für Codex …" aria-label="Nachricht"></textarea><button class="primary" id="send" aria-label="Senden">↑</button></div><div id="hint"></div></form>
+</main>
+<dialog id="connection"><form id="connect">
+<div class="brand"><b class="logo">›_</b> AI Controller</div>
+<h1>Controller verbinden</h1>
+<p>Verbinde dich mit deinem Server, um Projekte zu öffnen und mit Codex zu arbeiten.</p>
+<label>Serveradresse<input type="url" required id="address" placeholder="https://controller.example.org" autocomplete="off"></label>
+<label>Controller-Token<input type="password" id="token" required autocomplete="off" placeholder="Token aus .state/api-token"></label>
+<p>Der Token bleibt nur für diese App-Sitzung im Speicher. Die Anmeldung bei ChatGPT erfolgt separat.</p>
+<div id="problem" role="alert"></div>
+<footer><button id="cancel" type="button" hidden>Zurück</button><button class="primary" id="join">Verbinden →</button></footer>
+</form></dialog>
+<dialog id="create"><form id="projectForm"><h1>Neues Projekt</h1>
+<label>Projektname<input id="name" required maxlength="128" placeholder="Meine Webseite"></label>
+<label>Codex-Zugang<select id="method"><option value="chatgpt">ChatGPT-Abo</option><option value="api-key">API-Key · nach Verbrauch</option></select></label>
+<p>Beim ersten Prompt startet eine kostenpflichtige VM. Bei jeder neuen VM ist eine erneute ChatGPT-Anmeldung nötig.</p>
+<footer><button id="back" type="button">Abbrechen</button><button class="primary">Anlegen</button></footer></form></dialog>
+<script src="app.js"></script>
+</body></html>

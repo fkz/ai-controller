@@ -1,0 +1,48 @@
+const {app,BrowserWindow,dialog,ipcMain,shell}=require('electron')
+const path=require('node:path')
+const {pipeline}=require('node:stream/promises')
+const fs=require('node:fs')
+const http=require('node:http'),https=require('node:https')
+function request({url,token,body,path:route,download}){
+  const base=new URL(url)
+  if((base.protocol!=='https:'&&!(base.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(base.hostname)))
+     ||base.origin!==url||!/^\/projects(\/|$)/.test(route))throw Error('HTTPS oder lokales HTTP verwenden')
+  return new Promise((resolve,reject)=>{
+    const client=base.protocol==='https:'?https:http
+    const req=client.request(url+route,{method:body?'POST':'GET',headers:{
+      Authorization:'Bearer '+token,'Content-Type':'application/json'}},res=>{
+      async function consume(){
+        if(res.statusCode===200&&download){
+          const {filePath}=await dialog.showSaveDialog({defaultPath:path.basename(download)})
+          if(!filePath){res.destroy();return}
+          await pipeline(res,fs.createWriteStream(filePath))
+          return
+        }
+        let text=''
+        res.setEncoding('utf8')
+        for await(const part of res)text+=part
+        if(res.statusCode===401)throw Error('Controller-Token ungültig')
+        if(res.statusCode>=300)throw Error('HTTP '+res.statusCode+' '+(JSON.parse(text).error||''))
+        return JSON.parse(text)
+      }
+      consume().then(resolve,reject)
+    })
+    req.setTimeout(3600000,()=>req.destroy(new Error('Zeitüberschreitung')))
+    req.on('error',reject)
+    req.end(body?JSON.stringify(body):undefined)
+  })
+}
+app.whenReady().then(()=>{
+  const win=new BrowserWindow({title:'AI Controller',width:1160,height:800,minWidth:380,minHeight:520,
+    backgroundColor:'#14171c',autoHideMenuBar:true,webPreferences:{
+      preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false}})
+  win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
+  win.webContents.on('will-navigate',e=>e.preventDefault())
+  win.webContents.session.setPermissionRequestHandler((wc,permission,done)=>done(false))
+  ipcMain.handle('controller',(e,input)=>{
+    if(e.senderFrame!==win.webContents.mainFrame)throw Error('Unbekannter Absender')
+    return input.login?shell.openExternal('https://auth.openai.com/codex/device'):request(input)
+  })
+  win.loadFile(path.join(__dirname,'../ui/index.html'))
+})
+app.on('window-all-closed',()=>app.quit())

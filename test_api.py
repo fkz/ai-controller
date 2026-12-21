@@ -106,6 +106,84 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(load["params"]["sessionId"], "first")
             self.assertEqual(len(self.call("/history")), 6)
 
+    def test_subscription_login(self):
+        p = self.call("", {"name": "demo"}, 201)
+        self.assertEqual(p["auth"], "chatgpt")
+        self.url += "/" + p["id"]
+        proc = adapter("first", "hi")
+        original = list(proc.stdout)
+
+        def lines():
+            yield original[0]
+            yield json.dumps(
+                {
+                    "method": "elicitation/create",
+                    "id": 99,
+                    "params": {
+                        "mode": "url",
+                        "url": "https://auth.openai.com/codex/device",
+                        "message": "Sign in to ChatGPT and enter this code: TEST-1234",
+                    },
+                }
+            )
+            self.assertEqual(self.call("/login"), {"code": "TEST-1234"})
+            self.assertEqual(self.call("/history"), [])
+            yield from original[1:]
+
+        proc.stdout = lines()
+        with patch.object(api, "start"), patch.object(
+            worker, "connect", return_value=proc
+        ), patch.object(worker, "secret") as secret:
+            self.call("/chat", {"prompt": "Hallo"})
+            secret.assert_not_called()
+        calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
+        self.assertEqual(calls[1]["params"]["methodId"], "chat-gpt-device-code")
+        self.assertEqual(calls[2]["result"]["action"], "accept")
+        self.assertEqual(self.call("/login"), {})
+        self.assertNotIn("TEST-1234", json.dumps(self.call("/history")))
+
+    def test_idle(self):
+        p = self.call("", {"name": "timer"}, 201)
+        pid = p["id"]
+        p = api.projects()[pid]
+        p["last_activity"] = 100
+        api.save(p, "running")
+        with patch.object(api, "IDLE_SECONDS", 1800), patch.object(
+            worker, "workspace_idle", side_effect=[60, 1801, 1900]
+        ) as age, patch.object(worker, "backup"), patch.object(
+            storage, "publish", side_effect=[ValueError(), {"files": {}}]
+        ), patch.object(
+            worker, "remove"
+        ) as remove:
+            api.sweep(1899)
+            with api.locks.setdefault(pid, threading.Lock()):
+                api.sweep(1900)
+            age.assert_not_called()
+            self.call("/" + pid + "/history")
+            api.sweep(1900)
+            self.assertEqual(api.projects()[pid]["last_activity"], 1840)
+            api.sweep(3639)
+            age.assert_called_once()
+            api.sweep(3640)
+            remove.assert_not_called()
+            self.assertTrue(api.projects()[pid]["idle_error"])
+            api.sweep(3700)
+            remove.assert_called_once()
+            self.assertEqual(api.projects()[pid]["status"], "off")
+
+    def test_api_key(self):
+        p = self.call("", {"name": "legacy", "auth": "api-key"}, 201)
+        proc = adapter("old", "test")
+        with patch.object(api, "start"), patch.object(
+            worker, "connect", return_value=proc
+        ), patch.object(worker, "secret") as secret:
+            self.call("/" + p["id"] + "/chat", {"prompt": "hello"})
+            secret.assert_called_once_with("openai")
+        self.assertEqual(
+            json.loads(proc.stdin.getvalue().splitlines()[1])["params"]["methodId"],
+            "api-key",
+        )
+
     def test_integrity(self):
         with tempfile.TemporaryDirectory() as work, patch.object(storage, "transfer"):
             (Path(work) / "state.tgz").write_bytes(b"wrong")

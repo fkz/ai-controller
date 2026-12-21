@@ -15,6 +15,16 @@ in {
       example = "u12345@u12345.your-storagebox.de";
       description = "Storage Box SSH destination (user@host).";
     };
+    idleMinutes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 30;
+      description = "Minutes without a chat turn or workspace changes before backup and deletion.";
+    };
+    apiKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional OpenAI key file for metered API projects.";
+    };
     storageKey = lib.mkOption {
       type = lib.types.str;
       default = "/var/secrets/storage-key";
@@ -34,10 +44,9 @@ in {
       UMask = "0077";
       LoadCredential = [
         "hcloud:/var/secrets/ai-hcloud"
-        "openai:/var/secrets/ai-openai"
         "storage-key:${cfg.storageKey}"
         "known-hosts:/var/secrets/ai-known-hosts"
-      ];
+      ] ++ lib.optional (cfg.apiKeyFile != null) "openai:${cfg.apiKeyFile}";
       ExecStart = "${pkgs.python3}/bin/python3 -B -u ${app}/api.py";
       Restart = "on-failure";
       PrivateTmp = true;
@@ -45,6 +54,7 @@ in {
       ProtectSystem = "strict";
       NoNewPrivileges = true;
     };
+    environment.IDLE_MINUTES = toString cfg.idleMinutes;
     environment.STORAGE_BOX = cfg.storageBox;
     environment.TMPDIR = "/var/lib/ai-controller";
   };

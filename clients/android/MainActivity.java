@@ -1,0 +1,124 @@
+package de.fkz.aicontroller;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.view.WindowInsets;
+import android.webkit.*;
+import java.io.*;
+import java.net.*;
+import java.util.concurrent.*;
+import org.json.*;
+
+public class MainActivity extends Activity {
+    private WebView ui;
+    private final ExecutorService pool = Executors.newFixedThreadPool(6);
+    private JSONObject saving;
+    private int saveId;
+
+    @Override public void onCreate(Bundle bundle) {
+        super.onCreate(bundle);
+        ui = new WebView(this);
+        ui.setBackgroundColor(0xff14171c);
+        ui.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars()
+                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(edges.left, edges.top, edges.right, edges.bottom);
+            }
+            return insets;
+        });
+        setContentView(ui);
+        ui.getSettings().setJavaScriptEnabled(true);
+        ui.getSettings().setAllowFileAccess(false);
+        ui.getSettings().setAllowContentAccess(false);
+        ui.getSettings().setBlockNetworkLoads(true);
+        ui.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) {return true;}
+        });
+        ui.addJavascriptInterface(new Bridge(), "Android");
+        ui.loadUrl("file:///android_asset/index.html");
+    }
+
+    private void finishRequest(int id, Object result, String failure) {
+        String script = "window.receive("+id+","+(result==null?"null":"JSON.parse("+JSONObject.quote(result.toString())+")")+","+
+            (failure==null ? "null" : JSONObject.quote(failure))+")";
+        runOnUiThread(() -> { if (!isDestroyed()) ui.evaluateJavascript(script, null); });
+    }
+
+    public class Bridge {
+        @JavascriptInterface public void request(int id, String json) {
+            runOnUiThread(() -> {
+                try {
+                    JSONObject msg = new JSONObject(json);
+                    if (msg.optBoolean("login")) {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://auth.openai.com/codex/device")));
+                        finishRequest(id, null, null);
+                    } else if (!msg.optString("download").isEmpty()) {
+                        if (saving!=null) throw new IOException("Speicherdialog bereits geöffnet");
+                        saving=msg;
+                        saveId=id;
+                        Intent save=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE,msg.getString("download"));
+                        startActivityForResult(save, 9);
+                    } else execute(id,msg,null);
+                } catch (Exception e) { finishRequest(id,null,e.getMessage()); }
+            });
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
+        super.onActivityResult(requestCode,resultCode,data);
+        if (requestCode==9 && saving!=null) {
+            if (resultCode==RESULT_OK && data!=null && data.getData()!=null) execute(saveId,saving,data.getData());
+            else finishRequest(saveId,null,null);
+            saving=null;
+        }
+    }
+
+    private void execute(int id,JSONObject msg,Uri target) {
+        pool.execute(() -> {
+            HttpURLConnection conn=null;
+            try {
+                URL base=new URL(msg.getString("url"));
+                String route=msg.getString("path");
+                if (!base.getProtocol().equals("https") || base.getHost().isEmpty() ||
+                    base.getUserInfo()!=null || !base.getFile().isEmpty() || base.getRef()!=null ||
+                    !route.startsWith("/projects")) throw new IOException("HTTPS-Adresse ohne Pfad angeben");
+                conn=(HttpURLConnection)new URL(base,route).openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setUseCaches(false);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(3600000);
+                conn.setRequestProperty("Authorization","Bearer "+msg.getString("token"));
+                if (!msg.isNull("body")) {
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type","application/json");
+                    try (OutputStream out=conn.getOutputStream()) {
+                        out.write(msg.getJSONObject("body").toString().getBytes("UTF-8"));
+                    }
+                }
+                int status=conn.getResponseCode();
+                if (status<200 || status>=300) throw new IOException(status==401?"Controller-Token ungültig":"HTTP "+status);
+                ByteArrayOutputStream text=new ByteArrayOutputStream();
+                try(InputStream in=conn.getInputStream();
+                    OutputStream out=target==null?text:getContentResolver().openOutputStream(target,"wt")) {
+                    byte[] buf=new byte[32768];
+                    int count;
+                    while ((count=in.read(buf))!=-1) out.write(buf,0,count);
+                }
+                Object result = target==null ? new JSONTokener(text.toString("UTF-8")).nextValue() : null;
+                if(result!=null && !(result instanceof JSONObject || result instanceof JSONArray))
+                    throw new IOException("Ungültige Serverantwort");
+                finishRequest(id,result,null);
+            } catch (Exception ex) {finishRequest(id,null,ex.toString());}
+            finally { if(conn!=null)conn.disconnect(); }
+        });
+    }
+    @Override protected void onDestroy() {
+        pool.shutdownNow();
+        ui.destroy();
+        super.onDestroy();
+    }
+}

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -20,7 +21,12 @@ import uuid
 import storage
 import worker
 
+IDLE_SECONDS = int(os.getenv("IDLE_MINUTES", "30")) * 60
+if IDLE_SECONDS < 60:
+    raise ValueError("IDLE_MINUTES must be positive")
 locks = {}
+# Login challenges must never enter the event log, snapshots, or SQLite.
+logins = {}
 db_lock = threading.Lock()
 
 
@@ -138,15 +144,27 @@ def stop(p):
     worker.remove(p)
     for k in ("instance", "vm", "ip"):
         p.pop(k, None)
+    p.pop("idle_error", None)
     save(p, "off")
 
 
 def chat(p, prompt):
-    worker.secret("openai")
+    subscription = p.get("auth") == "chatgpt"
+    if not subscription:
+        worker.secret("openai")
     start(p)
     proc = worker.connect(p)
-    timer = threading.Timer(1800, proc.kill)
-    timer.start()
+    # Avoid a fixed wall-clock cutoff on active, long-running turns.
+    progress = time.monotonic()
+    finished = threading.Event()
+
+    def watchdog():
+        while not finished.wait(30):
+            if time.monotonic() - progress >= 1800:
+                proc.kill()
+                return
+
+    threading.Thread(target=watchdog, daemon=True).start()
 
     def send(data):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", **data}) + "\n")
@@ -154,11 +172,37 @@ def chat(p, prompt):
 
     def rpc(i, method, params):
         send(dict(id=i, method=method, params=params))
+        nonlocal progress
         for line in proc.stdout:
+            progress = time.monotonic()
             msg = json.loads(line)
             if "method" in msg:
                 if "id" in msg:
-                    if msg["method"] == "session/request_permission":
+                    if (
+                        subscription
+                        and method == "authenticate"
+                        and msg["method"] == "elicitation/create"
+                    ):
+                        challenge = msg["params"]
+                        code = re.search(
+                            r"code: ([A-Za-z0-9-]{4,32})\s*$",
+                            challenge.get("message", ""),
+                        )
+                        if (
+                            challenge.get("mode") != "url"
+                            or not code
+                            or challenge.get("url", "").rstrip("/")
+                            != "https://auth.openai.com/codex/device"
+                        ):
+                            raise RuntimeError("Unexpected device login challenge")
+                        logins[p["id"]] = {"code": code[1]}
+                        send(
+                            dict(
+                                id=msg["id"],
+                                result={"action": "accept", "content": None},
+                            )
+                        )
+                    elif msg["method"] == "session/request_permission":
                         event(p, {"permission": "cancelled"})
                         send(
                             dict(
@@ -183,8 +227,16 @@ def chat(p, prompt):
         raise RuntimeError("ACP disconnected")
 
     try:
-        rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-        rpc(4, "authenticate", {"methodId": "api-key"})
+        capabilities = {"elicitation": {"url": {}}} if subscription else {}
+        rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
+        try:
+            rpc(
+                4,
+                "authenticate",
+                {"methodId": "chat-gpt-device-code" if subscription else "api-key"},
+            )
+        finally:
+            logins.pop(p["id"], None)
         params = dict(cwd="/home/runner/workspace", mcpServers=[])
         if p.get("session"):
             rpc(2, "session/load", dict(params, sessionId=p["session"]))
@@ -200,7 +252,7 @@ def chat(p, prompt):
         event(p, result)
         return result
     finally:
-        timer.cancel()
+        finished.set()
         with contextlib.suppress(BrokenPipeError):
             proc.stdin.close()
         try:
@@ -211,9 +263,81 @@ def chat(p, prompt):
         proc.stdout.close()
 
 
+def touch(pid):
+    current = projects()[pid]
+    current["last_activity"] = time.time()
+    current.pop("idle_error", None)
+    save(current, current["status"])
+
+
+def sweep(now=None, *, background=False):
+    """One slow backup must not block automatic shutdown of other projects."""
+    now = time.time() if now is None else now
+    for pid, row in projects().items():
+        if row["status"] == "off":
+            continue
+        if now - row.get("last_activity", 0) < IDLE_SECONDS:
+            continue
+        lock = locks.setdefault(pid, threading.Lock())
+        if not lock.acquire(False):
+            continue
+        if background:
+            try:
+                threading.Thread(
+                    target=check_idle, args=(pid, lock, now), daemon=True
+                ).start()
+            except Exception:
+                lock.release()
+                raise
+        else:
+            check_idle(pid, lock, now)
+
+
+def check_idle(pid, lock, now):
+    try:
+        p = projects()[pid]
+        if p["status"] == "off":
+            return
+        if "last_activity" not in p:
+            p["last_activity"] = now
+            save(p, p["status"])
+        if now - p["last_activity"] < IDLE_SECONDS:
+            return
+        if p["status"] == "running":
+            age = worker.workspace_idle(p)
+            if age < IDLE_SECONDS:
+                p["last_activity"] = now - age
+                p.pop("idle_error", None)
+                save(p, p["status"])
+                return
+        stop(p)
+        p.pop("idle_error", None)
+        save(p, "off")
+    except Exception as exc:
+        print("Idle stop failed", pid, type(exc).__name__, flush=True)
+        p = projects()[pid]
+        p["idle_error"] = True
+        save(p, p["status"])
+    finally:
+        lock.release()
+
+
+def monitor():
+    while True:
+        try:
+            sweep(background=True)
+        except Exception as exc:
+            print("Idle monitor failed", type(exc).__name__, flush=True)
+        time.sleep(60)
+
+
 def public(p):
     return {k: v for k, v in p.items() if k != "snapshot"} | {
-        "backed_up": bool(p.get("snapshot"))
+        "backed_up": bool(p.get("snapshot")),
+        "auth": p.get("auth", "api-key"),
+        "busy": p["id"] in locks and locks[p["id"]].locked(),
+        "login_required": p["id"] in logins,
+        "idle_minutes": IDLE_SECONDS // 60,
     }
 
 
@@ -263,7 +387,10 @@ class Handler(BaseHTTPRequestHandler):
                 name = body.get("name")
                 if not isinstance(name, str) or not name.strip() or len(name) > 128:
                     return self.reply(400, {"error": "Invalid project name"})
-                p = dict(id=uuid.uuid4().hex, name=name, agent="codex")
+                auth = body.get("auth", "chatgpt")
+                if auth not in ("chatgpt", "api-key"):
+                    return self.reply(400, {"error": "Invalid login method"})
+                p = dict(id=uuid.uuid4().hex, name=name, agent="codex", auth=auth)
                 save(p, "off")
                 return self.reply(201, public(p))
             if len(parts) != 3 or parts[0] != "projects":
@@ -271,6 +398,8 @@ class Handler(BaseHTTPRequestHandler):
             _, pid, action = parts
             p = projects()[pid]
             if not post:
+                if action == "login":
+                    return self.reply(200, logins.get(pid, {}))
                 if action == "history":
                     return self.reply(200, history(p))
                 if action == "files":
@@ -288,10 +417,17 @@ class Handler(BaseHTTPRequestHandler):
                     prompt = body.get("prompt")
                     if not isinstance(prompt, str) or not prompt.strip():
                         return self.reply(400, {"error": "Missing prompt"})
-                    result = chat(p, prompt)
+                    try:
+                        result = chat(p, prompt)
+                    finally:
+                        touch(pid)
                 elif action in ("start", "stop"):
-                    (start if action == "start" else stop)(p)
-                    result = public(p)
+                    try:
+                        (start if action == "start" else stop)(p)
+                    finally:
+                        if action == "start":
+                            touch(pid)
+                    result = public(projects()[pid])
                 else:
                     return self.reply(404, {})
             finally:
@@ -325,4 +461,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init()
-    ThreadingHTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+    server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+    threading.Thread(target=monitor, daemon=True).start()
+    server.serve_forever()

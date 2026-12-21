@@ -1,0 +1,23 @@
+{ pkgs ? import <nixpkgs> {} }:
+let
+  assets = pkgs.runCommand "ai-controller-ui" {} ''
+    mkdir -p "$out/desktop"
+    cp -r ${../ui} "$out/ui"
+    cp ${./main.cjs} "$out/desktop/main.cjs"
+    cp ${./preload.cjs} "$out/desktop/preload.cjs"
+  '';
+  launcher = pkgs.writeShellScriptBin "ai-controller" ''
+  exec ${pkgs.electron}/bin/electron ${assets}/desktop/main.cjs "$@"
+'';
+
+  entry = pkgs.makeDesktopItem {
+    name = "ai-controller";
+    desktopName = "AI Controller";
+    exec = "${launcher}/bin/ai-controller";
+    icon = "${./icon.svg}";
+    categories = [ "Development" ];
+  };
+in pkgs.symlinkJoin {
+  name = "ai-controller-desktop";
+  paths = [ launcher entry ];
+}

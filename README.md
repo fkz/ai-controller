@@ -8,6 +8,7 @@ Python 3.11+, OpenSSH mit SFTP und ein beschreibbares, dauerhaftes Arbeitsverzei
 
 ```sh
 mkdir -p -m 700 .secrets
+export CREDENTIALS_DIRECTORY="$PWD/.secrets"
 export STORAGE_BOX=u12345@u12345.your-storagebox.de
 python3 api.py
 ```
@@ -15,20 +16,36 @@ python3 api.py
 Der Controller lauscht auf 127.0.0.1:8765 und erzeugt beim ersten Start unter `.state/` einen Bearer-Token, einen SSH-Schlüssel für die Worker und eine SQLite-Datei. Bei der ersten VM registriert der Controller den öffentlichen Worker-Schlüssel im Hetzner-Projekt unter einem Namen mit dem Präfix `ai-controller-`. Der Schlüssel wird bei weiteren Starts geprüft und wiederverwendet. Bei Stilllegung des Controllers diesen Schlüssel im Projekt entfernen. Projektverwaltung und Historie funktionieren ohne Cloud-Zugang. Zum Starten von VMs braucht man folgende Konfiguration.
 
 - `.secrets/hcloud` enthält ein [Hetzner Cloud API-Token](https://console.hetzner.cloud/) mit Lesen und Schreiben aus einem separaten Projekt. Ein Storage-Box-Verwaltungstoken eignet sich dafür nicht.
-- `.secrets/openai` enthält den OpenAI-API-Key für Codex. Der Controller sendet ihn per SSH an den Worker. Für reine Start- und Stop-Tests ist dieser Key lokal optional.
-- Der lokale SSH-Client muss die Storage Box per SFTP auf Port 23 mit geprüftem Hostschlüssel und ohne Passworteingabe erreichen. Möglichst einen dedizierten Subaccount verwenden. Das Zielverzeichnis ist relativ zum SFTP-Home und über `BOX_DIR` konfigurierbar (Standard `ai-projects`).
+- `.secrets/openai` enthält den OpenAI-API-Key für Codex. Der Controller sendet ihn per SSH an den Worker. Nur für Projekte im API-Key-Modus erforderlich.
+- Die Dateien `.secrets/storage-key` und `.secrets/known-hosts` enthalten den privaten Subaccount-Schlüssel und den geprüften Hosteintrag für Port 23. Der lokale SSH-Client muss die Storage Box per SFTP auf Port 23 mit geprüftem Hostschlüssel und ohne Passworteingabe erreichen. Möglichst einen dedizierten Subaccount verwenden. Das Zielverzeichnis ist relativ zum SFTP-Home und über `BOX_DIR` konfigurierbar (Standard `ai-projects`).
 - Dateirechte auf 0600 beschränken. Keine Zugangsdaten ins Repo schreiben.
+
+## Apps
+
+Für den Desktop unter NixOS mit `mkdir -p dist && nix-build clients/desktop --out-link dist/desktop` bauen. Anschließend `./dist/desktop/bin/ai-controller` starten. Das Paket enthält auch eine .desktop-Datei. Der lokale Controller ist über `http://127.0.0.1:8765` erreichbar.
+
+Für Android ab Version 9 mit aktuellem System-WebView, JDK 21, Android SDK Platform 35 und Build Tools 35.0.0 das Skript `clients/android/build.sh` ausführen. Optional `ANDROID_HOME` setzen. Das Ergebnis ist eine lokal signierte Testversion unter `dist/ai-controller-debug.apk`. Für Updates den lokalen Testschlüssel in `.secrets/android-debug.p12` behalten. Er gehört nicht in eine öffentliche Distribution.
+
+Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.state/api-token`. Der Token wird für die App-Sitzung im Speicher gehalten. Android benötigt HTTPS mit einem vertrauenswürdigen Zertifikat. Für Fernzugriff den Controller hinter einem privaten HTTPS-Reverse-Proxy betreiben, etwa im VPN. Lange Zeitlimits für Start, Chat und Sicherung vorsehen. Der Dienst bindet weiterhin nur an Loopback. Die Apps melden sich mit dem Controller-Token an und erhalten dadurch auch Zugriff auf kostenpflichtige VM-Aktionen.
+
+**Neues Projekt → ChatGPT-Abo → Anlegen** erstellt zunächst nur das Projekt. Beim ersten Prompt auf einer neuen VM zeigt die App einen Gerätecode. In der App auf „OpenAI öffnen“ klicken und den selbst angeforderten Code bei OpenAI eingeben. Gegebenenfalls die Geräteanmeldung in den ChatGPT-Sicherheitseinstellungen erlauben. Die Anmeldung erfolgt über den Codex-Adapter auf der VM und folgt den [Bedingungen und Limits des ChatGPT-Plans](https://developers.openai.com/codex/auth/). Der Controller hält den Code nur im Arbeitsspeicher. Die Datei `.codex/auth.json` bleibt von der Sicherung ausgeschlossen. Nur vertrauenswürdige Projekte ausführen, da der Worker während der Sitzung Zugriff auf die Anmeldung hat. Nach einem VM-Wechsel erneut anmelden.
+
+## Automatischer Stopp
+
+Der Controller prüft jede Minute auf Inaktivität. Standard sind 30 Minuten ab Abschluss des letzten Starts oder Chat-Turns. Änderungen im Arbeitsverzeichnis einschließlich neuer, geänderter oder gelöschter Dateien verlängern die Frist. Die Prüfung verwendet Dateimetadaten auf der VM. Laufende Chat-Turns sind geschützt. Lesezugriffe der Apps auf den Verlauf verlängern die Frist nicht. Eine ACP-Verbindung ohne Meldungen wird nach 30 Minuten abgebrochen.
+
+Nach Ablauf sichert der Controller das Projekt und löscht die VM nach erfolgreicher Prüfung. Bei Fehlern bleibt der Zustand sichtbar und der Controller versucht den Stopp erneut. Während Controller-Ausfällen, bei dauernden Dateiänderungen oder bei fehlgeschlagenen Backups können weiterhin Kosten anfallen. Die automatische Abschaltung erfordert einen laufenden Controller. Die Frist ist mit `IDLE_MINUTES` oder `services.ai-controller.idleMinutes` konfigurierbar.
 
 ## API
 
-In einer zweiten Shell im gleichen Verzeichnis ausführen. Die ersten beiden Aufrufe sind kostenfrei. Der Chat legt eine kostenpflichtige VM an und verwendet die OpenAI API.
+In einer zweiten Shell im gleichen Verzeichnis ausführen. Die ersten beiden Aufrufe sind kostenfrei. Das Shell-Beispiel nutzt den expliziten API-Key-Modus mit separater Abrechnung und startet eine kostenpflichtige VM. Ohne das Feld `auth` wählen neue Projekte ChatGPT. Bei diesem Modus während des ersten Chat-Aufrufs in einer zweiten Shell `GET /projects/{id}/login` abfragen und den Code bei https://auth.openai.com/codex/device eingeben. Bereits vorhandene Projekte ohne gespeichertes Auth-Feld bleiben im API-Key-Modus.
 
 ```sh
 api() {
   curl --fail-with-body -sS -H "Authorization: Bearer $(cat .state/api-token)" \
     "http://127.0.0.1:8765/projects$1" "${@:2}"
 }
-id=$(api "" --json '{"name":"demo"}' | jq -r .id)
+id=$(api "" --json '{"name":"demo","auth":"api-key"}' | jq -r .id)
 api ""
 api "/$id/chat" --json '{"prompt":"Schreibe Hallo in hallo.txt"}'
 api "/$id/stop" -X POST
@@ -42,7 +59,7 @@ api "/$id/stop" -X POST
 
 Die Beispiele benötigen Bash, curl und jq. Mit `POST /projects/{id}/start` lässt sich die VM auch separat starten. Der Chat-Aufruf wartet auf das Ende des Turns und liefert den Abschlussgrund. Die Antwort steht als ACP-Events in `history`, auch während der Generierung. Dateipfade für Downloads URL-kodieren. Parallele Schreiboperationen auf dasselbe Projekt liefern HTTP 409.
 
-**Kosten** laufen bis zum erfolgreichen Stop weiter. Es gibt keinen automatischen Idle-Timer. Ein Client-Abbruch stoppt die VM nicht. Standardmäßig wird Ubuntu 24.04 auf cx23 in fsn1 mit öffentlicher IPv4 angefordert. `SERVER_TYPE` und `LOCATION` überschreiben diese Werte. Der erste Start installiert npm, Node 22 und codex-acp 2.16.1 über cloud-init. Bei einem Fehler den Status mit GET /projects und die VM in der Cloud Console prüfen. Ein erneuter Start versucht die bereits angeforderte VM zu finden. Ein Stop im Zustand `starting` verwirft den unvollständigen Start und behält die vorherige Sicherung. Bei einem Fehler in `deleting` den Stop erneut anfordern.
+**Kosten** laufen bis zum erfolgreichen Stop weiter. Ein Client-Abbruch stoppt die VM nicht. Standardmäßig wird Ubuntu 24.04 auf cx23 in fsn1 mit öffentlicher IPv4 angefordert. `SERVER_TYPE` und `LOCATION` überschreiben diese Werte. Der erste Start installiert npm, Node 22 und codex-acp 2.16.1 über cloud-init. Bei einem Fehler den Status mit GET /projects und die VM in der Cloud Console prüfen. Ein erneuter Start versucht die bereits angeforderte VM zu finden. Ein Stop im Zustand `starting` verwirft den unvollständigen Start und behält die vorherige Sicherung. Bei einem Fehler in `deleting` den Stop erneut anfordern.
 
 ## Sicherung und Wiederanlauf
 
@@ -72,12 +89,12 @@ inputs.ai-controller.url = "git+ssh://git@github.com/fkz/ai-controller.git";
 # ];
 ```
 
-Vor der Aktivierung vier Dateien auf dem Host bereitstellen. systemd lädt sie mit LoadCredential.
+Vor der Aktivierung die benötigten Dateien auf dem Host bereitstellen. systemd lädt sie mit LoadCredential.
 
 | Pfad | Inhalt |
 |---|---|
 | /var/secrets/ai-hcloud | Hetzner Cloud Projekt-Token |
-| /var/secrets/ai-openai | OpenAI-API-Key |
+| /var/secrets/ai-openai | Optional für API-Key-Projekte. Dafür `services.ai-controller.apiKeyFile` auf diesen Pfad setzen. |
 | /var/secrets/storage-key | Privater Storage-Box-Schlüssel, über storageKey änderbar |
 | /var/secrets/ai-known-hosts | Verifizierte known_hosts-Zeile für [hostname]:23 |
 

@@ -163,18 +163,22 @@ def backup(p, folder):
     cmd = """set -e
 pkill -KILL -u runner || true
 cd /home/runner
-runuser -u runner -- tar --hard-dereference --exclude=.codex/auth.json -czf - workspace .codex"""
+runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' -czf - workspace .codex"""
     with (folder / "state.tgz").open("wb") as f:
         subprocess.run(ssh(p, cmd), stdout=f, check=True, timeout=7200)
 
 
 def connect(p):
-    key = secret("openai")
-    cmd = """cd /home/runner/workspace && IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/codex-acp"""
+    key = None if p.get("auth") == "chatgpt" else secret("openai")
+    cmd = "cd /home/runner/workspace && "
+    if key:
+        cmd += "IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && "
+    cmd += """exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/codex-acp"""
     proc = subprocess.Popen(
         ssh(p, cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
-    proc.stdin.write(key + "\n")
+    if key:
+        proc.stdin.write(key + "\n")
     return proc
 
 
@@ -189,3 +193,19 @@ def remove(p):
             return
         time.sleep(3)
     raise TimeoutError("VM deletion pending")
+
+
+def workspace_idle(p):
+    """Age on the VM's own clock. Directory ctime covers deletes and renames."""
+    cmd = """cd /home/runner/workspace && runuser -u runner -- python3 -I -c '
+import os, time
+def fail(exc):
+    raise exc
+latest = os.lstat(".").st_ctime
+for parent, dirs, names in os.walk(".", onerror=fail):
+    for name in dirs + names:
+        entry = os.lstat(os.path.join(parent, name))
+        latest = max(latest, entry.st_ctime)
+print(max(0, int(time.time() - latest)))
+'"""
+    return int(subprocess.check_output(ssh(p, cmd), timeout=45))
