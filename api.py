@@ -151,6 +151,10 @@ def history(p, chat_id=None):
         ]
 
 
+class AgentError(Exception):
+    """Only locally generated diagnostics, never raw agent messages."""
+
+
 class Conflict(Exception):
     pass
 
@@ -479,9 +483,16 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 continue
             if msg.get("id") == i:
                 if "error" in msg:
-                    raise RuntimeError(f"ACP {method} failed ({msg['error']['code']})")
+                    code = msg["error"].get("code")
+                    if code == -32000 and auth == "google":
+                        raise account.LoginRequired(
+                            "Antigravity verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
+                            "Google abmelden und erneut anmelden."
+                        )
+                    number = code if type(code) is int else "?"
+                    raise AgentError(f"{AGENTS[auth]} · {method} · ACP-Fehler {number}")
                 return msg["result"]
-        raise RuntimeError("ACP disconnected")
+        raise AgentError(f"{AGENTS[auth]} · Verbindung bei {method} unterbrochen")
 
     try:
         capabilities = {"elicitation": {"form": {}}} if forms else {}
@@ -872,6 +883,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self.reply(404, {})
             self.reply(200, result)
+        except AgentError as exc:
+            self.reply(502, {"error": str(exc)})
         except account.LoginRequired as exc:
             self.reply(409, {"error": str(exc)})
         except Conflict as exc:

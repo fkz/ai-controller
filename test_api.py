@@ -117,9 +117,48 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(self.call("/google", {"action": "confirm", "code": "abc"}),
                              {"state": "connected"})
             proc.communicate.assert_called_once_with("abc\n", timeout=60)
-            self.assertEqual(agy_login.access(), "dGVzdC1vbmx5 -")
+            self.assertEqual(agy_login.access(), "legacy dGVzdC1vbmx5")
             self.call("/google", {"action": "logout"})
             self.assertFalse(token.exists())
+
+    def test_google_unified_worker(self):
+        import shlex
+        import subprocess
+        legacy, unified, marker = agy_login.credentials()
+        marker.parent.mkdir(parents=True)
+        legacy.write_text("obsolete")
+        marker.touch()
+        self.assertEqual(agy_login.status()["state"], "disconnected")
+        unified.write_text("test-only")
+        key = agy_login.access()
+        self.assertEqual(key, "unified dGVzdC1vbmx5")
+        with patch.object(worker, "ssh", side_effect=lambda p, cmd: cmd), \
+                patch.object(subprocess, "run"), patch.object(subprocess, "Popen") as start:
+            worker.connect({"auth": "google"}, key, "abc")
+            script = shlex.split(start.call_args.args[0])[-1]
+            data = start.return_value.stdin.write.call_args.args[0]
+        root = worker.STATE / "profiles"
+        script = script.replace("/home/runner/.agy-chats", str(root))
+        script = script.replace("/usr/local/bin/agy acp", """
+            test -f "$token-unified-session"
+            test "$(cat "$token-unified")" = test-only
+            test ! -e "$token"
+            read -r line
+            test "$line" = rpc
+        """)
+        subprocess.run(["/bin/sh", "-c", script], input=data + "rpc\n", text=True, check=True)
+        self.assertFalse(list(root.rglob("antigravity-oauth-token*")))
+
+    def test_google_auth_error(self):
+        p = self.call("", {"name": "google", "auth": "google"}, 201)
+        proc = adapter("test", "unused")
+        proc.stdout = io.StringIO('{"id":1,"result":{}}\n'
+                                  '{"id":2,"error":{"code":-32000,"message":"private"}}\n')
+        with patch.object(api, "start"), patch.object(agy_login, "access", return_value="token"), \
+                patch.object(worker, "connect", return_value=proc):
+            result = self.call("/" + p["id"] + "/chat", {"prompt": "Hi"}, 409)
+        self.assertIn("Antigravity", result["error"])
+        self.assertNotIn("private", result["error"])
 
     def test_chat_auth(self):
         p = self.call("", {"name": "mixed"}, 201)

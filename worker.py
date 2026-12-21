@@ -276,18 +276,23 @@ def connect(p, access=None, chat_id="main"):
         dir="$HOME/.gemini/antigravity-cli"
         mkdir -p "$dir"
         token="$dir/antigravity-oauth-token"
-        trap 'rm -f -- "$token" "$token-unified-session"' EXIT
-        rm -f -- "$token" "$token-unified-session"
+        trap 'rm -f -- "$token" "$token-unified" "$token-unified-session"' EXIT
+        rm -f -- "$token" "$token-unified" "$token-unified-session"
         """
         if p["auth"] == "google":
             if not access:
                 raise ValueError("Missing Google login")
             key = access
             script += """
-            read -r first second
-            if [ "$first" != - ]; then printf %s "$first" | base64 -d > "$token"; fi
-            if [ "$second" != - ]; then printf %s "$second" | base64 -d > "$token-unified-session"; fi
-            unset first second
+            read -r mode credential
+            case "$mode" in
+                unified) target="$token-unified" ;;
+                legacy) target="$token" ;;
+                *) exit 1 ;;
+            esac
+            printf %s "$credential" | base64 -d > "$target"
+            unset credential
+            if [ "$mode" = unified ]; then touch "$token-unified-session"; fi
             """
         else:
             key = secret("gemini")

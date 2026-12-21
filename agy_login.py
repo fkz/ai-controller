@@ -11,7 +11,8 @@ import worker
 
 lock = threading.RLock()
 pending = None
-FILES = ("antigravity-oauth-token", "antigravity-oauth-token-unified-session")
+FILES = ("antigravity-oauth-token", "antigravity-oauth-token-unified",
+         "antigravity-oauth-token-unified-session")
 
 
 def home():
@@ -23,19 +24,26 @@ def credentials():
     return [folder / name for name in FILES]
 
 
+def selected_token():
+    # agy 1.6.1 checks marker existence, even when the file is empty.
+    legacy, unified, marker = credentials()
+    return ("unified", unified) if marker.is_file() else ("legacy", legacy)
+
+
 def status():
     with lock:
         if pending:
             return dict(state="pending", url=pending[1])
-        return dict(state="connected" if any(f.is_file() for f in credentials()) else "disconnected")
+        _, token = selected_token()
+        return dict(state="connected" if token.is_file() and token.stat().st_size else "disconnected")
 
 
 def access():
     with lock:
         if status()["state"] != "connected":
             raise account.LoginRequired("Bitte Antigravity anmelden.")
-        return " ".join(base64.b64encode(f.read_bytes()).decode() if f.is_file() else "-"
-                        for f in credentials())
+        mode, token = selected_token()
+        return mode + " " + base64.b64encode(token.read_bytes()).decode()
 
 
 def cancel(proc):
