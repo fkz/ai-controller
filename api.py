@@ -6,6 +6,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import queue
 from pathlib import Path
 import secrets
 from datetime import datetime
@@ -170,7 +171,83 @@ def stop(p):
     save(p, "off")
 
 
-def chat(p, prompt, model=None, request_id=None, chat_id="main"):
+questions = {}
+question_lock = threading.Lock()
+
+
+def form_fields(params):
+    schema = params.get("requestedSchema", {})
+    fields = schema.get("properties") if isinstance(schema, dict) else None
+    if params.get("mode") != "form" or not isinstance(fields, dict) or not fields:
+        return None
+    for field in fields.values():
+        if not isinstance(field, dict) or field.get("type") != "string":
+            return None
+        meta = field.get("_meta", {}).get("codex", {})
+        if meta.get("role") == "user_note" and not isinstance(meta.get("questionId"), str):
+            return None
+        if meta.get("isSecret") is not False:
+            return None
+        options = field.get("oneOf", [])
+        if not isinstance(options, list) or any(
+            not isinstance(o, dict) or not isinstance(o.get("const"), str) for o in options
+        ):
+            return None
+    return fields
+
+
+def answer_question(pid, body):
+    with question_lock:
+        pending = questions.get(pid)
+        if not pending:
+            raise Conflict("Rückfrage beendet")
+        form, ready, result = pending
+        if ready.is_set() or body.get("id") != form["id"] or body.get("chatId") != form["chatId"]:
+            raise Conflict("Rückfrage nicht mehr aktuell")
+        if body.get("action") == "cancel":
+            result.update(action="cancel")
+        else:
+            values = body.get("content")
+            fields = form["fields"]
+            if body.get("action") != "accept" or not isinstance(values, dict) or values.keys() - fields.keys():
+                raise ValueError
+            notes = {f["_meta"]["codex"]["questionId"]: k for k, f in fields.items()
+                     if f["_meta"]["codex"].get("role") == "user_note"}
+            for key, field in fields.items():
+                if key in notes.values() and key not in values:
+                    continue
+                value = values.get(key)
+                if not isinstance(value, str) or not value.strip() or len(value) > 4096:
+                    raise ValueError
+                if field.get("oneOf") and value not in [o["const"] for o in field["oneOf"]]:
+                    raise ValueError
+                if key in notes and value == "None of the above" and notes[key] not in values:
+                    raise ValueError
+            result.update(action="accept", content=values)
+        ready.set()
+
+
+def ask(pid, cid, params):
+    fields = form_fields(params)
+    if not fields:
+        return {"action": "cancel"}
+    form = dict(id=uuid.uuid4().hex, chatId=cid, fields=fields)
+    ready, result = threading.Event(), {}
+    timeout = params.get("_meta", {}).get("codex", {}).get("autoResolutionMs")
+    seconds = min(1500, max(0, timeout / 1000)) if isinstance(timeout, int) else 1500
+    with question_lock:
+        questions[pid] = form, ready, result
+        active[pid]["question"] = form
+    try:
+        ready.wait(seconds)
+    finally:
+        with question_lock:
+            questions.pop(pid, None)
+            active[pid].pop("question", None)
+    return result or {"action": "cancel"}
+
+
+def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False):
     thread = p if chat_id == "main" else p["chats"][chat_id]
 
     def record(body):
@@ -202,15 +279,49 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main"):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", **data}) + "\n")
         proc.stdin.flush()
 
+    # Async questions can outlive their prompt. Keep draining SSH while the
+    # user answers, so we know when a new prompt is needed for a late reply.
+    incoming = queue.SimpleQueue()
+    completed = set()
+    followups = []
+
+    def receive():
+        try:
+            for line in proc.stdout:
+                msg = json.loads(line)
+                if "method" not in msg and "id" in msg:
+                    completed.add(msg["id"])
+                incoming.put(msg)
+        finally:
+            incoming.put(None)
+
+    threading.Thread(target=receive, daemon=True).start()
+
     def rpc(i, method, params):
         send(dict(id=i, method=method, params=params))
         nonlocal progress
-        for line in proc.stdout:
+        while (msg := incoming.get()) is not None:
             progress = time.monotonic()
-            msg = json.loads(line)
             if "method" in msg:
                 if "id" in msg:
-                    if msg["method"] == "session/request_permission":
+                    if msg["method"] == "elicitation/create":
+                        params = msg.get("params", {})
+                        response = {"action": "cancel"}
+                        if forms and method == "session/prompt":
+                            response = ask(p["id"], chat_id, params)
+                            progress = time.monotonic()
+                        asynchronous = params.get("_meta", {}).get("codex", {}).get("delivery") == "async"
+                        late = asynchronous and i in completed
+                        send(dict(id=msg["id"], result={"action": "cancel"} if late else response))
+                        if response["action"] == "accept":
+                            fields = params["requestedSchema"]["properties"]
+                            rows = [dict(title=fields[k].get("title", k), value=v)
+                                    for k, v in response["content"].items()]
+                            record(dict(questionAnswers=rows))
+                            if late:
+                                followups.append("Meine Antworten auf die Rückfragen: " +
+                                                 json.dumps(rows, ensure_ascii=False))
+                    elif msg["method"] == "session/request_permission":
                         record({"permission": "cancelled"})
                         send(
                             dict(
@@ -250,7 +361,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main"):
         raise RuntimeError("ACP disconnected")
 
     try:
-        rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        capabilities = {"elicitation": {"form": {}}} if forms else {}
+        rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
         if not subscription:
             rpc(4, "authenticate", {"methodId": "api-key"})
         params = dict(cwd="/home/runner/workspace", mcpServers=[])
@@ -292,6 +404,14 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main"):
             dict(sessionId=thread["session"], prompt=[dict(type="text", text=prompt)]),
         )
         record(result)
+        turn_id = 10
+        while followups and result.get("stopReason") == "end_turn":
+            text = "\n".join(followups)
+            followups.clear()
+            result = rpc(turn_id, "session/prompt", dict(
+                sessionId=thread["session"], prompt=[dict(type="text", text=text)]))
+            record(result)
+            turn_id += 1
         return result
     finally:
         finished.set()
@@ -381,7 +501,7 @@ def public(p):
         "backed_up": bool(p.get("snapshot")),
         "auth": p.get("auth", "api-key"),
         "busy": p["id"] in locks and locks[p["id"]].locked(),
-        "progress": active.get(p["id"]),
+        "progress": active.get(p["id"], {}).copy() or None,
         "idle_minutes": IDLE_SECONDS // 60,
     }
 
@@ -468,6 +588,12 @@ class Handler(BaseHTTPRequestHandler):
                     name = urllib.parse.parse_qs(url.query)["path"][0]
                     return storage.download(p["snapshot"], name, self.file)
                 return self.reply(404, {})
+            if action == "answer":
+                try:
+                    answer_question(pid, body)
+                except ValueError:
+                    return self.reply(400, {"error": "Antwort unvollständig oder ungültig"})
+                return self.reply(200, {"ok": True})
             lock = locks.setdefault(pid, threading.Lock())
             if not lock.acquire(False):
                 raise Conflict("Project busy")
@@ -504,7 +630,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
                     active[pid] = dict(step="auth", started=time.time())
                     try:
-                        result = chat(p, prompt, model, rid, cid)
+                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True)
                     finally:
                         touch(pid)
                 elif action in ("start", "stop"):

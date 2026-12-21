@@ -64,6 +64,12 @@ Der frühere lokale Keystore `.secrets/android-debug.p12` enthält dieselbe priv
 
 Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.state/api-token`. Der Token wird für die App-Sitzung im Speicher gehalten. Android benötigt HTTPS mit einem vertrauenswürdigen Zertifikat. Für Fernzugriff den Controller hinter einem privaten HTTPS-Reverse-Proxy betreiben, etwa im VPN. Lange Zeitlimits für Start, Chat und Sicherung vorsehen. Der Dienst bindet weiterhin nur an Loopback. Die Apps melden sich mit dem Controller-Token an und erhalten dadurch auch Zugriff auf kostenpflichtige VM-Aktionen.
 
+### Interaktive Rückfragen
+
+Wenn Codex eine Rückfrage als Formular sendet, erscheint diese im jeweiligen Chat anstelle des Eingabefelds. Wähle eine Option oder gib eine eigene Antwort ein und drücke **Antwort senden**. **Überspringen** schließt die Rückfrage. Antworten werden im Chatverlauf gespeichert. Gib keine Zugangsdaten ein.
+
+Controller und Client müssen die Funktion unterstützen. Der Client setzt beim Senden `supportsQuestions: true`. Der Controller wartet höchstens 25 Minuten auf die Antwort, bei kürzeren Codex-Fristen entsprechend weniger. Die VM bleibt währenddessen kostenpflichtig aktiv. Endet der ursprüngliche Zug vor einer asynchronen Antwort, sendet der Controller sie als Folgeauftrag in derselben Session. Berechtigungsanfragen und als geheim markierte Formulare werden abgelehnt.
+
 ### Gemeinsame ChatGPT-Anmeldung
 
 In der Seitenleiste **ChatGPT anmelden** wählen, die OpenAI-Seite über den Button öffnen und dort den selbst angeforderten Gerätecode eingeben. Gegebenenfalls die Geräteanmeldung in den ChatGPT-Sicherheitseinstellungen erlauben. Die Anmeldung erfolgt auf dem Controller und folgt den [Bedingungen und Limits des ChatGPT-Plans](https://developers.openai.com/codex/auth/). Sie erfordert keine VM. Nach einem Login **Neues Projekt → ChatGPT-Abo → Anlegen** wählen. Falls die Anmeldung vom ersten Prompt aus gestartet wurde, den erhaltenen Entwurf anschließend erneut senden.

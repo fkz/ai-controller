@@ -68,6 +68,62 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(resp.code, code, obj)
             return obj
 
+    def test_questions(self):
+        self.check_question(False)
+
+    def test_late_async_question(self):
+        self.check_question(True)
+
+    def check_question(self, asynchronous):
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = "/" + pid
+        cid = self.call(path + "/chats", {"name": "Second"}, 201)["id"]
+        fields = {
+            "lang": dict(type="string", title="Language?", oneOf=[
+                {"const": "Python"}, {"const": "None of the above"}],
+                _meta={"codex": {"isSecret": False, "isOther": True}}),
+            "lang_note": dict(type="string", title="Note", _meta={"codex": {
+                "role": "user_note", "questionId": "lang", "isSecret": False}}),
+        }
+        params = dict(mode="form", requestedSchema=dict(properties=fields))
+        proc = adapter("test", "done")
+        rows = list(map(json.loads, proc.stdout))
+        if asynchronous:
+            params["_meta"] = {"codex": {"delivery": "async"}}
+            rows.append(dict(id=10, result=dict(stopReason="end_turn")))
+        rows.insert(4, dict(id=45, method="elicitation/create", params=params))
+        proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        with patch.object(api, "start"), patch.object(account, "access", return_value="x"), \
+                patch.object(worker, "connect", return_value=proc), ThreadPoolExecutor() as pool:
+            future = pool.submit(self.call, path + "/chat", dict(prompt="ask", chatId=cid, supportsQuestions=True))
+            for _ in range(100):
+                q = (self.call("")[0]["progress"] or {}).get("question")
+                if q:
+                    break
+                time.sleep(.01)
+            self.assertEqual(q["chatId"], cid)
+            reply = dict(chatId=cid, id=q["id"], action="accept",
+                         content={"lang": "None of the above", "lang_note": "Rust"})
+            self.call(path + "/answer", dict(reply, chatId="main"), 409)
+            self.call(path + "/answer", dict(reply, content={"lang": "invalid"}), 400)
+            self.call(path + "/answer", reply)
+            self.call(path + "/answer", reply, 409)
+            self.assertEqual(future.result()["stopReason"], "end_turn")
+        calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
+        self.assertIn("form", calls[0]["params"]["clientCapabilities"]["elicitation"])
+        if asynchronous:
+            self.assertEqual(calls[-1]["method"], "session/prompt")
+            self.assertEqual(calls[-1]["params"]["sessionId"], "test")
+            self.assertIn("Rust", calls[-1]["params"]["prompt"][0]["text"])
+        else:
+            self.assertEqual(calls[-1]["result"], dict(action="accept", content=reply["content"]))
+        self.assertEqual(self.call(path + "/history"), [])
+        self.assertIn("Rust", json.dumps(self.call(path + "/history?chatId=" + cid)))
+        fields["lang"]["_meta"]["codex"]["isSecret"] = True
+        self.assertIsNone(api.form_fields(params))
+
     def test_roundtrip(self):
         self.call(token="wrong", code=401)
         pid = self.call("", {"name": "demo"}, 201)["id"]
@@ -104,6 +160,7 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(ready.call_args.args[1], "restored")
             calls = list(map(json.loads, b.stdin.getvalue().splitlines()))
             load = calls[1]
+            self.assertEqual(calls[0]["params"]["clientCapabilities"], {})
             self.assertEqual(load["method"], "session/load")
             self.assertEqual(load["params"]["sessionId"], "first")
             self.assertEqual(len(self.call("/history")), 9)

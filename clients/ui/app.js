@@ -109,11 +109,84 @@ function select(id,cid) {
   render()
   refresh()
 }
+function renderQuestion(p){
+  const form=$('questionForm'), q=p?.progress?.question
+  form.hidden=!q||q.chatId!==chatId()||files||usage
+  if(!q){
+    form.replaceChildren()
+    delete form.dataset.id
+    return
+  }
+  if(form.hidden||form.dataset.id===q.id)return
+  form.dataset.id=q.id
+  form.replaceChildren(el('strong','Rückfrage von Codex'))
+  const entries=Object.entries(q.fields)
+  const controls=new Map()
+  for(const [key,field] of entries){
+    if(field._meta.codex.role==='user_note')continue
+    const group=el('fieldset','')
+    group.append(el('legend',field.title||key))
+    const note=entries.find(([,f])=>f._meta.codex.questionId===key)
+    const input=el('textarea','')
+    input.rows=2
+    input.maxLength=4096
+    input.placeholder='Eigene Antwort'
+    input.required=true
+    if(field.oneOf?.length){
+      input.hidden=input.disabled=true
+      for(const option of field.oneOf){
+        const own=note&&option.const==='None of the above'
+        const label=el('label','')
+        const radio=el('input','')
+        radio.type='radio'
+        radio.required=true
+        radio.name='choice-'+controls.size
+        radio.value=option.const
+        const caption=el('span',own?'Eigene Antwort':option.title||option.const)
+        if(!own&&option.description)caption.append(el('small',option.description))
+        label.append(radio,caption)
+        group.append(label)
+        radio.onchange=()=>{
+          input.hidden=input.disabled=!own
+          if(own)input.focus()
+        }
+      }
+    }
+    if(note||!field.oneOf?.length)group.append(input)
+    controls.set(key,{group,input,note})
+    form.append(group)
+  }
+  const cancel=el('button','Überspringen'), submit=el('button','Antwort senden','primary')
+  const warning=el('div','','questionError')
+  warning.setAttribute('role','alert')
+  cancel.type='button'
+  form.append(warning,cancel,submit)
+  async function respond(action){
+    if(submit.disabled)return
+    const content=Object.create(null)
+    for(const [key,{group,input,note}] of controls){
+      const choice=group.querySelector('input:checked')
+      if(choice)content[key]=choice.value
+      if(!input.disabled)content[note?.[0]??key]=input.value.trim()
+    }
+    cancel.disabled=submit.disabled=true
+    try{
+      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content})
+      refresh()
+    }catch(e){
+      warning.textContent=e.message
+      cancel.disabled=submit.disabled=false
+    }
+  }
+  cancel.onclick=()=>respond('cancel')
+  form.onsubmit=e=>{e.preventDefault();respond('accept')}
+}
+
 function render(){
   const p=project()
   $('list').replaceChildren(...projects.map(item=>{
     const b=el('button','',item.id===current?'active':'')
-    b.append(el('i','',item.status),el('span',item.name))
+    b.append(el('i','',item.status),el('span',item.name+(item.progress?.question?' · Rückfrage':'')))
     b.onclick=()=>select(item.id)
     return b
   }))
@@ -121,14 +194,16 @@ function render(){
   $('tabs').hidden=$('toggle').hidden=!p
   $('chatBar').hidden=!p?.chats||files||usage
   if(p?.chats){
-    const list=$('chatList'), signature=JSON.stringify(p.chats)
+    const list=$('chatList'), waiting=p.progress?.question?.chatId
+    const signature=JSON.stringify([p.chats,waiting])
     if(list.dataset.signature!==signature){
-      list.replaceChildren(...p.chats.map(c=>new Option(c.name,c.id)))
+      list.replaceChildren(...p.chats.map(c=>new Option(c.name+(waiting===c.id?' · Rückfrage':''),c.id)))
       list.dataset.signature=signature
     }
     list.value=chatId()
   }
-  $('composer').hidden=!p||files||usage
+  renderQuestion(p)
+  $('composer').hidden=!p||files||usage||!$('questionForm').hidden
   $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
   $('warning').textContent=error||(p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':'')
   $('warning').hidden=!$('warning').textContent
@@ -156,7 +231,7 @@ function render(){
   const task=actions.get(current)
   renderModels(p,busy)
   $('progress').hidden=!(p.progress||task?.prompt)
-  $('step').textContent=steps[p.progress?.step]||steps.sending
+  $('step').textContent=p.progress?.question?'Rückfrage offen':steps[p.progress?.step]||steps.sending
   tick()
   $('hint').textContent=busy?(task?.label||(p.progress?'':'Auftrag läuft …')):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
@@ -220,7 +295,11 @@ function show(data,p) {
     else nodes.unshift(el('small','LETZTE SICHERUNG'))
   } else {
     for(const {event:e} of data) {
-      if(e.role==='user')nodes.push(el('article',e.text,'you'))
+      if(e.questionAnswers){
+        for(const row of e.questionAnswers){
+          nodes.push(el('article',row.title,'agent'),el('article',row.value,'you'))
+        }
+      }else if(e.role==='user')nodes.push(el('article',e.text,'you'))
       else if(e.sessionUpdate==='agent_message_chunk' && e.content?.type==='text'){
         if(!nodes.at(-1)?.classList.contains('agent'))nodes.push(el('article','','agent'))
         nodes.at(-1).append(e.content.text)
@@ -320,6 +399,7 @@ async function action(method,body={}){
   const task={started:Date.now()/1000,label:{stop:'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
   const key=draftKey()
   if(body.prompt){
+    body.supportsQuestions=true
     body.chatId=chatId()
     drafts.delete(key)
     body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
