@@ -22,7 +22,28 @@ Der Controller lauscht auf 127.0.0.1:8765 und erzeugt beim ersten Start unter `.
 
 ## Apps
 
-Für den Desktop unter NixOS mit `mkdir -p dist && nix-build clients/desktop --out-link dist/desktop` bauen. Anschließend `./dist/desktop/bin/ai-controller` starten. Das Paket enthält auch eine .desktop-Datei. Der lokale Controller ist über `http://127.0.0.1:8765` erreichbar.
+### Desktop mit Nix
+
+Auf x86_64-Linux im lokalen Checkout mit aktivierten Flakes installieren und starten.
+
+```sh
+nix profile add .#ai-controller
+ai-controller
+```
+
+Zum einmaligen Ausprobieren genügt `nix run .`. Das Paket enthält einen Starter für das Anwendungsmenü. Die Installation aus dem privaten Repository ohne lokalen Checkout setzt GitHub-Zugriff über SSH voraus.
+
+```sh
+nix profile add 'git+ssh://git@github.com/fkz/ai-controller.git?ref=main#ai-controller'
+```
+
+In einer NixOS-Flake mit dem Input `ai-controller` kann das Paket über `environment.systemPackages = [ ai-controller.packages.x86_64-linux.ai-controller ];` eingebunden werden. Der separate Dienst ist über `nixosModules.default` verfügbar.
+
+### GitHub Actions
+
+[Build apps](https://github.com/fkz/ai-controller/actions/workflows/apps.yml) baut beide Clients bei Pushes auf `main`, bei Pull Requests und über **Run workflow**. Der Desktop-Job prüft die Flake und baut das Nix-Paket. Die Installation erfolgt direkt aus dem Quellcode. Die Android-APK liegt 14 Tage unter **Artifacts** des jeweiligen Laufs. Jeder CI-Lauf erzeugt einen eigenen Debug-Schlüssel. Für den Wechsel zwischen diesen Testversionen muss die vorherige App gegebenenfalls deinstalliert werden. Dabei bleiben Projekte und Chats auf dem Controller erhalten.
+
+### Android lokal bauen
 
 Für Android ab Version 9 mit aktuellem System-WebView, JDK 21, Android SDK Platform 35 und Build Tools 35.0.0 das Skript `clients/android/build.sh` ausführen. Optional `ANDROID_HOME` setzen. Das Ergebnis ist eine lokal signierte Testversion unter `dist/ai-controller-debug.apk`. Für Updates den lokalen Testschlüssel in `.secrets/android-debug.p12` behalten. Er gehört nicht in eine öffentliche Distribution.
 

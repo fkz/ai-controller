@@ -1,6 +1,22 @@
 {
-  description = "AI project controller for Hetzner Cloud";
-  outputs = { self }: {
-    nixosModules.default = import ./default.nix;
-  };
+  description = "AI Controller desktop client and Hetzner controller service";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+
+  outputs = { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      desktop = import ./clients/desktop { pkgs = nixpkgs.legacyPackages.${system}; };
+    in {
+      nixosModules.default = import ./default.nix;
+      packages.${system} = {
+        default = desktop;
+        ai-controller = desktop;
+      };
+      apps.${system}.default = {
+        type = "app";
+        program = "${desktop}/bin/ai-controller";
+        meta.description = "Start AI Controller";
+      };
+    };
 }

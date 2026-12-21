@@ -7,8 +7,8 @@ let
     cp ${./preload.cjs} "$out/desktop/preload.cjs"
   '';
   launcher = pkgs.writeShellScriptBin "ai-controller" ''
-  exec ${pkgs.electron}/bin/electron ${assets}/desktop/main.cjs "$@"
-'';
+    exec ${pkgs.electron}/bin/electron ${assets}/desktop/main.cjs "$@"
+  '';
 
   entry = pkgs.makeDesktopItem {
     name = "ai-controller";
@@ -19,5 +19,6 @@ let
   };
 in pkgs.symlinkJoin {
   name = "ai-controller-desktop";
+  meta.mainProgram = "ai-controller";
   paths = [ launcher entry ];
 }
