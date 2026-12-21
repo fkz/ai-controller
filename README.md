@@ -12,7 +12,7 @@ export STORAGE_BOX=u12345@u12345.your-storagebox.de
 python3 api.py
 ```
 
-Der Controller lauscht auf 127.0.0.1:8765 und erzeugt beim ersten Start unter `.state/` einen Bearer-Token, einen SSH-Schlüssel für die Worker und eine SQLite-Datei. Projektverwaltung und Historie funktionieren ohne Cloud-Zugang. Zum Starten von VMs braucht man folgende Konfiguration.
+Der Controller lauscht auf 127.0.0.1:8765 und erzeugt beim ersten Start unter `.state/` einen Bearer-Token, einen SSH-Schlüssel für die Worker und eine SQLite-Datei. Bei der ersten VM registriert der Controller den öffentlichen Worker-Schlüssel im Hetzner-Projekt unter einem Namen mit dem Präfix `ai-controller-`. Der Schlüssel wird bei weiteren Starts geprüft und wiederverwendet. Bei Stilllegung des Controllers diesen Schlüssel im Projekt entfernen. Projektverwaltung und Historie funktionieren ohne Cloud-Zugang. Zum Starten von VMs braucht man folgende Konfiguration.
 
 - `.secrets/hcloud` enthält ein [Hetzner Cloud API-Token](https://console.hetzner.cloud/) mit Lesen und Schreiben aus einem separaten Projekt. Ein Storage-Box-Verwaltungstoken eignet sich dafür nicht.
 - `.secrets/openai` enthält den OpenAI-API-Key für Codex. Der Controller sendet ihn per SSH an den Worker. Für reine Start- und Stop-Tests ist dieser Key lokal optional.

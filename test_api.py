@@ -120,3 +120,31 @@ class Lifecycle(unittest.TestCase):
                 worker.remove(dict(id="a", instance="b", vm=1))
             self.assertEqual(cloud.call_count, 1)
             self.assertEqual(cloud.call_args.args[0], "GET")
+
+
+class WorkerKey(unittest.TestCase):
+    def test_create_registers_and_reuses_controller_key(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(
+            worker, "SSH_KEY", Path(work) / "worker"
+        ):
+            public = "ssh-ed25519 test-public-key"
+            worker.SSH_KEY.with_suffix(".pub").write_text(public + " local-comment")
+            keys = []
+
+            def cloud(method, path, body=None, *, resource="servers"):
+                if resource == "ssh_keys":
+                    if method == "GET":
+                        return {"ssh_keys": keys}
+                    self.assertEqual(body["public_key"], public)
+                    keys.append(dict(body, id=12))
+                    return {"ssh_key": keys[0]}
+                self.assertEqual(body["ssh_keys"], [12])
+                return {"server": {"id": 123}}
+
+            with patch.object(worker, "cloud", side_effect=cloud):
+                for instance in ("first", "second"):
+                    worker.create(dict(id="test", instance=instance))
+                self.assertEqual(len(keys), 1)
+                keys[0]["public_key"] = "ssh-ed25519 wrong"
+                with self.assertRaises(ValueError):
+                    worker.create(dict(id="test", instance="third"))

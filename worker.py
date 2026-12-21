@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 import time
 import urllib.request
 import urllib.parse
@@ -39,9 +41,9 @@ def secret(name):
     return value
 
 
-def cloud(method, path, body=None):
+def cloud(method, path, body=None, *, resource="servers"):
     req = urllib.request.Request(
-        "https://api.hetzner.cloud/v1/servers" + path,
+        "https://api.hetzner.cloud/v1/" + resource + path,
         json.dumps(body).encode() if body else None,
         method=method,
         headers={
@@ -50,7 +52,7 @@ def cloud(method, path, body=None):
         },
     )
     with urllib.request.urlopen(req, timeout=40) as response:
-        return json.load(response)
+        return None if response.status == 204 else json.load(response)
 
 
 def find(p):
@@ -73,6 +75,29 @@ def find(p):
     return s
 
 
+key_lock = threading.Lock()
+
+
+def registered_key():
+    # A key supplied only through user_data still triggers a forced password
+    # change on Hetzner Ubuntu images. Register one key per controller.
+    public = " ".join(SSH_KEY.with_suffix(".pub").read_text().split()[:2])
+    name = "ai-controller-" + hashlib.sha256(public.encode()).hexdigest()[:24]
+    with key_lock:
+        keys = cloud("GET", "?name=" + name, resource="ssh_keys")["ssh_keys"]
+        if not keys:
+            key = cloud(
+                "POST", "", dict(name=name, public_key=public), resource="ssh_keys"
+            )["ssh_key"]
+        elif len(keys) == 1:
+            key = keys[0]
+        else:
+            raise ValueError("Ambiguous controller SSH key")
+        if key["name"] != name or key["public_key"].split()[:2] != public.split():
+            raise ValueError("Controller SSH key mismatch")
+        return key["id"]
+
+
 def create(p):
     return cloud(
         "POST",
@@ -80,6 +105,7 @@ def create(p):
         dict(
             name="ai-" + p["instance"],
             image="ubuntu-24.04",
+            ssh_keys=[registered_key()],
             server_type=os.getenv("SERVER_TYPE", "cx23"),
             location=os.getenv("LOCATION", "fsn1"),
             labels={"ai-project": p["id"], "ai-instance": p["instance"]},
