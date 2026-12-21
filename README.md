@@ -62,7 +62,7 @@ gh secret set ANDROID_KEYSTORE_PASSWORD --env android-signing < .secrets/android
 
 Der frühere lokale Keystore `.secrets/android-debug.p12` enthält dieselbe private Schlüsselidentität und muss ebenfalls geschützt bleiben.
 
-Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.state/api-token`. Der Token wird für die App-Sitzung im Speicher gehalten. Android benötigt HTTPS mit einem vertrauenswürdigen Zertifikat. Für Fernzugriff den Controller hinter einem privaten HTTPS-Reverse-Proxy betreiben, etwa im VPN. Lange Zeitlimits für Start, Chat und Sicherung vorsehen. Der Dienst bindet weiterhin nur an Loopback. Die Apps melden sich mit dem Controller-Token an und erhalten dadurch auch Zugriff auf kostenpflichtige VM-Aktionen.
+Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.state/api-token`. Nach erfolgreicher Verbindung speichern beide Apps Adresse und Token lokal verschlüsselt und verbinden sich beim Start automatisch. Android nutzt den Android Keystore, der Desktop Electron safeStorage mit dem Systemschlüsselbund. Ohne sicheren Speicher gilt die Verbindung nur für die Sitzung. Unter den Verbindungseinstellungen löscht „Gespeicherte Verbindung löschen“ die lokale Anmeldung und startet die Oberfläche neu. Android benötigt HTTPS mit einem vertrauenswürdigen Zertifikat. Für Fernzugriff den Controller hinter einem privaten HTTPS-Reverse-Proxy betreiben, etwa im VPN. Lange Zeitlimits für Start, Chat und Sicherung vorsehen. Der Dienst bindet weiterhin nur an Loopback. Die Apps melden sich mit dem Controller-Token an und erhalten dadurch auch Zugriff auf kostenpflichtige VM-Aktionen.
 
 ### Interaktive Rückfragen
 

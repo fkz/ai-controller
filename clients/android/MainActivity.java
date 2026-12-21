@@ -1,6 +1,13 @@
 package de.fkz.aicontroller;
 
 import android.app.Activity;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.spec.GCMParameterSpec;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -91,10 +98,50 @@ public class MainActivity extends Activity {
         }
     }
 
+    private synchronized JSONObject credentials(JSONObject msg) throws Exception {
+        String action=msg.getString("vault");
+        android.content.SharedPreferences prefs=getSharedPreferences("controller", MODE_PRIVATE);
+        if ("forget".equals(action)) {
+            if (!prefs.edit().clear().commit()) throw new IOException("Löschen fehlgeschlagen");
+            return null;
+        }
+        boolean load="load".equals(action);
+        if (load && !prefs.contains("data")) return null;
+        String alias="controller";
+        KeyStore store=KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        if (!load && !store.containsAlias(alias)) {
+            KeyGenerator generator=KeyGenerator.getInstance("AES","AndroidKeyStore");
+            generator.init(new KeyGenParameterSpec.Builder(alias,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+            generator.generateKey();
+        }
+        Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
+        if (load) {
+            byte[] iv=Base64.decode(prefs.getString("iv",""),Base64.NO_WRAP);
+            cipher.init(Cipher.DECRYPT_MODE,store.getKey(alias,null),new GCMParameterSpec(128,iv));
+            byte[] data=Base64.decode(prefs.getString("data",""),Base64.NO_WRAP);
+            return new JSONObject(new String(cipher.doFinal(data),"UTF-8"));
+        }
+        cipher.init(Cipher.ENCRYPT_MODE,store.getKey(alias,null));
+        byte[] data=cipher.doFinal(msg.getJSONObject("data").toString().getBytes("UTF-8"));
+        if (!prefs.edit().putString("iv",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP))
+                .putString("data",Base64.encodeToString(data,Base64.NO_WRAP)).commit())
+            throw new IOException("Speichern fehlgeschlagen");
+        return null;
+    }
+
     private void execute(int id,JSONObject msg,Uri target) {
         pool.execute(() -> {
             HttpURLConnection conn=null;
             try {
+                if (msg.has("vault")) {
+                    try { finishRequest(id,credentials(msg),null); }
+                    catch (Exception e) { finishRequest(id,null,"Zugriff auf gespeicherte Anmeldung fehlgeschlagen"); }
+                    return;
+                }
                 URL base=new URL(msg.getString("url"));
                 String route=msg.getString("path");
                 if (!base.getProtocol().equals("https") || base.getHost().isEmpty() ||

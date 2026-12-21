@@ -1,8 +1,21 @@
-const {app,BrowserWindow,dialog,ipcMain,shell}=require('electron')
+const {app,safeStorage,BrowserWindow,dialog,ipcMain,shell}=require('electron')
 const path=require('node:path')
 const {pipeline}=require('node:stream/promises')
 const fs=require('node:fs')
 const http=require('node:http'),https=require('node:https')
+function credentials({vault,data}){
+  const file=path.join(app.getPath('userData'),'ai-controller.credentials')
+  if(vault==='forget')return fs.rmSync(file,{force:true})
+  if(vault==='load'&&!fs.existsSync(file))return null
+  if(!safeStorage.isEncryptionAvailable()||
+     (process.platform==='linux'&&safeStorage.getSelectedStorageBackend()==='basic_text'))
+    throw Error('Kein sicherer Schlüsselbund verfügbar')
+  if(vault==='load')return JSON.parse(safeStorage.decryptString(fs.readFileSync(file)))
+  if(vault!=='save')throw Error('Unbekannte Aktion')
+  const temp=file+'.'+process.pid
+  fs.writeFileSync(temp,safeStorage.encryptString(JSON.stringify(data)),{mode:0o600})
+  fs.renameSync(temp,file)
+}
 function request({url,token,body,path:route,download}){
   const base=new URL(url)
   if((base.protocol!=='https:'&&!(base.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(base.hostname)))
@@ -41,6 +54,7 @@ app.whenReady().then(()=>{
   win.webContents.session.setPermissionRequestHandler((wc,permission,done)=>done(false))
   ipcMain.handle('controller',(e,input)=>{
     if(e.senderFrame!==win.webContents.mainFrame)throw Error('Unbekannter Absender')
+    if(input.vault)return credentials(input)
     if(input.external){
       const url=new URL(input.external)
       if(!["https:","http:"].includes(url.protocol))throw Error("Ungültiger Link")

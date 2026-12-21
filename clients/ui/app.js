@@ -356,14 +356,43 @@ $('filesTab').onclick=()=>{usage=false;files=true;render();refresh()}
 $('connection').oncancel=e=>{if(!config)e.preventDefault()}
 $('settings').onclick=()=>{drawer(false);$('cancel').hidden=false;$('connection').showModal()}
 $('cancel').onclick=()=>$('connection').close()
-$('connect').onsubmit=async e=>{
+let saved
+function updateTokenField(){
+  const reuse=saved && saved.url===$('address').value.trim().replace(/\/+$/,'')
+  $('token').required=!reuse
+  $('token').placeholder=reuse?'Gespeicherten Token verwenden':'Token aus .state/api-token'
+}
+$('address').oninput=updateTokenField
+$('forget').onclick=async()=>{
+  try{
+    await transport({vault:'forget'})
+    location.reload()
+  }catch(e){$('problem').textContent=e.message}
+}
+$('connect').onsubmit=e=>{
   e.preventDefault()
-  const credentials={url:$('address').value.trim().replace(/\/+$/,''),token:$('token').value.trim()}
-  $('join').disabled=true
+  const url=$('address').value.trim().replace(/\/+$/,'')
+  const token=$('token').value.trim()
+  if(token)return connect({url,token})
+  if(saved?.url===url)return connect(saved)
+  $('problem').textContent='Controller-Token eingeben'
+}
+async function connect(credentials){
+  $('join').disabled=$('forget').disabled=true
   try {
     const list=await request('',null,'',credentials)
     if(!Array.isArray(list))throw Error('Unerwartete Antwort des Controllers')
     account=await request('/account',null,'',credentials)
+    if(credentials!==saved){
+      try{
+        await transport({vault:'save',data:credentials})
+        saved=credentials
+        $('forget').hidden=false
+        updateTokenField()
+      }catch{
+        alert('Verbindung nur für diese Sitzung möglich. Die Zugangsdaten konnten nicht sicher gespeichert werden. Frühere Anmeldedaten können noch gespeichert sein.')
+      }
+    }
     projects=list
     config=credentials
     $('token').value=''
@@ -377,7 +406,7 @@ $('connect').onsubmit=async e=>{
     loadModels()
     select(projects[0]?.id)
   }catch(e){$('problem').textContent=e.message}
-  finally{$('join').disabled=false}
+  finally{$('join').disabled=$('forget').disabled=false}
 }
 $('newProject').onclick=()=>{drawer(false);$('create').showModal();$('name').focus()}
 $('back').onclick=()=>$('create').close()
@@ -439,7 +468,22 @@ $('prompt').onkeydown=e=>{
   if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&innerWidth>740){e.preventDefault();$('composer').requestSubmit()}
 }
 if(window.desktop)$('address').value='http://127.0.0.1:8765'
-$('connection').showModal()
+async function restore(){
+  try{
+    saved=await transport({vault:'load'})
+    if(saved){
+      $('forget').hidden=false
+      $('address').value=saved.url
+      updateTokenField()
+      await connect(saved)
+    }
+  }catch{
+    $('forget').hidden=false
+    $('problem').textContent='Gespeicherte Anmeldung konnte nicht geladen werden.'
+  }
+  if(!config)$('connection').showModal()
+}
+restore()
 function poll(){
   refresh()
   setTimeout(poll,actions.size||project()?.progress?850:2500)

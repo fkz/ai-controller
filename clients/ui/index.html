@@ -32,7 +32,8 @@
 <p>Verbinde dich mit deinem Server, um Projekte zu öffnen und mit Codex zu arbeiten.</p>
 <label>Serveradresse<input type="url" required id="address" placeholder="https://controller.example.org" autocomplete="off"></label>
 <label>Controller-Token<input type="password" id="token" required autocomplete="off" placeholder="Token aus .state/api-token"></label>
-<p>Der Token bleibt nur für diese App-Sitzung im Speicher. Die Anmeldung bei ChatGPT erfolgt separat.</p>
+<p>Die App speichert die Verbindung verschlüsselt auf diesem Gerät. Die Anmeldung bei ChatGPT erfolgt separat.</p>
+<button type="button" id="forget" hidden>Gespeicherte Verbindung löschen</button>
 <div id="problem" role="alert"></div>
 <footer><button id="cancel" type="button" hidden>Zurück</button><button class="primary" id="join">Verbinden →</button></footer>
 </form></dialog>
