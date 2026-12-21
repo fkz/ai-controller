@@ -72,7 +72,7 @@ function recordTiming(entry){
   showDiagnostics()
 }
 function showDiagnostics(){
-  if(!$('diagnostics').open)return
+  if(!$('connection').open||$('diagnostics').hidden)return
   const rows=[...Array.from(runningRequests,r=>({...r,ms:performance.now()-r.started,result:'Läuft'})),...timings]
   $('timings').replaceChildren(...rows.map(r=>{
     const row=el('div','','timing')
@@ -81,8 +81,6 @@ function showDiagnostics(){
   }))
   $('noTimings').hidden=rows.length>0
 }
-$('diagnosticButton').onclick=()=>{drawer(false);$('diagnostics').showModal();showDiagnostics()}
-$('closeDiagnostics').onclick=()=>$('diagnostics').close()
 $('clearTimings').onclick=()=>{timings=[];try{localStorage.removeItem('slowRequests')}catch{};showDiagnostics()}
 setInterval(()=>{updateLoading();showDiagnostics()},250)
 window.receive = (id, result, failure) => {
@@ -303,6 +301,7 @@ function render(){
   $('warning').hidden=!$('warning').textContent
   $('account').textContent=account.state==='connected'?'ChatGPT abmelden':account.state==='pending'?'Anmeldung läuft …':account.state==='checking'?'Kontostatus wird geprüft …':'ChatGPT anmelden'
   $('account').disabled=account.state==='pending'||account.state==='checking'||!!accountRequest?.manual
+  $('accountStatus').textContent=({connected:'Angemeldet',pending:'Anmeldung läuft …',checking:'Kontostatus wird geprüft …',error:'Anmeldung fehlgeschlagen',disconnected:'Nicht angemeldet'})[account.state]||''
   $('login').hidden=!account.code
   $('code').textContent=account.code||''
   if(account.state==='error'&&!error){
@@ -484,8 +483,14 @@ async function manageLogin(){
   accountRequest=task
   $('account').disabled=true
   error=''
-  try{const info=await request('/account',{action:logout?'logout':'login'});if(config===origin)account=info}
-  catch(e){if(config===origin)error=e.message}
+  $('accountProblem').hidden=true
+  try{
+    const info=await request('/account',{action:logout?'logout':'login'})
+    if(config===origin){
+      account=info
+      if(!logout&&info.state==='pending')$('connection').close()
+    }
+  }catch(e){if(config===origin){error=e.message;$('accountProblem').textContent=e.message;$('accountProblem').hidden=false}}
   finally{if(accountRequest===task)accountRequest=null;render()}
 }
 $('account').onclick=manageLogin
@@ -499,7 +504,28 @@ $('usageTab').onclick=()=>selectTab('usage')
 $('chatTab').onclick=()=>selectTab('history')
 $('filesTab').onclick=()=>selectTab('files')
 $('connection').oncancel=e=>{if(!config)e.preventDefault()}
-$('settings').onclick=()=>{drawer(false);$('cancel').hidden=false;$('connection').showModal()}
+function selectSettings(section){
+  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['diagnosticsTab','diagnostics']]){
+    const active=panel===section
+    $(tab).setAttribute('aria-pressed',String(active))
+    $(panel).hidden=!active
+  }
+  $('join').hidden=section!=='connect'
+  $('connection').classList.toggle('diagnostics-view',section==='diagnostics')
+  showDiagnostics()
+}
+$('settings').onclick=()=>{
+  if(!config)return
+  drawer(false)
+  $('connectionBrand').hidden=true
+  $('settingsTitle').textContent='Einstellungen'
+  $('settingsTabs').hidden=$('cancel').hidden=false
+  selectSettings('connect')
+  $('connection').showModal()
+}
+$('connectionTab').onclick=()=>selectSettings('connect')
+$('accountTab').onclick=()=>selectSettings('accountSettings')
+$('diagnosticsTab').onclick=()=>selectSettings('diagnostics')
 $('cancel').onclick=()=>$('connection').close()
 let saved
 function updateTokenField(){

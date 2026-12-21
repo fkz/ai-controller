@@ -11,9 +11,7 @@
   <button id="newProject" class="primary">＋ Neues Projekt</button>
   <small>PROJEKTE</small>
   <nav id="list"></nav>
-  <button id="account">ChatGPT anmelden</button>
-  <button id="diagnosticButton">◷ &nbsp; Antwortzeiten</button>
-  <button id="settings">⚙ &nbsp; Verbindung</button>
+  <button id="settings">⚙ &nbsp; Einstellungen</button>
 </aside>
 <main>
 <header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><span id="status"></span><button id="toggle" hidden></button></header>
@@ -27,17 +25,37 @@
 <div id="progress" hidden><span id="step" role="status"></span><time id="elapsed"></time></div>
 <div class="box"><textarea id="prompt" rows="2" placeholder="Aufgabe für Codex …" aria-label="Nachricht"></textarea><button class="primary" id="send" aria-label="Senden">↑</button></div><div class="options"><select id="model" aria-label="Codex-Modell"></select><select id="effort" aria-label="Denkstufe" title="Denkstufe"></select><div id="hint"></div></div></form>
 </main>
-<dialog id="connection"><form id="connect">
-<div class="brand"><b class="logo">›_</b> AI Controller</div>
-<h1>Controller verbinden</h1>
+<dialog id="connection" aria-labelledby="settingsTitle">
+<div id="connectionBrand" class="brand"><b class="logo">›_</b> AI Controller</div>
+<h1 id="settingsTitle">Controller verbinden</h1>
+<div id="settingsTabs" role="group" aria-label="Einstellungsbereich" hidden>
+<button type="button" id="connectionTab" aria-pressed="true">Verbindung</button>
+<button type="button" id="accountTab" aria-pressed="false">ChatGPT</button>
+<button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
+</div>
+<form id="connect">
 <p>Verbinde dich mit deinem Server, um Projekte zu öffnen und mit Codex zu arbeiten.</p>
 <label>Serveradresse<input type="url" required id="address" placeholder="https://controller.example.org" autocomplete="off"></label>
 <label>Controller-Token<input type="password" id="token" required autocomplete="off" placeholder="Token aus .state/api-token"></label>
 <p>Die App speichert die Verbindung verschlüsselt auf diesem Gerät. Die Anmeldung bei ChatGPT erfolgt separat.</p>
 <button type="button" id="forget" hidden>Gespeicherte Verbindung löschen</button>
 <div id="problem" role="alert"></div>
-<footer><button id="cancel" type="button" hidden>Zurück</button><button class="primary" id="join">Verbinden →</button></footer>
-</form></dialog>
+</form>
+<section id="accountSettings" hidden>
+<h2>ChatGPT-Konto</h2>
+<p id="accountStatus" role="status"></p>
+<p>Die Anmeldung gilt für alle Abo-Projekte auf diesem Controller.</p>
+<p id="accountProblem" role="alert" hidden></p>
+<button id="account">ChatGPT anmelden</button>
+</section>
+<section id="diagnostics" hidden>
+<h2>Antwortzeiten</h2>
+<p>Laufende Anfragen und die letzten 100 Vorgänge ab einer Sekunde. Die Messung erfolgt in dieser App und umfasst Übertragung und Verarbeitung bis zur Antwort.</p>
+<div id="timings"></div><p id="noTimings">Noch keine langsamen Anfragen aufgezeichnet.</p>
+<button id="clearTimings">Verlauf löschen</button>
+</section>
+<footer><button id="cancel" type="button" hidden>Schließen</button><button class="primary" type="submit" form="connect" id="join">Verbinden →</button></footer>
+</dialog>
 <dialog id="create"><form id="projectForm"><h1>Neues Projekt</h1>
 <label>Projektname<input id="name" required maxlength="128" placeholder="Meine Webseite"></label>
 <label>Codex-Zugang<select id="method"><option value="chatgpt">ChatGPT-Abo</option><option value="api-key">API-Key · nach Verbrauch</option></select></label>
@@ -50,9 +68,5 @@
 </form></dialog>
 <script src="markdown-it.min.js"></script>
 <script src="markdown.js"></script>
-<dialog id="diagnostics"><h1>Antwortzeiten</h1>
-<p>Laufende Anfragen und die letzten 100 Vorgänge ab einer Sekunde. Die Messung erfolgt in dieser App und umfasst Übertragung und Verarbeitung bis zur Antwort.</p>
-<div id="timings"></div><p id="noTimings">Noch keine langsamen Anfragen aufgezeichnet.</p>
-<footer><button id="clearTimings">Verlauf löschen</button><button id="closeDiagnostics" class="primary">Schließen</button></footer></dialog>
 <script src="app.js"></script>
 </body></html>
