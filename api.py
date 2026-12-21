@@ -320,7 +320,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         with writer(pid):
             latest = projects()[pid]
             target = latest if chat_id == "main" else latest["chats"][chat_id]
-            for field in ("session", "model", "effort"):
+            for field in ("session", "model", "effort", "sessionEffort"):
                 if field in thread:
                     target[field] = thread[field]
             latest["models"] = p["models"]
@@ -482,9 +482,10 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 raise Conflict("Denkstufe konnte nicht eingestellt werden")
         thread["model"] = actual_model
         thread["effort"] = effort
+        thread["sessionEffort"] = effort or level.get("currentValue")
         persist()
         phase(p, "working")
-        record(dict(role="user", text=prompt, model=thread["model"], effort=effort or level.get("currentValue"), requestId=request_id))
+        record(dict(role="user", text=prompt, model=thread["model"], effort=thread["sessionEffort"], requestId=request_id))
         result = rpc(
             3,
             "session/prompt",
@@ -588,7 +589,8 @@ def public(p):
     chats = [{"id": "main", "name": "Hauptchat", "progress": running.get("main")}]
     for cid, item in p.get("chats", {}).items():
         chats.append(dict(id=cid, name=item["name"], progress=running.get(cid),
-                          model=item.get("model"), effort=item.get("effort")))
+                          model=item.get("model"), effort=item.get("effort"),
+                          sessionEffort=item.get("sessionEffort")))
     return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session")} | {
         "chats": chats,
         "exclusive": busy and not running,

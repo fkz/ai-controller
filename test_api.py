@@ -309,7 +309,7 @@ class Lifecycle(unittest.TestCase):
             proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
             return proc
 
-        a, b = session(), session()
+        a, b, c = session(), session(), session()
 
         def started(project):
             self.assertEqual(self.call("")[0]["progress"]["step"], "auth")
@@ -317,13 +317,16 @@ class Lifecycle(unittest.TestCase):
         with patch.object(account, "models", return_value=["a", "b"]), patch.object(
             account, "access", return_value="test"
         ), patch.object(api, "start", side_effect=started) as start, patch.object(
-            worker, "connect", side_effect=[a, b]
+            worker, "connect", side_effect=[a, b, c]
         ):
             self.assertEqual(self.call("/models"), ["a", "b"])
             self.call(route, dict(prompt="bad", model="missing"), 409)
             start.assert_not_called()
             self.call(route, dict(prompt="hi", model="b", effort="high", requestId="client"))
             self.call(route, dict(prompt="more"))
+            self.assertEqual(self.call("")[0]["sessionEffort"], "high")
+            self.call(route, dict(prompt="auto", effort=None))
+            self.assertEqual(self.call("")[0]["sessionEffort"], "low")
         for proc in (a, b):
             calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
             self.assertEqual(calls[2]["method"], "session/set_config_option")
@@ -333,7 +336,7 @@ class Lifecycle(unittest.TestCase):
         result = self.call("")[0]
         self.assertIsNone(result["progress"])
         self.assertEqual(result["model"], "b")
-        self.assertEqual(result["effort"], "high")
+        self.assertIsNone(result["effort"])
         self.assertEqual(result["efforts"]["b"], ["low", "high"])
         self.assertEqual(result["models"], ["a", "b"])
         self.assertEqual(

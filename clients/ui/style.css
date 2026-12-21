@@ -75,3 +75,4 @@ nav .children span,nav .children time{display:block}
 nav .children time,nav .add{color:var(--accent)}
 nav .children time{margin-top:3px;font-weight:400}
 nav .children .waiting{color:#ffd891}
+@media(max-width:600px){.options #effort{max-width:100%}}

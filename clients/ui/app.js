@@ -27,7 +27,7 @@ async function loadModels(){
 }
 $('model').onchange=()=>{
   choices.set(draftKey(),{model:$('model').value,effort:''})
-  renderModels(project(),false)
+  renderModels({...project(),...selectedChat()},false)
 }
 $('effort').onchange=()=>choices.set(draftKey(),{model:$('model').value,effort:$('effort').value})
 const effortNames={none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch'}
@@ -44,10 +44,12 @@ function renderModels(p,busy){
   menu.disabled=busy||!available.length
   const level=$('effort')
   const levels=p.efforts?.[menu.value]??catalog[menu.value]??[]
-  const key=JSON.stringify([menu.value,levels])
+  const active=menu.value===p.model?p.sessionEffort:null
+  const label=active?'Denken: Sitzung ('+(effortNames[active]||active)+')':'Denken: Sitzung'
+  const key=JSON.stringify([menu.value,levels,label])
   if(level.dataset.list!==key){
     level.dataset.list=key
-    level.replaceChildren(new Option(menu.value?'Denken: Sitzung':'Modell wählen',''),
+    level.replaceChildren(new Option(menu.value?label:'Modell wählen',''),
       ...levels.map(v=>new Option('Denken: '+(effortNames[v]||v),v)))
   }
   const effort=choices.get(draftKey())?.effort??p.effort
