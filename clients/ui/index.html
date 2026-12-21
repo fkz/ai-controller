@@ -17,6 +17,7 @@
 <main>
 <header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><span id="status"></span><button id="toggle" hidden></button></header>
 <section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
+<section id="chatBar" hidden><select id="chatList" aria-label="Chat auswählen"></select><button id="newChat">+ Neuer Chat</button></section>
 <div id="warning" hidden></div>
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
 <div id="feed"></div>
@@ -39,5 +40,10 @@
 <label>Codex-Zugang<select id="method"><option value="chatgpt">ChatGPT-Abo</option><option value="api-key">API-Key · nach Verbrauch</option></select></label>
 <p>Beim ersten Prompt startet eine kostenpflichtige VM. Abo-Projekte verwenden die gemeinsame ChatGPT-Anmeldung des Controllers.</p>
 <footer><button id="back" type="button">Abbrechen</button><button class="primary">Anlegen</button></footer></form></dialog>
+<dialog id="chatDialog"><form id="chatForm"><h1>Neuer Chat</h1>
+<label>Chatname<input id="chatName" required maxlength="128" placeholder="Tests schreiben"></label>
+<div id="chatError" role="alert"></div>
+<footer><button id="cancelChat" type="button">Abbrechen</button><button id="addChat" class="primary">Anlegen</button></footer>
+</form></dialog>
 <script src="app.js"></script>
 </body></html>

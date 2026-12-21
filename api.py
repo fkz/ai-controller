@@ -65,6 +65,9 @@ def init():
     """
     )
 
+    if "chat" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
+        db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
+
 
 def save(p, status):
     p["status"] = status
@@ -79,21 +82,21 @@ def projects():
         return {k: json.loads(v) for k, v in db.execute("SELECT id,body FROM projects")}
 
 
-def event(p, body):
+def event(p, body, chat_id="main"):
     with db_lock, db:
         db.execute(
-            "INSERT INTO events(project,ts,body) VALUES(?,?,?)",
-            (p["id"], time.time(), json.dumps(body)),
+            "INSERT INTO events(project,ts,body,chat) VALUES(?,?,?,?)",
+            (p["id"], time.time(), json.dumps(body), chat_id),
         )
 
 
-def history(p):
+def history(p, chat_id=None):
     with db_lock:
         return [
             dict(seq=i, time=t, event=json.loads(b))
             for i, t, b in db.execute(
-                "SELECT seq,ts,body FROM events WHERE project=? ORDER BY seq",
-                (p["id"],),
+                "SELECT seq,ts,body FROM events WHERE project=? AND (? IS NULL OR chat=?) ORDER BY seq",
+                (p["id"], chat_id, chat_id),
             )
         ]
 
@@ -167,7 +170,12 @@ def stop(p):
     save(p, "off")
 
 
-def chat(p, prompt, model=None, request_id=None):
+def chat(p, prompt, model=None, request_id=None, chat_id="main"):
+    thread = p if chat_id == "main" else p["chats"][chat_id]
+
+    def record(body):
+        event(p, body, chat_id)
+
     subscription = p.get("auth") == "chatgpt"
     if subscription:
         access = account.access()
@@ -203,7 +211,7 @@ def chat(p, prompt, model=None, request_id=None):
             if "method" in msg:
                 if "id" in msg:
                     if msg["method"] == "session/request_permission":
-                        event(p, {"permission": "cancelled"})
+                        record({"permission": "cancelled"})
                         send(
                             dict(
                                 id=msg["id"],
@@ -233,7 +241,7 @@ def chat(p, prompt, model=None, request_id=None):
                         phase(p, "answer")
                     elif kind == "agent_thought_chunk":
                         phase(p, "thinking")
-                    event(p, update)
+                    record(update)
                 continue
             if msg.get("id") == i:
                 if "error" in msg:
@@ -247,11 +255,11 @@ def chat(p, prompt, model=None, request_id=None):
             rpc(4, "authenticate", {"methodId": "api-key"})
         params = dict(cwd="/home/runner/workspace", mcpServers=[])
         phase(p, "session")
-        if p.get("session"):
-            session = rpc(2, "session/load", dict(params, sessionId=p["session"]))
+        if thread.get("session"):
+            session = rpc(2, "session/load", dict(params, sessionId=thread["session"]))
         else:
             session = rpc(2, "session/new", params)
-            p["session"] = session["sessionId"]
+            thread["session"] = session["sessionId"]
         option = next(
             (o for o in session.get("configOptions", []) if o["id"] == "model"), {}
         )
@@ -267,7 +275,7 @@ def chat(p, prompt, model=None, request_id=None):
             changed = rpc(
                 5,
                 "session/set_config_option",
-                dict(sessionId=p["session"], configId="model", value=selected),
+                dict(sessionId=thread["session"], configId="model", value=selected),
             )
             if not any(
                 o["id"] == "model" and o["currentValue"] == selected
@@ -277,13 +285,13 @@ def chat(p, prompt, model=None, request_id=None):
         p["model"] = selected or option.get("currentValue")
         save(p, "running")
         phase(p, "working")
-        event(p, dict(role="user", text=prompt, model=p["model"], requestId=request_id))
+        record(dict(role="user", text=prompt, model=p["model"], requestId=request_id))
         result = rpc(
             3,
             "session/prompt",
-            dict(sessionId=p["session"], prompt=[dict(type="text", text=prompt)]),
+            dict(sessionId=thread["session"], prompt=[dict(type="text", text=prompt)]),
         )
-        event(p, result)
+        record(result)
         return result
     finally:
         finished.set()
@@ -366,7 +374,10 @@ def monitor():
 
 
 def public(p):
-    return {k: v for k, v in p.items() if k != "snapshot"} | {
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session")} | {
+        "chats": [{"id": "main", "name": "Hauptchat"}] + [
+            {"id": key, "name": item["name"]} for key, item in p.get("chats", {}).items()
+        ],
         "backed_up": bool(p.get("snapshot")),
         "auth": p.get("auth", "api-key"),
         "busy": p["id"] in locks and locks[p["id"]].locked(),
@@ -447,7 +458,10 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "usage":
                     return self.reply(200, usage.report(history(p)))
                 if action == "history":
-                    return self.reply(200, history(p))
+                    cid = urllib.parse.parse_qs(url.query).get("chatId", ["main"])[0]
+                    if cid != "main" and cid not in p.get("chats", {}):
+                        return self.reply(404, {"error": "Unknown chat"})
+                    return self.reply(200, history(p, cid))
                 if action == "files":
                     return self.reply(200, p.get("snapshot", {}).get("files", {}))
                 if action == "download":
@@ -459,7 +473,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise Conflict("Project busy")
             try:
                 p = projects()[pid]
+                if action == "chats":
+                    name = body.get("name")
+                    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 128:
+                        return self.reply(400, {"error": "Invalid chat name"})
+                    cid = uuid.uuid4().hex
+                    p.setdefault("chats", {})[cid] = {"name": name.strip()}
+                    save(p, p["status"])
+                    return self.reply(201, {"id": cid, "name": name.strip()})
                 if action == "chat":
+                    cid = body.get("chatId", "main")
+                    if not isinstance(cid, str) or (cid != "main" and cid not in p.get("chats", {})):
+                        return self.reply(404, {"error": "Unknown chat"})
                     prompt = body.get("prompt")
                     if not isinstance(prompt, str) or not prompt.strip():
                         return self.reply(400, {"error": "Missing prompt"})
@@ -479,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
                     active[pid] = dict(step="auth", started=time.time())
                     try:
-                        result = chat(p, prompt, model, rid)
+                        result = chat(p, prompt, model, rid, cid)
                     finally:
                         touch(pid)
                 elif action in ("start", "stop"):

@@ -1,6 +1,6 @@
 # AI Controller
 
-Ein kleiner Dienst für einen einzelnen vertrauenswürdigen Nutzer. Die Steuerung läuft auf einem dauerhaften Rechner. Jedes Projekt hat eine Codex-Unterhaltung und höchstens eine aktive Hetzner-VM. Der erste Prompt startet die VM. Weitere Prompts verwenden die gleiche ACP-Session. Nach einem erfolgreichen Stop liegen die Dateien auf einer Hetzner Storage Box, während SQLite den Chat auf dem Controller verfügbar hält.
+Ein kleiner Dienst für einen einzelnen vertrauenswürdigen Nutzer. Die Steuerung läuft auf einem dauerhaften Rechner. Jedes Projekt unterstützt mehrere Codex-Unterhaltungen und höchstens eine aktive Hetzner-VM. Der erste Prompt startet die VM. Über **+ Neuer Chat** eine Unterhaltung anlegen und über die Auswahlliste wechseln. Jeder Chat hat seine eigene ACP-Session und seinen eigenen Verlauf. Bestehende Unterhaltungen erscheinen im Hauptchat. Dateien, VM und Verbrauch sind projektweit gemeinsam. Pro Projekt läuft jeweils ein Auftrag. Nach einem erfolgreichen Stop liegen die Dateien auf einer Hetzner Storage Box, während SQLite den Chat auf dem Controller verfügbar hält.
 
 ## Lokal starten
 

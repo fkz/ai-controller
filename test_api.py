@@ -80,7 +80,7 @@ class Lifecycle(unittest.TestCase):
             "create",
             return_value={"id": 123, "public_net": {"ipv4": {"ip": "localhost"}}},
         ) as create, patch.object(worker, "ready") as ready, patch.object(
-            worker, "connect", side_effect=[a, b]
+            worker, "connect", side_effect=[a, b, adapter("other", "answer")]
         ), patch.object(
             worker, "backup"
         ), patch.object(
@@ -107,6 +107,16 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(load["method"], "session/load")
             self.assertEqual(load["params"]["sessionId"], "first")
             self.assertEqual(len(self.call("/history")), 9)
+            cid = self.call("/chats", {"name": "Zwei"}, 201)["id"]
+            path = "/history?chatId=" + cid
+            self.assertEqual(self.call(path), [])
+            self.call("/chat", {"chatId": cid, "prompt": "new"})
+            self.assertEqual(self.call(path)[0]["event"]["text"], "new")
+            self.assertEqual(len(self.call("/history")), 9)
+            project = api.projects()[pid]
+            self.assertEqual(project["session"], "first")
+            self.assertEqual(project["chats"][cid]["session"], "other")
+            self.call("/chat", {"chatId": "missing", "prompt": "x"}, 404)
 
     def test_controller_account(self):
         self.assertEqual(self.call("/account")["state"], "disconnected")

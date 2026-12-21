@@ -69,10 +69,36 @@ document.querySelector('main').addEventListener('click',e=>{
     drawer(false)
   }
 },true)
-function select(id) {
-  if(current) drafts.set(current,$('prompt').value)
+const selectedChats=new Map()
+const chatId=()=>selectedChats.get(current)||'main'
+const draftKey=()=>current+'/'+chatId()
+$('chatList').onchange=e=>select(current,e.target.value)
+$('newChat').onclick=()=>{
+  $('chatName').value=''
+  $('chatError').textContent=''
+  $('chatDialog').showModal()
+  $('chatName').focus()
+}
+$('cancelChat').onclick=()=>$('chatDialog').close()
+$('chatForm').onsubmit=async e=>{
+  e.preventDefault()
+  const id=current, name=$('chatName').value.trim()
+  if(!name||$('addChat').disabled)return
+  $('addChat').disabled=true
+  try{
+    const chat=await request('/'+id+'/chats',{name})
+    if(current!==id)return
+    if(!project().chats.some(c=>c.id===chat.id))project().chats.push(chat)
+    $('chatDialog').close()
+    select(id,chat.id)
+  }catch(e){$('chatError').textContent=e.message}
+  finally{$('addChat').disabled=false}
+}
+function select(id,cid) {
+  if(current) drafts.set(draftKey(),$('prompt').value)
   current=id
-  $('prompt').value=drafts.get(id)||''
+  if(cid)selectedChats.set(id,cid)
+  $('prompt').value=drafts.get(draftKey())||''
   error=''
   files=false
   usage=false
@@ -93,6 +119,15 @@ function render(){
   }))
   $('title').textContent=p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p
+  $('chatBar').hidden=!p?.chats||files||usage
+  if(p?.chats){
+    const list=$('chatList'), signature=JSON.stringify(p.chats)
+    if(list.dataset.signature!==signature){
+      list.replaceChildren(...p.chats.map(c=>new Option(c.name,c.id)))
+      list.dataset.signature=signature
+    }
+    list.value=chatId()
+  }
   $('composer').hidden=!p||files||usage
   $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
   $('warning').textContent=error||(p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':'')
@@ -116,6 +151,7 @@ function render(){
   const busy=p.busy||actions.has(current)
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
   $('send').disabled=busy||p.status==='deleting'
+  $('newChat').disabled=busy
   $('toggle').disabled=busy
   const task=actions.get(current)
   renderModels(p,busy)
@@ -140,7 +176,7 @@ function empty(title,description,create=false){
   return n
 }
 function show(data,p) {
-  const task=actions.get(p.id)
+  const task=actions.get(p.id)?.chatId===chatId()?actions.get(p.id):null
   const signature=JSON.stringify([p.id,files,usage,data,task?.requestId])
   if(signature===lastView)return
   const feed=$('feed')
@@ -215,8 +251,10 @@ async function refresh(){
     render()
     const p=project(), tab=usage?'usage':files?'files':'history'
     if(!p)return
-    const data=await request('/'+p.id+'/'+tab)
-    if(current===p.id&&tab===(usage?'usage':files?'files':'history')&&config===origin)show(data,p)
+    const cid=chatId()
+    const query=tab==='history'&&cid!=='main'?'?chatId='+encodeURIComponent(cid):''
+    const data=await request('/'+p.id+'/'+tab+query)
+    if(cid===chatId()&&current===p.id&&tab===(usage?'usage':files?'files':'history')&&config===origin)show(data,p)
   }catch(e){$('warning').hidden=false;$('warning').textContent=e.message}
   finally{polling=false}
 }
@@ -253,6 +291,7 @@ $('connect').onsubmit=async e=>{
     $('connection').close()
     current=null
     drafts.clear()
+    selectedChats.clear()
     choices.clear()
     models=[]
     loadModels()
@@ -279,7 +318,10 @@ async function action(method,body={}){
   if(!p||actions.has(p.id))return
   error=''
   const task={started:Date.now()/1000,label:{stop:'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
+  const key=draftKey()
   if(body.prompt){
+    body.chatId=chatId()
+    drafts.delete(key)
     body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
     Object.assign(task,body)
     $('prompt').value=''
@@ -296,8 +338,8 @@ async function action(method,body={}){
     if(body.prompt)choices.delete(p.id)
   }
   catch(e){
-    if(p.id!==current&&body.prompt&&!drafts.get(p.id))drafts.set(p.id,body.prompt)
-    if(p.id===current){
+    if(key!==draftKey()&&body.prompt&&!drafts.get(key))drafts.set(key,body.prompt)
+    if(key===draftKey()){
       error=e.message.replace(/^Error invoking remote method .*?Error: /,'')
       if(body.prompt&&!$('prompt').value)$('prompt').value=body.prompt
     }
