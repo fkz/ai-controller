@@ -10,6 +10,7 @@ import urllib.error
 
 import api
 import account
+import agy_login
 import usage
 import storage
 import worker
@@ -104,11 +105,41 @@ class Lifecycle(unittest.TestCase):
         self.call(path + "/chats", dict(chatId=cid, name=" Reisen "))
         self.assertEqual(api.projects()[pid]["chats"][cid]["name"], "Reisen")
 
+    def test_google_login(self):
+        self.call("/google", token="bad", code=401)
+        self.assertEqual(self.call("/google")["state"], "disconnected")
+        proc = Mock(returncode=0, stdout=io.StringIO("https://accounts.google.com/test\n"))
+        with patch.object(agy_login.subprocess, "Popen", return_value=proc):
+            self.assertEqual(self.call("/google", {"action": "login"})["state"], "pending")
+            token = agy_login.credentials()[0]
+            token.parent.mkdir(parents=True)
+            token.write_text("test-only")
+            self.assertEqual(self.call("/google", {"action": "confirm", "code": "abc"}),
+                             {"state": "connected"})
+            proc.communicate.assert_called_once_with("abc\n", timeout=60)
+            self.assertEqual(agy_login.access(), "dGVzdC1vbmx5 -")
+            self.call("/google", {"action": "logout"})
+            self.assertFalse(token.exists())
+
+    def test_chat_auth(self):
+        p = self.call("", {"name": "mixed"}, 201)
+        path = "/" + p["id"]
+        self.call(path + "/chats", {"auth": "invalid"}, 400)
+        for auth, agent in api.AGENTS.items():
+            chat = self.call(path + "/chats", {"auth": auth}, 201)
+            self.assertEqual(chat["agent"], agent)
+            self.assertEqual(self.call()[0]["chats"][-1]["auth"], auth)
+        with patch.object(worker, "create") as create:
+            self.call(path + "/chat", {"chatId": self.call()[0]["chats"][3]["id"],
+                                      "prompt": "hello"}, 409)
+            create.assert_not_called()
+
     def test_parallel_chats(self):
         from concurrent.futures import ThreadPoolExecutor
 
         pid = self.call("", {"name": "demo"}, 201)["id"]
         path = "/" + pid
+        self.enterContext(patch.object(agy_login, "access", return_value="google-token"))
         ready, boot = threading.Event(), threading.Event()
         entered, release = threading.Event(), threading.Event()
 
@@ -117,6 +148,8 @@ class Lifecycle(unittest.TestCase):
             self.assertTrue(boot.wait(5))
 
         def connect(project, access, cid):
+            self.assertEqual(project["agent"], "codex" if cid == "main" else "antigravity")
+            self.assertEqual(access, "token" if cid == "main" else "google-token")
             if cid == "main":
                 entered.set()
                 self.assertTrue(release.wait(5))
@@ -131,7 +164,7 @@ class Lifecycle(unittest.TestCase):
             future = pool.submit(self.call, path + "/chat", dict(prompt="first"))
             try:
                 self.assertTrue(ready.wait(5))
-                cid = self.call(path + "/chats", {"name": "Second"}, 201)["id"]
+                cid = self.call(path + "/chats", {"name": "Second", "auth": "google"}, 201)["id"]
                 boot.set()
                 self.assertTrue(entered.wait(5))
                 self.call(path + "/chat", dict(prompt="duplicate"), 409)
@@ -472,6 +505,20 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(
             json.loads(proc.stdin.getvalue().splitlines()[1])["params"]["methodId"],
             "api-key",
+        )
+
+    def test_antigravity(self):
+        p = self.call("", {"name": "legacy", "auth": "gemini-api-key"}, 201)
+        self.assertEqual(p["agent"], "antigravity")
+        proc = adapter("old", "test")
+        with patch.object(api, "start"), patch.object(
+            worker, "connect", return_value=proc
+        ), patch.object(worker, "secret") as secret:
+            self.call("/" + p["id"] + "/chat", {"prompt": "hello"})
+            secret.assert_called_once_with("gemini")
+        self.assertEqual(
+            json.loads(proc.stdin.getvalue().splitlines()[1])["params"]["methodId"],
+            "gemini-api-key",
         )
 
     def test_integrity(self):

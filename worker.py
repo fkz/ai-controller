@@ -12,6 +12,18 @@ import urllib.parse
 SECRETS = Path(os.getenv("CREDENTIALS_DIRECTORY", ".secrets")).resolve()
 STATE = Path(".state").resolve()
 SSH_KEY = STATE / "worker"
+CODEX_SETUP = """    apt-get install -y git npm
+    npm install -g node@22
+    export PATH=/usr/local/bin:$PATH
+    npm install -g @openai/codex@0.178.0 @agentclientprotocol/codex-acp@2.16.1
+    codex-acp --version"""
+ANTIGRAVITY_SETUP = """    apt-get install -y curl
+    curl -fsSL --retry 3 https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz -o /root/agy.tar.gz
+    echo '30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0  /root/agy.tar.gz' | sha512sum -c -
+    tar xzf /root/agy.tar.gz -C /usr/local/bin antigravity
+    mv /usr/local/bin/antigravity /usr/local/bin/agy
+    chmod 755 /usr/local/bin/agy
+    rm /root/agy.tar.gz"""
 BOOT = """#cloud-config
 ssh_pwauth: false
 disable_root: false
@@ -26,11 +38,7 @@ runcmd:
     install -d -o runner -g runner /home/runner/workspace /home/runner/.codex
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y git npm
-    npm install -g node@22
-    export PATH=/usr/local/bin:$PATH
-    npm install -g @openai/codex@0.178.0 @agentclientprotocol/codex-acp@2.16.1
-    codex-acp --version
+{setup}
     touch /var/lib/ai-ready
 """
 
@@ -110,7 +118,9 @@ def create(p):
             server_type=os.getenv("SERVER_TYPE", "cx23"),
             location=os.getenv("LOCATION", "fsn1"),
             labels={"ai-project": p["id"], "ai-instance": p["instance"]},
-            user_data=BOOT.format(key=SSH_KEY.with_suffix(".pub").read_text().strip()),
+            user_data=BOOT.format(
+                setup=CODEX_SETUP + "\n" + ANTIGRAVITY_SETUP,
+                key=SSH_KEY.with_suffix(".pub").read_text().strip()),
         ),
     )["server"]
 
@@ -164,8 +174,8 @@ def backup(p, folder):
     cmd = """set -e
 pkill -KILL -u runner || true
 cd /home/runner
-runuser -u runner -- mkdir -p worktrees
-runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' -czf - workspace worktrees .codex"""
+runuser -u runner -- mkdir -p worktrees .gemini .agy-chats
+runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' --exclude='antigravity-oauth-token*' -czf - workspace worktrees .codex .gemini .agy-chats"""
     with (folder / "state.tgz").open("wb") as f:
         subprocess.run(ssh(p, cmd), stdout=f, check=True, timeout=7200)
 
@@ -255,6 +265,34 @@ def connect(p, access=None, chat_id="main"):
         unset credential
         /usr/local/bin/codex-acp
         """
+    elif p.get("auth") in ("google", "gemini-api-key"):
+        # VMs created before the upgrade need the second CLI on first use.
+        install = "set -eu\nexport DEBIAN_FRONTEND=noninteractive\n" + ANTIGRAVITY_SETUP
+        subprocess.run(ssh(p, "flock /run/agy-install.lock sh -c " + shlex.quote(
+            "test -x /usr/local/bin/agy && exit 0\n" + install)), check=True, timeout=300)
+        script = "export HOME=" + shlex.quote("/home/runner/.agy-chats/" + chat_id) + """
+        set -eu
+        umask 077
+        dir="$HOME/.gemini/antigravity-cli"
+        mkdir -p "$dir"
+        token="$dir/antigravity-oauth-token"
+        trap 'rm -f -- "$token" "$token-unified-session"' EXIT
+        rm -f -- "$token" "$token-unified-session"
+        """
+        if p["auth"] == "google":
+            if not access:
+                raise ValueError("Missing Google login")
+            key = access
+            script += """
+            read -r first second
+            if [ "$first" != - ]; then printf %s "$first" | base64 -d > "$token"; fi
+            if [ "$second" != - ]; then printf %s "$second" | base64 -d > "$token-unified-session"; fi
+            unset first second
+            """
+        else:
+            key = secret("gemini")
+            script += "IFS= read -r GEMINI_API_KEY && export GEMINI_API_KEY\n"
+        script += "/usr/local/bin/agy acp"
     else:
         key = secret("openai")
         script = "IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && exec /usr/local/bin/codex-acp"

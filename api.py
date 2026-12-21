@@ -11,6 +11,7 @@ from pathlib import Path
 import secrets
 from datetime import datetime
 import account
+import agy_login
 import usage
 import shutil
 import sqlite3
@@ -337,17 +338,29 @@ def suggest_name(send, incoming, question, answer):
         return " ".join("".join(chunks).split()).strip('"')[:128]
 
 
+AGENTS = {"chatgpt": "codex", "api-key": "codex",
+          "google": "antigravity", "gemini-api-key": "antigravity"}
+
+
+def chat_auth(p, cid):
+    thread = p if cid == "main" else p["chats"][cid]
+    return thread.get("auth", p.get("auth", "api-key"))
+
+
 def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None):
 
     def record(body):
         event(p, body, chat_id)
 
-    subscription = p.get("auth") == "chatgpt"
-    if subscription:
+    auth = chat_auth(p, chat_id)
+    subscription = auth in ("chatgpt", "google")
+    if auth == "google":
+        access = agy_login.access()
+    elif auth == "chatgpt":
         access = account.access()
     else:
         access = None
-        worker.secret("openai")
+        worker.secret("gemini" if auth == "gemini-api-key" else "openai")
     pid = p["id"]
     with boot_locks.setdefault(pid, threading.Lock()):
         p = projects()[pid]
@@ -362,14 +375,14 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             for field in ("session", "model", "effort", "sessionEffort"):
                 if field in thread:
                     target[field] = thread[field]
-            latest["models"] = p["models"]
-            latest.setdefault("efforts", {}).update(discovered)
+            target["models"] = thread["models"]
+            target.setdefault("efforts", {}).update(discovered)
             save(latest, "running")
 
     answer = []
     discovered = {}
     phase(p, "connect")
-    proc = worker.connect(p, access, chat_id)
+    proc = worker.connect(dict(p, auth=auth, agent=AGENTS[auth]), access, chat_id)
     del access
     # Avoid a fixed wall-clock cutoff on active, long-running turns.
     progress = time.monotonic()
@@ -474,7 +487,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         capabilities = {"elicitation": {"form": {}}} if forms else {}
         rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
         if not subscription:
-            rpc(4, "authenticate", {"methodId": "api-key"})
+            rpc(4, "authenticate", {"methodId": auth})
         params = dict(cwd=worker.directory(chat_id), mcpServers=[])
         phase(p, "session")
         if thread.get("session"):
@@ -486,7 +499,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             (o for o in session.get("configOptions", []) if o["id"] == "model"), {}
         )
         choices = [item["value"] for item in option.get("options", [])]
-        p["models"] = choices
+        thread["models"] = choices
         selected = model
         persist()
         if selected and selected not in choices:
@@ -656,11 +669,15 @@ def public(p):
             ).fetchone()
     for chat_info in chats:
         thread = p if chat_info["id"] == "main" else p["chats"][chat_info["id"]]
+        auth = chat_auth(p, chat_info["id"])
+        chat_info.update(auth=auth, agent=AGENTS[auth], models=thread.get("models", []),
+                         efforts=thread.get("efforts", {}))
         chat_info["completedAt"] = thread.get("completedAt")
     return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt")} | {
         "chats": chats,
         "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
+        "agent": p.get("agent", "codex"),
         "auth": p.get("auth", "api-key"),
         "busy": busy,
         "progress": next(iter(running.values()), None),
@@ -734,6 +751,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, account.models(details=True))
             if not post and parts == ["projects", "models"]:
                 return self.reply(200, account.models())
+            if parts == ["projects", "google"]:
+                if not post:
+                    return self.reply(200, agy_login.status())
+                if body.get("action") == "logout" and active:
+                    raise Conflict("Bitte laufende Aufträge abwarten.")
+                return self.reply(200, agy_login.manage(body.get("action"), body.get("code")))
             if parts == ["projects", "account"]:
                 if not post:
                     return self.reply(200, {**account.status(), "serverVersion": VERSION})
@@ -751,9 +774,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(name, str) or not name.strip() or len(name) > 128:
                     return self.reply(400, {"error": "Invalid project name"})
                 auth = body.get("auth", "chatgpt")
-                if auth not in ("chatgpt", "api-key"):
+                if not isinstance(auth, str) or auth not in AGENTS:
                     return self.reply(400, {"error": "Invalid login method"})
-                p = dict(id=uuid.uuid4().hex, name=name, agent="codex", auth=auth)
+                p = dict(id=uuid.uuid4().hex, name=name, agent=AGENTS[auth], auth=auth)
                 save(p, "off")
                 return self.reply(201, public(p))
             if len(parts) != 3 or parts[0] != "projects":
@@ -794,8 +817,11 @@ class Handler(BaseHTTPRequestHandler):
                     with writer(pid):
                         p = projects()[pid]
                         if not editing:
+                            auth = body.get("auth", chat_auth(p, "main"))
+                            if not isinstance(auth, str) or auth not in AGENTS:
+                                return self.reply(400, {"error": "Invalid auth"})
                             cid = uuid.uuid4().hex
-                            p.setdefault("chats", {})[cid] = dict(name=name, auto_name="name" not in body)
+                            p.setdefault("chats", {})[cid] = dict(name=name, auth=auth, auto_name="name" not in body)
                         elif cid == "main":
                             p["main_name"] = name
                         elif cid in p.get("chats", {}):
@@ -803,7 +829,9 @@ class Handler(BaseHTTPRequestHandler):
                         else:
                             return self.reply(404, {"error": "Unknown chat"})
                         save(p, p["status"])
-                    return self.reply(200 if editing else 201, {"id": cid, "name": name})
+                    auth = chat_auth(p, cid)
+                    return self.reply(200 if editing else 201, dict(id=cid, name=name, auth=auth, agent=AGENTS[auth],
+                                                                   models=[], efforts={}, model=None, effort=None))
                 if action == "chat":
                     if cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
@@ -822,7 +850,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(400, {"error": "Invalid model, effort or requestId"})
                     if (
                         model
-                        and model not in p.get("models", [])
+                        and AGENTS[chat_auth(p, cid)] == "codex"
+                        and model not in settings.get("models", [])
                         and model not in account.models()
                     ):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})

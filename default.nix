@@ -1,8 +1,21 @@
 { pkgs, lib, config, ... }:
 let
+  agy = pkgs.stdenv.mkDerivation {
+    pname = "antigravity-cli";
+    version = "1.6.1";
+    src = pkgs.fetchurl {
+      url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz";
+      hash = "sha512-MLn0a401dPayZOpFmdmO8CbjK0bgvLFgUiHY4nlpaK33q15fr+/ec3Gbyl/DzEgf3CcWBh0EY8dpYVM+PrzywA==";
+    };
+    nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+    sourceRoot = ".";
+    installPhase = "install -Dm755 antigravity $out/bin/agy";
+    meta.platforms = [ "x86_64-linux" ];
+  };
   cfg = config.services.ai-controller;
   app = pkgs.runCommand "ai-controller" { } ''
     mkdir -p "$out"
+    cp ${./agy_login.py} "$out/agy_login.py"
     cp ${./account.py} "$out/account.py"
     cp ${./usage.py} "$out/usage.py"
     cp ${./VERSION} "$out/VERSION"
@@ -23,6 +36,11 @@ in {
       default = 30;
       description = "Minutes without a chat turn or workspace changes before backup and deletion.";
     };
+    geminiKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional Gemini API key file for Antigravity projects.";
+    };
     apiKeyFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -38,7 +56,7 @@ in {
     description = "AI project controller";
     wantedBy = [ "multi-user.target" ];
     after = [ "network-online.target" ];
-    path = [ pkgs.openssh pkgs.codex ];
+    path = [ pkgs.openssh pkgs.codex agy ];
     serviceConfig = {
       DynamicUser = true;
       StateDirectory = "ai-controller";
@@ -49,7 +67,8 @@ in {
         "hcloud:/var/secrets/ai-hcloud"
         "storage-key:${cfg.storageKey}"
         "known-hosts:/var/secrets/ai-known-hosts"
-      ] ++ lib.optional (cfg.apiKeyFile != null) "openai:${cfg.apiKeyFile}";
+      ] ++ lib.optional (cfg.apiKeyFile != null) "openai:${cfg.apiKeyFile}"
+        ++ lib.optional (cfg.geminiKeyFile != null) "gemini:${cfg.geminiKeyFile}";
       ExecStart = "${pkgs.python3}/bin/python3 -B -u ${app}/api.py";
       Restart = "on-failure";
       PrivateTmp = true;

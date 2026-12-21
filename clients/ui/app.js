@@ -5,9 +5,9 @@ const choices=new Map()
 let models=[], catalog={}
 const steps={
   sending:'Nachricht wird gesendet',auth:'Anmeldung wird geprüft',restore:'Sicherung wird geladen',
-  start:'VM startet',setup:'Arbeitsumgebung wird eingerichtet',connect:'Codex verbindet sich',
-  session:'Sitzung wird geöffnet',working:'Codex arbeitet',thinking:'Codex denkt nach',
-  tool:'Codex führt ein Werkzeug aus',answer:'Codex antwortet'
+  start:'VM startet',setup:'Arbeitsumgebung wird eingerichtet',connect:'Agent verbindet sich',
+  session:'Sitzung wird geöffnet',working:'Agent arbeitet',thinking:'Agent denkt nach',
+  tool:'Agent führt ein Werkzeug aus',answer:'Agent antwortet'
 }
 function tick(){
   const start=selectedChat()?.progress?.started||actions.get(draftKey())?.started
@@ -32,12 +32,12 @@ $('model').onchange=()=>{
 $('effort').onchange=()=>choices.set(draftKey(),{model:$('model').value,effort:$('effort').value})
 const effortNames={none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch'}
 function renderModels(p,busy){
-  const available=p.models?.length?p.models:models
+  const available=p.models?.length?p.models:p.agent==='antigravity'?[]:models
   const menu=$('model')
   const signature=JSON.stringify(available)
   if(menu.dataset.list!==signature){
     menu.dataset.list=signature
-    menu.replaceChildren(new Option('Wie in Codex',''),...available.map(m=>new Option(m,m)))
+    menu.replaceChildren(new Option('Standard',''),...available.map(m=>new Option(m,m)))
   }
   const value=choices.get(draftKey())?.model??p.model
   menu.value=available.includes(value)?value:''
@@ -136,10 +136,21 @@ const draftKey=()=>current+'/'+chatId()
 const expanded=new Set()
 const selectedChat=()=>project()?.chats?.find(c=>c.id===chatId())
 let chatProject, editingChat
-async function newChat(id,button){
+let newChatProject
+function newChat(id){
+  newChatProject=id
+  $('chatMethod').replaceChildren(...Array.from($('method').options,o=>new Option(o.text,o.value)))
+  $('chatMethod').value=projects.find(p=>p.id===id).auth
+  $('newChatDialog').showModal()
+}
+$('cancelChat').onclick=()=>$('newChatDialog').close()
+$('newChatForm').onsubmit=async e=>{
+  e.preventDefault()
+  const id=newChatProject,button=$('createChat')
   button.disabled=true
   try{
-    const chat=await request('/'+id+'/chats',{})
+    const chat=await request('/'+id+'/chats',{auth:$('chatMethod').value})
+    $('newChatDialog').close()
     const target=projects.find(item=>item.id===id)
     if(!target.chats.some(c=>c.id===chat.id))target.chats.push(chat)
     select(id,chat.id)
@@ -288,6 +299,7 @@ function chatButton({p,c,rank,label}){
   const button=el('button','',selected?'active':'')
   if(selected)button.setAttribute('aria-current','true')
   button.append(el('span',byStatus?p.name+' · '+c.name:c.name))
+  button.append(el('time',c.agent==='antigravity'?'Antigravity':'Codex'))
   stamp(button,c.lastReplyAt)
   if(label)button.append(el('time',label,rank===0?'waiting':''))
   button.onclick=()=>select(p.id,c.id)
@@ -348,7 +360,7 @@ function renderTree(){
     children.append(...rows.map(chatButton))
     const add=el('button','＋ Neuer Chat','add')
     add.disabled=!!(item.exclusive||actions.has(item.id))
-    add.onclick=()=>newChat(item.id,add)
+    add.onclick=()=>newChat(item.id)
     children.append(add)
     group.append(children)
     return group
@@ -382,17 +394,18 @@ function render(){
     $('warning').hidden=false
   }
   if(!p){
-    $('feed').replaceChildren(empty('Dein erstes Projekt','Lege ein Projekt an, um mit Codex zu arbeiten.',true))
+    $('feed').replaceChildren(empty('Dein erstes Projekt','Lege ein Projekt an, um mit dem Agenten zu arbeiten.',true))
     return
   }
-  $('auth').textContent=p.auth==='chatgpt'?'ChatGPT-Abo':'API-Key'
+  const auth=chat?.auth||p.auth
+  $('auth').textContent=Array.from($('method').options).find(o=>o.value===auth)?.text||auth
   $('usageTab').classList.toggle('selected',usage)
   $('chatTab').classList.toggle('selected',!files&&!usage)
   $('filesTab').classList.toggle('selected',files)
   const task=actions.get(draftKey())||actions.get(current)
   const busy=!!(progress||task||(p.exclusive??p.busy))
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
-  $('send').disabled=busy||p.status==='deleting'||(p.auth==='chatgpt'&&account.state==='checking')
+  $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   renderModels({...p,...(chatId()==='main'?{}:chat)},busy)
   $('progress').hidden=!(progress||task?.prompt)
@@ -401,7 +414,7 @@ function render(){
   $('hint').textContent=busy?(task?.label||(progress?'':'Auftrag läuft …')):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
     'Automatischer Stopp nach '+(p.idle_minutes||30)+' Min. ohne Aktivität.'
-  if(!busy && p.auth==='chatgpt' && account.state!=='connected'){
+  if(!busy && auth==='chatgpt' && account.state!=='connected'){
     $('hint').textContent='Vor dem ersten Auftrag ChatGPT anmelden. Die Nachricht bleibt als Entwurf erhalten.'
   }
 }
@@ -567,7 +580,7 @@ function show(data,p) {
     row('Angefangene VM-Stunden',fmt(data.vmHours))
     nodes.push(el('small','EINZELNE AUFTRÄGE'))
     for(const entry of [...data.prompts].reverse()){
-      row(new Date(entry.time*1000).toLocaleString('de-DE')+' · '+(entry.model||'Codex'),entry.usage?fmt(entry.usage.totalTokens)+' Token':'Keine Messung')
+      row(new Date(entry.time*1000).toLocaleString('de-DE')+' · '+(entry.model||'Standardmodell'),entry.usage?fmt(entry.usage.totalTokens)+' Token':'Keine Messung')
     }
   } else if(files) {
     for(const [path,item] of Object.entries(data)){
@@ -590,7 +603,7 @@ function show(data,p) {
       stamp(pending,task.started)
       nodes.push(pending)
     }
-    if(!nodes.length)nodes.push(empty('Woran arbeiten wir?','Sende Codex die erste Aufgabe für „'+p.name+'“.'))
+    if(!nodes.length)nodes.push(empty('Woran arbeiten wir?','Sende die erste Aufgabe für „'+p.name+'“.'))
   }
   feed.replaceChildren(...nodes)
   if(scroll)feed.scrollTop=(files||usage)?0:feed.scrollHeight
@@ -710,7 +723,35 @@ $('settings').onclick=()=>{
   $('connection').showModal()
 }
 $('connectionTab').onclick=()=>selectSettings('connect')
-$('accountTab').onclick=()=>selectSettings('accountSettings')
+let googleState='unknown',googleUrl=''
+async function googleAccount(action){
+  const origin=config
+  const code=$('googleCode').value
+  if(action)$('googleCode').value=''
+  $('googleAccount').disabled=true
+  try{
+    const info=await request('/google',action?{action,code:action==='confirm'?code:undefined}:null)
+    if(origin!==config)return
+    googleState=info.state
+    googleUrl=info.url||''
+    $('googleForm').hidden=googleState!=='pending'
+    $('googleStatus').textContent={connected:'Angemeldet',pending:'Anmeldung läuft …',disconnected:'Nicht angemeldet'}[googleState]
+    $('googleAccount').textContent={connected:'Google abmelden',pending:'Anmeldung abbrechen',disconnected:'Google anmelden'}[googleState]
+    if(action==='login'&&googleUrl)await transport({external:googleUrl})
+  }catch(e){
+    $('googleStatus').textContent=e.message
+    googleState='unknown'
+    $('googleForm').hidden=true
+    $('googleAccount').textContent='Erneut prüfen'
+  }finally{$('googleAccount').disabled=false}
+}
+$('googleOpen').onclick=()=>transport({external:googleUrl})
+$('googleAccount').onclick=()=>{
+  if(googleState==='connected'&&!confirm('Google für alle Antigravity-Chats abmelden?'))return
+  googleAccount(googleState==='unknown'?null:googleState==='disconnected'?'login':'logout')
+}
+$('googleForm').onsubmit=e=>{e.preventDefault();googleAccount('confirm')}
+$('accountTab').onclick=()=>{selectSettings('accountSettings');googleAccount()}
 $('diagnosticsTab').onclick=()=>selectSettings('diagnostics')
 $('cancel').onclick=()=>$('connection').close()
 let saved
@@ -750,6 +791,7 @@ async function connect(credentials){
         alert('Verbindung nur für diese Sitzung möglich. Die Zugangsdaten konnten nicht sicher gespeichert werden. Frühere Anmeldedaten können noch gespeichert sein.')
       }
     }
+    googleState='unknown'
     account={state:'checking'}
     $("serverVersion").textContent="wird geladen …"
     listRequest=accountRequest=null
@@ -822,11 +864,22 @@ async function action(method,body={}){
   }finally{actions.delete(actionKey);render();refresh()}
 }
 $('toggle').onclick=()=>action(project().status==='off'?'start':'stop')
-$('composer').onsubmit=e=>{
+$('composer').onsubmit=async e=>{
   e.preventDefault()
   const prompt=$('prompt').value.trim()
   if(prompt&&!$('send').disabled){
-    if(project().auth==='chatgpt'&&account.state!=='connected')return manageLogin()
+    const auth=selectedChat()?.auth||project().auth
+    if(auth==='google'){
+      const key=draftKey()
+      await googleAccount()
+      if(key!==draftKey()||prompt!==$('prompt').value.trim()||$('send').disabled)return
+    }
+    if(auth==='google'&&googleState!=='connected'){
+      $('settings').click()
+      $('accountTab').click()
+      return
+    }
+    if(auth==='chatgpt'&&account.state!=='connected')return manageLogin()
     action('chat',{prompt,model:$('model').value||null,effort:$('effort').value||null})
   }
 }

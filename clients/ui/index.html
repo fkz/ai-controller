@@ -24,14 +24,14 @@
 <form id="questionForm" hidden aria-label="Rückfrage"></form>
 <form id="composer" hidden>
 <div id="progress" hidden><span id="step" role="status"></span><time id="elapsed"></time></div>
-<div class="box"><textarea id="prompt" rows="2" placeholder="Aufgabe für Codex …" aria-label="Nachricht"></textarea><button class="primary" id="send" aria-label="Senden">↑</button></div><div class="options"><select id="model" aria-label="Codex-Modell"></select><select id="effort" aria-label="Denkstufe" title="Denkstufe"></select><div id="hint"></div></div></form>
+<div class="box"><textarea id="prompt" rows="2" placeholder="Aufgabe eingeben …" aria-label="Nachricht"></textarea><button class="primary" id="send" aria-label="Senden">↑</button></div><div class="options"><select id="model" aria-label="Codex-Modell"></select><select id="effort" aria-label="Denkstufe" title="Denkstufe"></select><div id="hint"></div></div></form>
 </main>
 <dialog id="connection" aria-labelledby="settingsTitle">
 <div id="connectionBrand" class="brand"><b class="logo">›_</b> AI Controller</div>
 <h1 id="settingsTitle">Controller verbinden</h1>
 <div id="settingsTabs" role="group" aria-label="Einstellungsbereich" hidden>
 <button type="button" id="connectionTab" aria-pressed="true">Verbindung</button>
-<button type="button" id="accountTab" aria-pressed="false">ChatGPT</button>
+<button type="button" id="accountTab" aria-pressed="false">Konten</button>
 <button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
 </div>
 <form id="connect">
@@ -41,7 +41,7 @@
 <p>Öffne den neuesten erfolgreichen Build und vergleiche den versionCode in der Zusammenfassung. Bei einer höheren Nummer lade ai-controller.apk unter „Artifacts“ herunter und öffne sie zur Installation. GitHub-Anmeldung erforderlich.</p>
 <button type="button" id="openBuilds">Builds auf GitHub öffnen ↗</button>
 </details>
-<p>Verbinde dich mit deinem Server, um Projekte zu öffnen und mit Codex zu arbeiten.</p>
+<p>Verbinde dich mit deinem Server, um Projekte zu öffnen und mit dem Agenten zu arbeiten.</p>
 <label>Serveradresse<input type="url" required id="address" placeholder="https://controller.example.org" autocomplete="off"></label>
 <label>Controller-Token<input type="password" id="token" required autocomplete="off" placeholder="Token aus .state/api-token"></label>
 <p>Die App speichert die Verbindung verschlüsselt auf diesem Gerät. Die Anmeldung bei ChatGPT erfolgt separat.</p>
@@ -51,9 +51,18 @@
 <section id="accountSettings" hidden>
 <h2>ChatGPT-Konto</h2>
 <p id="accountStatus" role="status"></p>
-<p>Die Anmeldung gilt für alle Abo-Projekte auf diesem Controller.</p>
+<p>Die Anmeldung gilt für alle ChatGPT-Chats auf diesem Controller.</p>
 <p id="accountProblem" role="alert" hidden></p>
 <button id="account">ChatGPT anmelden</button>
+<h2>Antigravity</h2>
+<p id="googleStatus" role="status"></p>
+<button id="googleAccount">Google anmelden</button>
+<form id="googleForm" hidden>
+<p>Öffne Google und füge den Code oder die vollständige Rückgabe-URL hier ein.</p>
+<button type="button" id="googleOpen">Google öffnen ↗</button>
+<label>Autorisierungscode<input id="googleCode" type="password" autocomplete="off" required></label>
+<button class="primary">Anmeldung abschließen</button>
+</form>
 </section>
 <section id="diagnostics" hidden>
 <h2>Antwortzeiten</h2>
@@ -65,9 +74,13 @@
 </dialog>
 <dialog id="create"><form id="projectForm"><h1>Neues Projekt</h1>
 <label>Projektname<input id="name" required maxlength="128" placeholder="Meine Webseite"></label>
-<label>Codex-Zugang<select id="method"><option value="chatgpt">ChatGPT-Abo</option><option value="api-key">API-Key · nach Verbrauch</option></select></label>
-<p>Beim ersten Prompt startet eine kostenpflichtige VM. Abo-Projekte verwenden die gemeinsame ChatGPT-Anmeldung des Controllers.</p>
+<label>Zugang für den Hauptchat<select id="method"><option value="chatgpt">Codex · ChatGPT-Abo</option><option value="api-key">Codex · OpenAI-API-Key</option><option value="google">Antigravity · Google-Abo</option><option value="gemini-api-key">Antigravity · Gemini-API-Key</option></select></label>
+<p>Beim ersten Prompt startet eine kostenpflichtige VM. Jeder weitere Chat kann einen anderen Zugang auf derselben VM nutzen.</p>
 <footer><button id="back" type="button">Abbrechen</button><button class="primary">Anlegen</button></footer></form></dialog>
+<dialog id="newChatDialog"><form id="newChatForm"><h1>Neuer Chat</h1>
+<label>Agent und Zugang<select id="chatMethod"></select></label>
+<footer><button type="button" id="cancelChat">Abbrechen</button><button class="primary" id="createChat">Anlegen</button></footer>
+</form></dialog>
 <dialog id="chatDialog"><form id="chatForm"><h1>Chat umbenennen</h1>
 <label>Chatname<input id="chatName" required maxlength="128" placeholder="Tests schreiben"></label>
 <div id="chatError" role="alert"></div>
