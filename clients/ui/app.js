@@ -130,13 +130,24 @@ const chatId=()=>selectedChats.get(current)||'main'
 const draftKey=()=>current+'/'+chatId()
 const expanded=new Set()
 const selectedChat=()=>project()?.chats?.find(c=>c.id===chatId())
-let chatProject
-function newChat(id){
-  chatProject=id
-  $('chatName').value=''
+let chatProject, editingChat
+async function newChat(id,button){
+  button.disabled=true
+  try{
+    const chat=await request('/'+id+'/chats',{})
+    const target=projects.find(item=>item.id===id)
+    if(!target.chats.some(c=>c.id===chat.id))target.chats.push(chat)
+    select(id,chat.id)
+  }catch(e){alert(e.message)}
+  finally{button.disabled=false}
+}
+$('editChat').onclick=()=>{
+  chatProject=current
+  editingChat=chatId()
+  $('chatName').value=selectedChat().name
   $('chatError').textContent=''
   $('chatDialog').showModal()
-  $('chatName').focus()
+  $('chatName').select()
 }
 $('cancelChat').onclick=()=>$('chatDialog').close()
 $('chatForm').onsubmit=async e=>{
@@ -145,11 +156,11 @@ $('chatForm').onsubmit=async e=>{
   if(!name||$('addChat').disabled)return
   $('addChat').disabled=true
   try{
-    const chat=await request('/'+id+'/chats',{name})
+    const chat=await request('/'+id+'/chats',{name,chatId:editingChat})
     const target=projects.find(item=>item.id===id)
-    if(!target.chats.some(c=>c.id===chat.id))target.chats.push(chat)
+    target.chats.find(c=>c.id===chat.id).name=chat.name
     $('chatDialog').close()
-    select(id,chat.id)
+    render()
   }catch(e){$('chatError').textContent=e.message}
   finally{$('addChat').disabled=false}
 }
@@ -281,7 +292,7 @@ function renderTree(){
     }
     const add=el('button','＋ Neuer Chat','add')
     add.disabled=!!(item.exclusive||actions.has(item.id))
-    add.onclick=()=>newChat(item.id)
+    add.onclick=()=>newChat(item.id,add)
     children.append(add)
     group.append(children)
     return group
@@ -292,6 +303,7 @@ function renderTree(){
 function render(){
   const p=project(), chat=selectedChat(), progress=chat?.progress
   renderTree()
+  $('editChat').hidden=!chat||files||usage
   $('title').textContent=p&&!files&&!usage&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p
   renderQuestion(p)

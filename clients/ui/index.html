@@ -14,7 +14,7 @@
   <button id="settings">⚙ &nbsp; Einstellungen</button>
 </aside>
 <main>
-<header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><span id="status"></span><button id="toggle" hidden></button></header>
+<header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><button hidden id="editChat" aria-label="Chat umbenennen" title="Chat umbenennen">✎</button><span id="status"></span><button id="toggle" hidden></button></header>
 <section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
 <div id="warning" hidden></div>
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
@@ -61,10 +61,10 @@
 <label>Codex-Zugang<select id="method"><option value="chatgpt">ChatGPT-Abo</option><option value="api-key">API-Key · nach Verbrauch</option></select></label>
 <p>Beim ersten Prompt startet eine kostenpflichtige VM. Abo-Projekte verwenden die gemeinsame ChatGPT-Anmeldung des Controllers.</p>
 <footer><button id="back" type="button">Abbrechen</button><button class="primary">Anlegen</button></footer></form></dialog>
-<dialog id="chatDialog"><form id="chatForm"><h1>Neuer Chat</h1>
+<dialog id="chatDialog"><form id="chatForm"><h1>Chat umbenennen</h1>
 <label>Chatname<input id="chatName" required maxlength="128" placeholder="Tests schreiben"></label>
 <div id="chatError" role="alert"></div>
-<footer><button id="cancelChat" type="button">Abbrechen</button><button id="addChat" class="primary">Anlegen</button></footer>
+<footer><button id="cancelChat" type="button">Abbrechen</button><button id="addChat" class="primary">Speichern</button></footer>
 </form></dialog>
 <script src="markdown-it.min.js"></script>
 <script src="markdown.js"></script>

@@ -68,6 +68,31 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(resp.code, code, obj)
             return obj
 
+    def test_chat_name(self):
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = "/" + pid
+        chat = self.call(path + "/chats", {}, 201)
+        self.assertEqual(chat["name"], "Neuer Chat")
+        cid = chat["id"]
+        proc = adapter(cid, "ok")
+        def chunk(session, text):
+            return dict(method="session/update", params=dict(sessionId=session, update=dict(
+                sessionUpdate="agent_message_chunk", content=dict(type="text", text=text))))
+        messages = [json.loads(line) for line in proc.stdout]
+        messages[-2] = chunk(cid, "Paris")
+        messages.extend([dict(id=7, result=dict(sessionId="title")),
+                         chunk("title", "Frankreichs Hauptstadt"),
+                         dict(id=8, result=dict(stopReason="end_turn"))])
+        proc.stdout = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
+        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), patch.object(worker, "connect", return_value=proc):
+            self.call(path + "/chat", dict(chatId=cid, prompt="Hauptstadt?"))
+        project = api.projects()[pid]
+        self.assertEqual(project["chats"][cid]["name"], "Frankreichs Hauptstadt")
+        self.assertNotIn("Frankreichs Hauptstadt", str(api.history(project, cid)))
+        self.assertIn("Paris", proc.stdin.getvalue())
+        self.call(path + "/chats", dict(chatId=cid, name=" Reisen "))
+        self.assertEqual(api.projects()[pid]["chats"][cid]["name"], "Reisen")
+
     def test_parallel_chats(self):
         from concurrent.futures import ThreadPoolExecutor
 
