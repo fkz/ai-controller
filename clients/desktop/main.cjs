@@ -41,6 +41,11 @@ app.whenReady().then(()=>{
   win.webContents.session.setPermissionRequestHandler((wc,permission,done)=>done(false))
   ipcMain.handle('controller',(e,input)=>{
     if(e.senderFrame!==win.webContents.mainFrame)throw Error('Unbekannter Absender')
+    if(input.external){
+      const url=new URL(input.external)
+      if(!["https:","http:"].includes(url.protocol))throw Error("Ungültiger Link")
+      return shell.openExternal(url.href)
+    }
     return input.login?shell.openExternal('https://auth.openai.com/codex/device'):request(input)
   })
   win.loadFile(path.join(__dirname,'../ui/index.html'))

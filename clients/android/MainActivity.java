@@ -60,7 +60,13 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 try {
                     JSONObject msg = new JSONObject(json);
-                    if (msg.optBoolean("login")) {
+                    if (msg.has("external")) {
+                        Uri uri=Uri.parse(msg.getString("external"));
+                        if (!("https".equals(uri.getScheme()) || "http".equals(uri.getScheme())) || uri.getHost()==null)
+                            throw new IOException("Ungültiger Link");
+                        startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                        finishRequest(id, null, null);
+                    } else if (msg.optBoolean("login")) {
                         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://auth.openai.com/codex/device")));
                         finishRequest(id, null, null);
                     } else if (!msg.optString("download").isEmpty()) {

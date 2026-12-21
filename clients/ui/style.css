@@ -13,7 +13,7 @@ main{flex:1}header,#tabs,footer{display:flex;align-items:center;gap:12px}header{
 #tabs{padding:0 24px;border-bottom:1px solid var(--stroke)}#tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;color:var(--mute);padding:13px 10px}#tabs .selected{color:var(--accent);border-color:var(--accent)}#auth{margin-left:auto}
 #feed{flex:1;overflow:auto;padding:28px max(5%,(100% - 800px)/2);overflow-wrap:anywhere;display:flex;flex-direction:column;gap:20px}
 .empty{margin:auto;text-align:center;max-width:390px}.empty .logo{height:54px;width:54px;margin:auto;font-size:33px;border-radius:16px}
-article{white-space:pre-wrap;max-width:96%}article.you{align-self:flex-end;background:#263732;padding:13px 18px;border-radius:16px 16px 3px 16px;max-width:85%}
+article{min-width:0;flex-shrink:0;max-width:96%}article.you{align-self:flex-end;background:#263732;padding:13px 18px;border-radius:16px 16px 3px 16px;max-width:85%}
 article.agent:before{content:'Codex';display:block;color:var(--accent);font-weight:650;font-size:13px;margin-bottom:6px}
 .tool{color:var(--mute);font:13px/1.6 monospace;white-space:pre-wrap}.file{display:flex;align-items:center;gap:12px;text-align:left}.file span{flex:1}.file b{color:var(--accent)}
 #composer{padding:12px 5% 16px;width:min(100%,910px);margin:auto}.box{display:flex;align-items:flex-end;gap:10px;padding:12px;background:var(--panel);border:1px solid #414a55;border-radius:18px}.box:focus-within{border-color:var(--accent)}
@@ -50,3 +50,18 @@ footer{justify-content:flex-end;margin-top:20px}#warning,#login{padding:14px 5%;
 #questionForm textarea{width:100%;margin-top:5px}
 #questionForm button{margin:4px}
 .questionError{color:#ffb6a8}
+
+article :is(p,ul,ol,blockquote,pre,table){margin:.7em 0}
+article :is(h1,h2,h3,h4,h5,h6){white-space:normal;overflow:visible;line-height:1.3;margin:1em 0 .4em;font-size:1.05em}
+article h1{font-size:1.45em}article h2{font-size:1.25em}
+article :first-child{margin-top:0}article :last-child{margin-bottom:0}
+article :is(ul,ol){padding-left:1.6em}
+article blockquote{border-left:3px solid var(--accent);padding-left:1em;color:var(--mute)}
+article a{color:var(--accent);text-underline-offset:3px}
+article code,article pre{background:#101217;border-radius:5px;padding:.12em .35em;font: .92em/1.5 monospace}
+article pre{overflow-x:auto;padding:12px;tab-size:4}
+article pre code{padding:0;font:inherit}
+article table{display:block;overflow-x:auto;border-collapse:collapse;overflow-wrap:normal}
+article th,article td{padding:6px 10px;border:1px solid var(--stroke)}
+article th{background:var(--panel)}
+article hr{border:0;border-top:1px solid var(--stroke)}

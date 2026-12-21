@@ -310,6 +310,7 @@ function show(data,p) {
     if(task?.prompt&&!data.some(row=>row.event.requestId===task.requestId)){
       nodes.push(el('article',task.prompt,'you pending'))
     }
+    for(const node of nodes)if(node.tagName==='ARTICLE')renderMessage(node)
     if(!nodes.length)nodes.push(empty('Woran arbeiten wir?','Sende Codex die erste Aufgabe für „'+p.name+'“.'))
   }
   feed.replaceChildren(...nodes)
@@ -444,3 +445,11 @@ function poll(){
   setTimeout(poll,actions.size||project()?.progress?850:2500)
 }
 setTimeout(poll,2500)
+
+$('feed').addEventListener('click',async event=>{
+  const link=event.target.closest('article a')
+  if(!link)return
+  event.preventDefault()
+  try{await transport({external:link.href})}
+  catch(e){error=e.message;render()}
+})
