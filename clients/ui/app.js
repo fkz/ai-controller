@@ -280,21 +280,26 @@ function chatRow(p,c){
   const label=progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:''
   return {p,c,rank,label}
 }
+function latestReply(project){
+  return (project.chats||[]).reduce((latest,c)=>Math.max(latest,c.lastReplyAt||0),0)
+}
 function chatButton({p,c,rank,label}){
   const selected=p.id===current&&c.id===chatId()
   const button=el('button','',selected?'active':'')
   if(selected)button.setAttribute('aria-current','true')
   button.append(el('span',byStatus?p.name+' · '+c.name:c.name))
+  stamp(button,c.lastReplyAt)
   if(label)button.append(el('time',label,rank===0?'waiting':''))
   button.onclick=()=>select(p.id,c.id)
   return button
 }
 function renderTree(){
   const list=$('list'), summary=$('summary')
-  const groups=projects.map(p=>(p.chats||[{id:'main',name:'Hauptchat'}])
+  const ordered=byStatus?projects:[...projects].sort((a,b)=>latestReply(b)-latestReply(a))
+  const groups=ordered.map(p=>(p.chats||[{id:'main',name:'Hauptchat'}])
     .map(c=>chatRow(p,c)).sort((a,b)=>a.rank-b.rank))
   const signature=JSON.stringify([byStatus,current,chatId(),[...expanded],[...actions.keys()],
-    projects.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>[c.id,c.name,label])])])
+    ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>[c.id,c.name,c.lastReplyAt,label])])])
   if(list.dataset.signature===signature)return
   list.dataset.signature=signature
   $('byProject').setAttribute('aria-pressed',String(!byStatus))
@@ -321,7 +326,7 @@ function renderTree(){
     list.replaceChildren(...sections)
     return
   }
-  const nodes=projects.map((item,i)=>{
+  const nodes=ordered.map((item,i)=>{
     const group=el('div','')
     const open=expanded.has(item.id)
     const b=el('button','','project')
@@ -431,7 +436,7 @@ function stamp(node,time){
   node.append(label)
 }
 setInterval(()=>{
-  for(const label of document.querySelectorAll('#feed time[data-seconds]')){
+  for(const label of document.querySelectorAll('time[data-seconds]')){
     const value=messageTime(Number(label.dataset.seconds))
     if(label.textContent!==value)label.textContent=value
   }

@@ -53,6 +53,17 @@ class Lifecycle(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
+    def test_last_reply_per_chat(self):
+        project = {"id": "p", "chats": {"other": {"name": "Other"}}}
+        api.event(project, {"role": "user", "text": "Hi"})
+        api.event(project, {"sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Hello"}}, "other")
+        expected = api.history(project)[-1]["time"]
+        api.event(project, {"stopReason": "end_turn"}, "other")
+        main, other = api.public(project)["chats"]
+        self.assertIsNone(main["lastReplyAt"])
+        self.assertEqual(other["lastReplyAt"], expected)
+
     def call(self, path="", body=None, code=200, token=None):
         req = urllib.request.Request(
             self.url + path,

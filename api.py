@@ -80,6 +80,13 @@ def phase(p, step):
 db_lock = threading.Lock()
 
 
+REPLY_FILTER = """
+    json_extract(body, '$.sessionUpdate') = 'agent_message_chunk'
+    AND json_extract(body, '$.content.type') = 'text'
+    AND json_extract(body, '$.content.text') <> ''
+"""
+
+
 def init():
     global db, token, lock_file
     os.umask(0o077)
@@ -108,6 +115,7 @@ def init():
 
     if "chat" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
         db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
+    db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
 
 
 def save(p, status):
@@ -640,6 +648,12 @@ def public(p):
         chats.append(dict(id=cid, name=item["name"], progress=running.get(cid),
                           model=item.get("model"), effort=item.get("effort"),
                           sessionEffort=item.get("sessionEffort")))
+    with db_lock:
+        for chat_info in chats:
+            chat_info["lastReplyAt"], = db.execute(
+                f"SELECT MAX(ts) FROM events WHERE project=? AND chat=? AND {REPLY_FILTER}",
+                (pid, chat_info["id"]),
+            ).fetchone()
     for chat_info in chats:
         thread = p if chat_info["id"] == "main" else p["chats"][chat_info["id"]]
         chat_info["completedAt"] = thread.get("completedAt")
