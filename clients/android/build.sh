@@ -4,24 +4,56 @@ cd "$(dirname "$0")/../.."
 sdk=${ANDROID_HOME:-$HOME/Android/Sdk}
 tools=$sdk/build-tools/35.0.0
 platform=$sdk/platforms/android-35/android.jar
-mkdir -p dist .secrets
+case "${1:-}" in
+  ""|--check) ;;
+  *) echo "Usage: $0 [--check]" >&2; exit 2 ;;
+esac
+umask 077
+mkdir -p dist
+version=$(git rev-list --first-parent --count HEAD)
+if [[ $(git rev-parse --is-shallow-repository) == true && ${1:-} != --check ]]; then
+  echo "Full Git history required for versionCode" >&2
+  exit 1
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/classes"
 loader=()
 if [[ -f /etc/NIXOS ]]; then loader=(ld.so); fi
 "${loader[@]}" "$tools/aapt2" compile --dir clients/android/res -o "$tmp/res.zip"
-"${loader[@]}" "$tools/aapt2" link "$tmp/res.zip" -I "$platform" --manifest clients/android/AndroidManifest.xml -A clients/ui -o "$tmp/base.apk"
+"${loader[@]}" "$tools/aapt2" link "$tmp/res.zip" --replace-version --version-code "$version" -I "$platform" --manifest clients/android/AndroidManifest.xml -A clients/ui -o "$tmp/base.apk"
 javac --release 8 -encoding UTF-8 -classpath "$platform" -d "$tmp/classes" clients/android/MainActivity.java
 java -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --min-api 28 --lib "$platform" --output "$tmp" "$tmp"/classes/de/fkz/aicontroller/*.class
 jar uf "$tmp/base.apk" -C "$tmp" classes.dex
 "${loader[@]}" "$tools/zipalign" -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
-umask 077
-key=.secrets/android-debug.p12
-if [[ ! -f $key ]]; then
-  keytool -genkeypair -keystore "$key" -storepass android -alias debug -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=AI Controller local debug"
+if [[ ${1:-} == --check ]]; then
+  "${loader[@]}" "$tools/zipalign" -c 4 "$tmp/aligned.apk"
+  exit 0
 fi
-apk=dist/ai-controller-debug.apk
-java -jar "$tools/lib/apksigner.jar" sign --ks "$key" --ks-pass pass:android --out "$apk" "$tmp/aligned.apk"
-java -jar "$tools/lib/apksigner.jar" verify --verbose "$apk"
-"${loader[@]}" "$tools/aapt2" dump badging "$apk" | head -8 || true
+
+# Never generate a replacement key on a new runner. Only publish verified APKs.
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  : "${ANDROID_KEYSTORE_BASE64:?Missing Android keystore secret}"
+  : "${ANDROID_KEYSTORE_PASSWORD:?Missing Android password secret}"
+  key="$tmp/signing.p12"
+  printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$key"
+  unset ANDROID_KEYSTORE_BASE64
+  password=env:ANDROID_KEYSTORE_PASSWORD
+else
+  key=.secrets/android-signing.p12
+  password=file:.secrets/android-signing.pass
+fi
+signer="$tools/lib/apksigner.jar"
+java -jar "$signer" sign --ks "$key" --ks-pass "$password" --ks-key-alias debug \
+  --v4-signing-enabled false --out "$tmp/signed.apk" "$tmp/aligned.apk"
+unset ANDROID_KEYSTORE_PASSWORD
+certs=$(java -jar "$signer" verify --print-certs "$tmp/signed.apk")
+digest=$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' <<< "$certs")
+expected=3b37743aae0dea12c20b6756b8999e798d9b157fdb864b7071b6701b5335385f
+if [[ $digest != "$expected" ]]; then
+  echo "Unexpected Android signing certificate" >&2
+  exit 1
+fi
+echo "Verified signing certificate SHA-256: $digest"
+"${loader[@]}" "$tools/aapt2" dump badging "$tmp/signed.apk" | sed -n '1,8p'
+mv "$tmp/signed.apk" dist/ai-controller.apk
