@@ -206,8 +206,12 @@ def access():
         )
 
 
-def models():
+def models(details=False):
     """Discover models before the first prompt without provisioning a VM."""
     with lock, server(timeout_seconds=15) as proc:
         result = rpc(proc, 2, "model/list", {"includeHidden": False})
-        return [m["model"] for m in result["data"] if not m.get("hidden")]
+        visible = [m for m in result["data"] if not m.get("hidden")]
+        if details:
+            return {m["model"]: [e["reasoningEffort"] for e in m.get("supportedReasoningEfforts", [])]
+                    for m in visible}
+        return [m["model"] for m in visible]

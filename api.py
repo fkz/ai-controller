@@ -247,7 +247,7 @@ def ask(pid, cid, params):
     return result or {"action": "cancel"}
 
 
-def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False):
+def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None):
     thread = p if chat_id == "main" else p["chats"][chat_id]
 
     def record(body):
@@ -389,15 +389,34 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False):
                 "session/set_config_option",
                 dict(sessionId=thread["session"], configId="model", value=selected),
             )
+            session = changed
             if not any(
                 o["id"] == "model" and o["currentValue"] == selected
                 for o in changed["configOptions"]
             ):
                 raise Conflict("Modellwechsel fehlgeschlagen")
-        p["model"] = selected or option.get("currentValue")
+        actual_model = selected or option.get("currentValue")
+        level = next((o for o in session.get("configOptions", [])
+                      if o["id"] == "reasoning_effort"), {})
+        levels = [item["value"] for item in level.get("options", [])]
+        if actual_model:
+            p.setdefault("efforts", {})[actual_model] = levels
+        if effort and effort not in levels:
+            save(p, "running")
+            raise Conflict("Denkstufe für dieses Modell nicht verfügbar")
+        if effort and effort != level.get("currentValue"):
+            changed = rpc(
+                6, "session/set_config_option",
+                dict(sessionId=thread["session"], configId="reasoning_effort", value=effort),
+            )
+            if not any(o["id"] == "reasoning_effort" and o["currentValue"] == effort
+                       for o in changed["configOptions"]):
+                raise Conflict("Denkstufe konnte nicht eingestellt werden")
+        p["model"] = actual_model
+        p["effort"] = effort
         save(p, "running")
         phase(p, "working")
-        record(dict(role="user", text=prompt, model=p["model"], requestId=request_id))
+        record(dict(role="user", text=prompt, model=p["model"], effort=effort or level.get("currentValue"), requestId=request_id))
         result = rpc(
             3,
             "session/prompt",
@@ -546,6 +565,8 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.loads(self.rfile.read(length))
                     if not isinstance(body, dict):
                         return self.reply(400, {})
+            if not post and parts == ["projects", "model-options"]:
+                return self.reply(200, account.models(details=True))
             if not post and parts == ["projects", "models"]:
                 return self.reply(200, account.models())
             if parts == ["projects", "account"]:
@@ -615,13 +636,14 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(prompt, str) or not prompt.strip():
                         return self.reply(400, {"error": "Missing prompt"})
                     model = body.get("model", p.get("model"))
+                    effort = body.get("effort", p.get("effort") if model == p.get("model") else None)
                     rid = body.get("requestId")
                     if any(
                         v is not None
                         and (not isinstance(v, str) or not 0 < len(v) <= 128)
-                        for v in (model, rid)
+                        for v in (model, effort, rid)
                     ):
-                        return self.reply(400, {"error": "Invalid model or requestId"})
+                        return self.reply(400, {"error": "Invalid model, effort or requestId"})
                     if (
                         model
                         and model not in p.get("models", [])
@@ -630,7 +652,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
                     active[pid] = dict(step="auth", started=time.time())
                     try:
-                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True)
+                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort)
                     finally:
                         touch(pid)
                 elif action in ("start", "stop"):

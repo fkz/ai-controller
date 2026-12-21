@@ -239,10 +239,15 @@ class Lifecycle(unittest.TestCase):
                 id="model", currentValue="a", options=[{"value": "a"}, {"value": "b"}]
             )
             rows = list(map(json.loads, proc.stdout))
+            level = dict(id="reasoning_effort", currentValue="low",
+                         options=[{"value": "low"}, {"value": "high"}])
             rows[3]["result"]["configOptions"] = [option]
             rows.insert(
                 4,
-                dict(id=5, result=dict(configOptions=[dict(option, currentValue="b")])),
+                dict(id=5, result=dict(configOptions=[dict(option, currentValue="b"), level])),
+            )
+            rows.insert(
+                5, dict(id=6, result=dict(configOptions=[dict(level, currentValue="high")])),
             )
             proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
             return proc
@@ -260,15 +265,19 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(self.call("/models"), ["a", "b"])
             self.call(route, dict(prompt="bad", model="missing"), 409)
             start.assert_not_called()
-            self.call(route, dict(prompt="hi", model="b", requestId="client"))
+            self.call(route, dict(prompt="hi", model="b", effort="high", requestId="client"))
             self.call(route, dict(prompt="more"))
         for proc in (a, b):
             calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
             self.assertEqual(calls[2]["method"], "session/set_config_option")
             self.assertEqual(calls[2]["params"]["value"], "b")
+            self.assertEqual(calls[3]["params"]["configId"], "reasoning_effort")
+            self.assertEqual(calls[3]["params"]["value"], "high")
         result = self.call("")[0]
         self.assertIsNone(result["progress"])
         self.assertEqual(result["model"], "b")
+        self.assertEqual(result["effort"], "high")
+        self.assertEqual(result["efforts"]["b"], ["low", "high"])
         self.assertEqual(result["models"], ["a", "b"])
         self.assertEqual(
             self.call("/" + p["id"] + "/history")[0]["event"]["requestId"], "client"

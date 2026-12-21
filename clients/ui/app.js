@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id)
 const pending = new Map(), actions = new Map(), drafts = new Map()
 const choices=new Map()
-let models=[]
+let models=[], catalog={}
 const steps={
   sending:'Nachricht wird gesendet',auth:'Anmeldung wird geprüft',restore:'Sicherung wird geladen',
   start:'VM startet',setup:'Arbeitsumgebung wird eingerichtet',connect:'Codex verbindet sich',
@@ -19,11 +19,18 @@ setInterval(tick,1000)
 async function loadModels(){
   const origin=config
   try{
-    const list=await request('/models')
-    if(config===origin){models=list;render()}
+    const options=await request('/model-options').catch(async()=>
+      Object.fromEntries((await request('/models')).map(id=>[id,[]])))
+    const list=Object.keys(options)
+    if(config===origin){catalog=options;models=list;render()}
   }catch{ /* The next session also returns the worker's model list. */ }
 }
-$('model').onchange=()=>choices.set(current,$('model').value)
+$('model').onchange=()=>{
+  choices.set(current,{model:$('model').value,effort:''})
+  renderModels(project(),false)
+}
+$('effort').onchange=()=>choices.set(current,{model:$('model').value,effort:$('effort').value})
+const effortNames={none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch'}
 function renderModels(p,busy){
   const available=p.models?.length?p.models:models
   const menu=$('model')
@@ -32,9 +39,20 @@ function renderModels(p,busy){
     menu.dataset.list=signature
     menu.replaceChildren(new Option('Wie in Codex',''),...available.map(m=>new Option(m,m)))
   }
-  const value=choices.get(current)??p.model
+  const value=choices.get(current)?.model??p.model
   menu.value=available.includes(value)?value:''
   menu.disabled=busy||!available.length
+  const level=$('effort')
+  const levels=p.efforts?.[menu.value]??catalog[menu.value]??[]
+  const key=JSON.stringify([menu.value,levels])
+  if(level.dataset.list!==key){
+    level.dataset.list=key
+    level.replaceChildren(new Option(menu.value?'Denken: Sitzung':'Modell wählen',''),
+      ...levels.map(v=>new Option('Denken: '+(effortNames[v]||v),v)))
+  }
+  const effort=choices.get(current)?.effort??p.effort
+  level.value=levels.includes(effort)?effort:''
+  level.disabled=busy||!levels.length
 }
 let account={state:'disconnected'}
 let seq = 0, config, projects = [], current, files = false, usage=false, polling = false, lastView = '', error = ''
@@ -402,6 +420,7 @@ async function connect(credentials){
     drafts.clear()
     selectedChats.clear()
     choices.clear()
+    catalog={}
     models=[]
     loadModels()
     select(projects[0]?.id)
@@ -461,7 +480,7 @@ $('composer').onsubmit=e=>{
   const prompt=$('prompt').value.trim()
   if(prompt&&!$('send').disabled){
     if(project().auth==='chatgpt'&&account.state!=='connected')return manageLogin()
-    action('chat',{prompt,model:$('model').value||null})
+    action('chat',{prompt,model:$('model').value||null,effort:$('effort').value||null})
   }
 }
 $('prompt').onkeydown=e=>{

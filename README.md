@@ -158,6 +158,8 @@ Der Dienst heißt `ai-controller.service`. Sein Arbeitsverzeichnis ist `/var/lib
 
 ### Modell und Fortschritt
 
+Nach der Modellwahl lässt sich unter dem Eingabefeld die Denkstufe einstellen. „Denken: Sitzung“ übernimmt die aktuelle Stufe der Codex-Sitzung. Die Apps laden die verfügbaren Stufen über `GET /projects/model-options`. Beim Senden setzt `effort` die Stufe für das Projekt, `null` übernimmt die Sitzungseinstellung. Bei einem Modellwechsel die Stufe neu wählen.
+
 Die Auswahl unter dem Eingabefeld gilt ab dem nächsten Auftrag für das jeweilige Projekt. Vor dem ersten Chat liefert `GET /projects/models` den Modellkatalog des Controllers, ohne eine VM zu starten. Danach zeigt die App die von der Projektsitzung gemeldeten Modelle. Der Worker prüft die Auswahl vor dem Prompt. Bei einer nicht verfügbaren Version gibt die API HTTP 409 zurück.
 
 `POST /projects/{id}/chat` akzeptiert zusätzlich zu `prompt` die optionale Modell-ID `model` und eine optionale `requestId` zum Zuordnen der sofort angezeigten Nachricht. Ohne Modellfeld wird die Projektauswahl wiederverwendet, bei `null` die aktuelle Einstellung der Codex-Sitzung. Während des Auftrags liefert `GET /projects` unter `progress` den Schritt und die Startzeit in Unix-Sekunden. Die angezeigte Zeit ist die bisherige Laufzeit.
