@@ -41,11 +41,26 @@ In einer NixOS-Flake mit dem Input `ai-controller` kann das Paket über `environ
 
 ### GitHub Actions
 
-[Build apps](https://github.com/fkz/ai-controller/actions/workflows/apps.yml) baut beide Clients bei Pushes auf `main`, bei Pull Requests und über **Run workflow**. Der Desktop-Job prüft die Flake und baut das Nix-Paket. Die Installation erfolgt direkt aus dem Quellcode. Die Android-APK liegt 14 Tage unter **Artifacts** des jeweiligen Laufs. Jeder CI-Lauf erzeugt einen eigenen Debug-Schlüssel. Für den Wechsel zwischen diesen Testversionen muss die vorherige App gegebenenfalls deinstalliert werden. Dabei bleiben Projekte und Chats auf dem Controller erhalten.
+[Build apps](https://github.com/fkz/ai-controller/actions/workflows/apps.yml) baut beide Clients bei Pushes auf `main`, bei Pull Requests und über **Run workflow**. Der Desktop-Job prüft die Flake und baut das Nix-Paket. Die Installation erfolgt direkt aus dem Quellcode. Auf `main` steht die signierte `ai-controller.apk` 14 Tage unter **Artifacts** des jeweiligen Laufs bereit. Pull Requests und manuelle Builds anderer Branches prüfen das Android-Paket ohne Signierschlüssel.
+
+### Android-Updates und Signatur
+
+Ab Version 0.1.2 verwenden die APKs von `main` und die signierten lokalen Builds dasselbe Zertifikat. Frühere GitHub-Builds verwendeten jeweils einen flüchtigen Schlüssel. Für den Umstieg von einer solchen Installation muss die App einmalig deinstalliert werden. Projekte und Chats bleiben auf dem Controller. Die Serveradresse und den Controller-Token für die erneute Verbindung bereithalten.
+
+GitHub Actions liest `ANDROID_KEYSTORE_BASE64` und `ANDROID_KEYSTORE_PASSWORD` aus der auf `main` eingeschränkten Umgebung `android-signing`. Vor dem Upload prüft das Buildskript die APK-Signatur und den SHA-256-Fingerabdruck des Zertifikats. Bei fehlendem oder falschem Schlüssel bricht der Build ab. Der Android-Versionscode steigt mit der Anzahl der First-Parent-Commits auf `main`. Dafür ist ein vollständiger Checkout erforderlich.
 
 ### Android lokal bauen
 
-Für Android ab Version 9 mit aktuellem System-WebView, JDK 21, Android SDK Platform 35 und Build Tools 35.0.0 das Skript `clients/android/build.sh` ausführen. Optional `ANDROID_HOME` setzen. Das Ergebnis ist eine lokal signierte Testversion unter `dist/ai-controller-debug.apk`. Für Updates den lokalen Testschlüssel in `.secrets/android-debug.p12` behalten. Er gehört nicht in eine öffentliche Distribution.
+Für Android ab Version 9 mit aktuellem System-WebView, JDK 21, Android SDK Platform 35 und Build Tools 35.0.0 das Skript `clients/android/build.sh` ausführen. Optional `ANDROID_HOME` setzen. Das Ergebnis liegt unter `dist/ai-controller.apk`. Ohne Schlüssel kann man mit `clients/android/build.sh --check` Kompilierung und Ausrichtung prüfen.
+
+Die Dateien `.secrets/android-signing.p12` und `.secrets/android-signing.pass` separat und geschützt sichern. GitHub zeigt gespeicherte Secrets später nicht mehr an. Zum Wiederherstellen der Secrets aus der Sicherung im Repository ausführen:
+
+```sh
+base64 -w0 .secrets/android-signing.p12 | gh secret set ANDROID_KEYSTORE_BASE64 --env android-signing
+gh secret set ANDROID_KEYSTORE_PASSWORD --env android-signing < .secrets/android-signing.pass
+```
+
+Der frühere lokale Keystore `.secrets/android-debug.p12` enthält dieselbe private Schlüsselidentität und muss ebenfalls geschützt bleiben.
 
 Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.state/api-token`. Der Token wird für die App-Sitzung im Speicher gehalten. Android benötigt HTTPS mit einem vertrauenswürdigen Zertifikat. Für Fernzugriff den Controller hinter einem privaten HTTPS-Reverse-Proxy betreiben, etwa im VPN. Lange Zeitlimits für Start, Chat und Sicherung vorsehen. Der Dienst bindet weiterhin nur an Loopback. Die Apps melden sich mit dem Controller-Token an und erhalten dadurch auch Zugriff auf kostenpflichtige VM-Aktionen.
 
