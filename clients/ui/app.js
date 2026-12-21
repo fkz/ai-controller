@@ -410,6 +410,129 @@ function empty(title,description,create=false){
   }
   return n
 }
+function messageTime(seconds,now=new Date()){
+  const date=new Date(seconds*1000)
+  const minutes=Math.floor((now-date)/60000)
+  if(minutes<1)return 'jetzt'
+  if(minutes<60)return minutes===1?'vor 1 Minute':'vor '+minutes+' Minuten'
+  const day=d=>Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())
+  const days=(day(now)-day(date))/86400000
+  const clock=date.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})
+  if(!days)return clock
+  return date.toLocaleDateString('de-DE',days<7?{weekday:'long'}:{dateStyle:'short'})+', '+clock
+}
+
+function stamp(node,time){
+  if(!Number.isFinite(time))return
+  const label=el('time',messageTime(time))
+  label.dataset.seconds=time
+  label.dateTime=new Date(time*1000).toISOString()
+  label.title=new Date(time*1000).toLocaleString('de-DE')
+  node.append(label)
+}
+setInterval(()=>{
+  for(const label of document.querySelectorAll('#feed time[data-seconds]')){
+    const value=messageTime(Number(label.dataset.seconds))
+    if(label.textContent!==value)label.textContent=value
+  }
+},10000)
+
+function toolText(value){
+  if(typeof value==='string')return value
+  if(value==null)return ''
+  return JSON.stringify(value,null,2)
+}
+
+function historyNodes(data,feed){
+  const nodes=[], tools=[], calls=new Map()
+  const opened=new Set([...feed.querySelectorAll('details[open]')].map(n=>n.dataset.key))
+  function fold(key,title,cls){
+    const box=el('details','',cls)
+    box.dataset.key=key
+    box.open=opened.has(key)
+    box.append(el('summary',title))
+    return box
+  }
+  function message(text,cls,time){
+    const node=el('article',text,cls)
+    renderMessage(node)
+    stamp(node,time)
+    nodes.push(node)
+  }
+  let start,first,answer,chunk
+  function flush(){
+    if(!chunk)return
+    message(chunk.text,'agent',chunk.time)
+    answer=nodes.length-1
+    chunk=null
+  }
+  for(const {event:e,time,seq} of data){
+    if(e.sessionUpdate==='agent_message_chunk'&&e.content?.type==='text'){
+      chunk??={text:'',time}
+      chunk.text+=e.content.text
+      continue
+    }
+    if(e.sessionUpdate==='tool_call_update'&&calls.has(e.toolCallId)){
+      Object.assign(calls.get(e.toolCallId).info,e)
+      continue
+    }
+    if(e.role==='user'){
+      flush()
+      message(e.text,'you',time)
+      start=time
+      first=nodes.length
+      answer=undefined
+      calls.clear()
+    }else if(e.questionAnswers){
+      flush()
+      for(const row of e.questionAnswers){
+        message(row.title,'agent',time)
+        message(row.value,'you',time)
+      }
+    }else if(['tool_call','tool_call_update'].includes(e.sessionUpdate)){
+      flush()
+      const node=el('div','','tool')
+      const call={info:{...e},node,seq}
+      calls.set(e.toolCallId,call)
+      tools.push(call)
+      nodes.push(node)
+    }else if(e.permission){
+      flush()
+      nodes.push(el('div','Berechtigungsanfrage abgelehnt','tool'))
+    }else if(e.stopReason){
+      flush()
+      if(e.stopReason!=='end_turn')nodes.push(el('div',e.stopReason,'tool'))
+      else if(start!=null&&answer===nodes.length-1){
+        const seconds=Math.max(0,Math.round(time-start))
+        const title='Für '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')+' Minuten gearbeitet'
+        const steps=nodes.splice(first,answer-first)
+        const header=steps.length?fold('turn'+seq,title,'steps'):el('div',title,'steps')
+        header.append(...steps)
+        nodes.splice(first,0,header)
+      }
+      start=undefined
+    }
+  }
+  flush()
+  for(const {info,node,seq} of tools){
+    const title=info.title||info.kind||'Werkzeug'
+    const input=toolText(info.rawInput)
+    const preview=title.replace(/\s+/g,' ').slice(0,90)
+    if(input||preview!==title){
+      const request=fold('in'+seq,preview+(preview!==title?' …':''),'')
+      request.append(el('pre',[title,input].filter(Boolean).join('\n')))
+      node.append(request)
+    }else node.append(el('div','› '+title))
+    const output=info.content?.map(item=>item.content?.text??toolText(item)).join('\n')||toolText(info.rawOutput)
+    if(output||['completed','failed'].includes(info.status)){
+      const result=fold('out'+seq,info.status==='failed'?'Fehler':'Antwort','')
+      result.append(el('pre',output||'Keine Ausgabe'))
+      node.append(result)
+    }
+  }
+  return nodes
+}
+
 function show(data,p) {
   const started=performance.now()
   const task=actions.get(draftKey())
@@ -455,23 +578,13 @@ function show(data,p) {
     if(!nodes.length)nodes.push(empty('Keine gesicherten Dateien','Beim Stoppen wird der Arbeitsordner gesichert.'))
     else nodes.unshift(el('small','LETZTE SICHERUNG'))
   } else {
-    for(const {event:e} of data) {
-      if(e.questionAnswers){
-        for(const row of e.questionAnswers){
-          nodes.push(el('article',row.title,'agent'),el('article',row.value,'you'))
-        }
-      }else if(e.role==='user')nodes.push(el('article',e.text,'you'))
-      else if(e.sessionUpdate==='agent_message_chunk' && e.content?.type==='text'){
-        if(!nodes.at(-1)?.classList.contains('agent'))nodes.push(el('article','','agent'))
-        nodes.at(-1).append(e.content.text)
-      } else if(e.sessionUpdate==='tool_call') nodes.push(el('div','› '+e.title,'tool'))
-      else if(e.permission)nodes.push(el('div','Berechtigungsanfrage abgelehnt','tool'))
-      else if(e.stopReason&&e.stopReason!=='end_turn')nodes.push(el('div',e.stopReason,'tool'))
-    }
+    nodes.push(...historyNodes(data,feed))
     if(task?.prompt&&!data.some(row=>row.event.requestId===task.requestId)){
-      nodes.push(el('article',task.prompt,'you pending'))
+      const pending=el('article',task.prompt,'you pending')
+      renderMessage(pending)
+      stamp(pending,task.started)
+      nodes.push(pending)
     }
-    for(const node of nodes)if(node.tagName==='ARTICLE')renderMessage(node)
     if(!nodes.length)nodes.push(empty('Woran arbeiten wir?','Sende Codex die erste Aufgabe für „'+p.name+'“.'))
   }
   feed.replaceChildren(...nodes)
@@ -683,7 +796,9 @@ async function action(method,body={}){
     $('prompt').value=''
     const feed=$('feed')
     feed.querySelector('.empty')?.remove()
-    feed.append(el('article',body.prompt,'you pending'))
+    const pending=el('article',body.prompt,'you pending')
+    stamp(pending,task.started)
+    feed.append(pending)
     feed.scrollTop=feed.scrollHeight
   }
   actions.set(actionKey,task)

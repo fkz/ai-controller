@@ -116,3 +116,14 @@ nav .children span{white-space:normal;overflow-wrap:anywhere}
   aside .brand{margin:0}
   nav{min-height:110px}
 }
+article time{display:block;color:var(--mute);font-size:12px;margin-top:6px}
+.you time{text-align:right}
+.steps,.tool{min-width:0;max-width:100%;flex-shrink:0;overflow-wrap:anywhere}
+.steps{font-size:13px;color:var(--mute)}
+.steps article{color:#f0f3f6;font-size:1rem}
+.steps>.you{margin-left:auto;width:fit-content}
+.steps>*+*{margin-top:14px}
+.tool{white-space:normal}
+.tool summary,.steps summary{cursor:pointer;padding:4px 0}
+.tool summary:hover,.steps summary:hover{color:var(--accent)}
+.tool pre{white-space:pre-wrap;max-height:45vh;overflow:auto;background:#101217;padding:12px;border-radius:6px;margin:4px 0}
