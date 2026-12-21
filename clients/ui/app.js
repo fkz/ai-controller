@@ -57,7 +57,34 @@ function renderModels(p,busy){
   level.disabled=busy||!levels.length
 }
 let account={state:'disconnected'}
-let seq = 0, config, projects = [], current, files = false, usage=false, polling = false, lastView = '', error = ''
+let seq = 0, config, projects = [], current, files = false, usage=false, lastView = '', error = ''
+let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
+const slowLimit=1000, runningRequests=new Set()
+let timings=[]
+try{timings=JSON.parse(localStorage.getItem('slowRequests')||'[]').slice(0,100)}catch{}
+const duration=ms=>ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(1)+' s'
+function recordTiming(entry){
+  if(entry.ms<slowLimit)return
+  timings.unshift(entry)
+  timings=timings.slice(0,100)
+  try{localStorage.setItem('slowRequests',JSON.stringify(timings))}catch{}
+  console.info('Langsame Anfrage',entry.operation,duration(entry.ms),entry.result)
+  showDiagnostics()
+}
+function showDiagnostics(){
+  if(!$('diagnostics').open)return
+  const rows=[...Array.from(runningRequests,r=>({...r,ms:performance.now()-r.started,result:'Läuft'})),...timings]
+  $('timings').replaceChildren(...rows.map(r=>{
+    const row=el('div','','timing')
+    row.append(el('strong',r.operation),el('b',duration(r.ms)),el('time',new Date(r.time).toLocaleString('de-DE')+' · '+r.result))
+    return row
+  }))
+  $('noTimings').hidden=rows.length>0
+}
+$('diagnosticButton').onclick=()=>{drawer(false);$('diagnostics').showModal();showDiagnostics()}
+$('closeDiagnostics').onclick=()=>$('diagnostics').close()
+$('clearTimings').onclick=()=>{timings=[];try{localStorage.removeItem('slowRequests')}catch{};showDiagnostics()}
+setInterval(()=>{updateLoading();showDiagnostics()},250)
 window.receive = (id, result, failure) => {
   const callback = pending.get(id)
   pending.delete(id)
@@ -70,8 +97,19 @@ function transport(input) {
     window.Android.request(seq,JSON.stringify(input))
   })
 }
-function request(path='',body=null,download='',credentials=config) {
-  return transport({...credentials,path:'/projects'+path,body,download})
+async function request(path='',body=null,download='',credentials=config) {
+  const route=path.split('?')[0].split('/').filter(Boolean)
+  const operation=(body?'POST ':'GET ')+({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien',account:'Kontostatus',models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download'}[route.at(-1)]||'Projekte')
+  const entry={operation,time:Date.now(),started:performance.now()}
+  if(!download)runningRequests.add(entry)
+  let result='OK'
+  try{return await transport({...credentials,path:'/projects'+path,body,download})}
+  catch(e){result='Fehler';throw e}
+  finally{
+    runningRequests.delete(entry)
+    if(!download)recordTiming({operation,time:entry.time,ms:performance.now()-entry.started,result})
+    showDiagnostics()
+  }
 }
 function el(tag,text,cls='') {
   const n=document.createElement(tag)
@@ -126,8 +164,7 @@ function select(id,cid) {
   error=''
   files=false
   usage=false
-  lastView=''
-  $('feed').replaceChildren()
+  resetView()
   $('login').hidden=true
   drawer(false)
   render()
@@ -264,8 +301,8 @@ function render(){
   $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
   $('warning').textContent=error||(p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':'')
   $('warning').hidden=!$('warning').textContent
-  $('account').textContent=account.state==='connected'?'ChatGPT abmelden':account.state==='pending'?'Anmeldung läuft …':'ChatGPT anmelden'
-  $('account').disabled=account.state==='pending'
+  $('account').textContent=account.state==='connected'?'ChatGPT abmelden':account.state==='pending'?'Anmeldung läuft …':account.state==='checking'?'Kontostatus wird geprüft …':'ChatGPT anmelden'
+  $('account').disabled=account.state==='pending'||account.state==='checking'||!!accountRequest?.manual
   $('login').hidden=!account.code
   $('code').textContent=account.code||''
   if(account.state==='error'&&!error){
@@ -283,7 +320,7 @@ function render(){
   const task=actions.get(draftKey())||actions.get(current)
   const busy=!!(progress||task||(p.exclusive??p.busy))
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
-  $('send').disabled=busy||p.status==='deleting'
+  $('send').disabled=busy||p.status==='deleting'||(p.auth==='chatgpt'&&account.state==='checking')
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   renderModels({...p,...(chatId()==='main'?{}:chat)},busy)
   $('progress').hidden=!(progress||task?.prompt)
@@ -307,6 +344,7 @@ function empty(title,description,create=false){
   return n
 }
 function show(data,p) {
+  const started=performance.now()
   const task=actions.get(draftKey())
   const signature=JSON.stringify([draftKey(),files,usage,data,task?.requestId])
   if(signature===lastView)return
@@ -371,44 +409,95 @@ function show(data,p) {
   }
   feed.replaceChildren(...nodes)
   if(scroll)feed.scrollTop=(files||usage)?0:feed.scrollHeight
+  recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
 }
-async function refresh(){
-  if(!config||polling)return
-  polling=true
-  const origin=config
+const tabName=()=>usage?'usage':files?'files':'history'
+const viewKey=()=>current?current+'/'+tabName()+(tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
+function resetView(){
+  lastView=''
+  loadedView=''
+  viewFailed=false
+  $('feed').replaceChildren()
+  updateLoading()
+}
+function updateLoading(){
+  const key=viewKey(), task=viewRequests.get(key)
+  const loading=!!key&&loadedView!==key&&!viewFailed
+  $('loading').hidden=!loading
+  $('feed').setAttribute('aria-busy',String(loading))
+  if(loading){
+    $('loadingText').textContent=({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien'})[tabName()]+' wird geladen …'
+    $('loadingElapsed').textContent=task?duration(performance.now()-task.started):''
+  }
+}
+async function refreshList(){
+  if(!config||listRequest)return
+  const origin=config, task={}
+  listRequest=task
   try{
     const list=await request()
-    if(config!==origin)return
+    if(config===origin&&listRequest===task){projects=list;render()}
+  }catch(e){if(config===origin){error=e.message;render()}}
+  finally{if(listRequest===task)listRequest=null}
+}
+async function refreshAccount(){
+  if(!config||accountRequest)return
+  const origin=config, task={}
+  accountRequest=task
+  try{
     const info=await request('/account')
-    if(config!==origin)return
-    if(info.state==="connected"&&account.state!=="connected")loadModels()
+    if(config!==origin||accountRequest!==task)return
+    if(account.state==='checking'||(info.state==='connected'&&account.state!=='connected'))loadModels()
     account=info
-    projects=list
     render()
-    const p=project(), tab=usage?'usage':files?'files':'history'
-    if(!p)return
-    const cid=chatId()
-    const query=tab==='history'&&cid!=='main'?'?chatId='+encodeURIComponent(cid):''
-    const data=await request('/'+p.id+'/'+tab+query)
-    if(cid===chatId()&&current===p.id&&tab===(usage?'usage':files?'files':'history')&&config===origin)show(data,p)
-  }catch(e){$('warning').hidden=false;$('warning').textContent=e.message}
-  finally{polling=false}
+  }catch(e){if(config===origin&&accountRequest===task){if(account.state==='checking')account={state:'error'};error=e.message;render()}}
+  finally{if(accountRequest===task)accountRequest=null}
+}
+async function refreshView(){
+  const p=project(), key=viewKey()
+  if(!config||!p||viewRequests.has(key))return
+  const origin=config, task={started:performance.now()}
+  const requests=viewRequests
+  requests.set(key,task)
+  updateLoading()
+  try{
+    const data=await request('/'+key)
+    if(config===origin&&viewRequests===requests&&viewKey()===key){
+      show(data,project()||p)
+      loadedView=key
+      viewFailed=false
+    }
+  }catch(e){if(config===origin&&viewRequests===requests&&viewKey()===key){viewFailed=true;error=e.message;render()}}
+  finally{requests.delete(key);updateLoading()}
+}
+function refresh(){
+  refreshView()
+  refreshList()
+  refreshAccount()
 }
 async function manageLogin(){
   drawer(false)
+  const origin=config
   const logout=account.state==='connected'
   if(logout&&!confirm('ChatGPT für alle Projekte dieses Controllers abmelden?'))return
+  const task={manual:true}
+  accountRequest=task
   $('account').disabled=true
   error=''
-  try{account=await request('/account',{action:logout?'logout':'login'})}
-  catch(e){error=e.message}
-  render()
+  try{const info=await request('/account',{action:logout?'logout':'login'});if(config===origin)account=info}
+  catch(e){if(config===origin)error=e.message}
+  finally{if(accountRequest===task)accountRequest=null;render()}
 }
 $('account').onclick=manageLogin
 $('verify').onclick=()=>transport({login:true})
-$('usageTab').onclick=()=>{usage=true;files=false;render();refresh()}
-$('chatTab').onclick=()=>{usage=false;files=false;render();refresh()}
-$('filesTab').onclick=()=>{usage=false;files=true;render();refresh()}
+function selectTab(tab){
+  if(tab===tabName())return
+  usage=tab==='usage';files=tab==='files'
+  resetView();render();refreshView()
+}
+$('usageTab').onclick=()=>selectTab('usage')
+$('chatTab').onclick=()=>selectTab('history')
+$('filesTab').onclick=()=>selectTab('files')
 $('connection').oncancel=e=>{if(!config)e.preventDefault()}
 $('settings').onclick=()=>{drawer(false);$('cancel').hidden=false;$('connection').showModal()}
 $('cancel').onclick=()=>$('connection').close()
@@ -435,10 +524,10 @@ $('connect').onsubmit=e=>{
 }
 async function connect(credentials){
   $('join').disabled=$('forget').disabled=true
+  $('join').textContent='Verbindung wird geprüft …'
   try {
     const list=await request('',null,'',credentials)
     if(!Array.isArray(list))throw Error('Unerwartete Antwort des Controllers')
-    account=await request('/account',null,'',credentials)
     if(credentials!==saved){
       try{
         await transport({vault:'save',data:credentials})
@@ -449,6 +538,9 @@ async function connect(credentials){
         alert('Verbindung nur für diese Sitzung möglich. Die Zugangsdaten konnten nicht sicher gespeichert werden. Frühere Anmeldedaten können noch gespeichert sein.')
       }
     }
+    account={state:'checking'}
+    listRequest=accountRequest=null
+    viewRequests=new Map()
     projects=list
     config=credentials
     $('token').value=''
@@ -461,10 +553,9 @@ async function connect(credentials){
     choices.clear()
     catalog={}
     models=[]
-    loadModels()
     select(projects[0]?.id)
   }catch(e){$('problem').textContent=e.message}
-  finally{$('join').disabled=$('forget').disabled=false}
+  finally{$('join').disabled=$('forget').disabled=false;$('join').textContent='Verbinden →'}
 }
 $('newProject').onclick=()=>{drawer(false);$('create').showModal();$('name').focus()}
 $('back').onclick=()=>$('create').close()

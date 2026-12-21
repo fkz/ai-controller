@@ -12,6 +12,7 @@
   <small>PROJEKTE</small>
   <nav id="list"></nav>
   <button id="account">ChatGPT anmelden</button>
+  <button id="diagnosticButton">◷ &nbsp; Antwortzeiten</button>
   <button id="settings">⚙ &nbsp; Verbindung</button>
 </aside>
 <main>
@@ -19,6 +20,7 @@
 <section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
 <div id="warning" hidden></div>
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
+<div id="loading" hidden role="status"><progress aria-label="Ansicht wird geladen"></progress><span id="loadingText"></span><time id="loadingElapsed"></time></div>
 <div id="feed"></div>
 <form id="questionForm" hidden aria-label="Rückfrage"></form>
 <form id="composer" hidden>
@@ -48,5 +50,9 @@
 </form></dialog>
 <script src="markdown-it.min.js"></script>
 <script src="markdown.js"></script>
+<dialog id="diagnostics"><h1>Antwortzeiten</h1>
+<p>Laufende Anfragen und die letzten 100 Vorgänge ab einer Sekunde. Die Messung erfolgt in dieser App und umfasst Übertragung und Verarbeitung bis zur Antwort.</p>
+<div id="timings"></div><p id="noTimings">Noch keine langsamen Anfragen aufgezeichnet.</p>
+<footer><button id="clearTimings">Verlauf löschen</button><button id="closeDiagnostics" class="primary">Schließen</button></footer></dialog>
 <script src="app.js"></script>
 </body></html>

@@ -78,6 +78,10 @@ Alle Abo-Projekte verwenden dieselbe Anmeldung. Codex verwaltet sie im privaten 
 
 `POST /projects/account` mit `{"action":"login"}` startet die Geräteanmeldung. `GET /projects/account` liefert den Zustand und während der Anmeldung den Code. Den Code nicht weitergeben oder protokollieren. `POST /projects/account` mit `{"action":"logout"}` meldet das Konto ab.
 
+### Antwortzeiten
+
+Beim Öffnen eines Projekts oder Reiters zeigt die App den Ladevorgang und die verstrichene Zeit. Der Chatverlauf wird unabhängig von Projektliste und Kontostatus abgefragt. Unter **Antwortzeiten** in der Seitenleiste stehen laufende Anfragen sowie die letzten 100 Vorgänge ab einer Sekunde (einschließlich fehlgeschlagener Anfragen und langsamer Darstellung). Die Messwerte verbleiben im lokalen App-Speicher. Sie können dort gelöscht werden. Der Controller schreibt zusätzlich langsame HTTP-Anfragen ab einer Sekunde mit HTTP-Methode, Endpunktname, Status und Dauer in sein Dienstprotokoll. Zugangsdaten, Nachrichten und Projekt-IDs werden in diesen Zeitprotokollen nicht erfasst.
+
 ### Verbrauch
 
 Der Reiter **Verbrauch** zeigt pro Projekt die gemessenen Token und Einzelaufträge aus `GET /projects/{id}/usage`. Die Summen verwenden jeweils nur die abschließende ACP-Messung, ersatzweise die gleichwertige Quota-Angabe. Kontextfenster-Updates werden nicht summiert. Fehlende Messungen, etwa bei einem abgebrochenen Auftrag, bleiben als solche kenntlich. Reasoning und Cache sind zusätzliche Aufschlüsselungen. Aus Token kann kein verlässlicher Anteil am gemeinsamen ChatGPT-Abolimit berechnet werden. VM-Laufzeit und je VM aufgerundete Stunden basieren auf den erfassten Start- und Löschereignissen. Die Werte sind keine Rechnung. Für ältere VMs ohne erfasste Ereignisse gibt es keine rückwirkende Messung.

@@ -603,8 +603,30 @@ def public(p):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def log_request(self, *args):
-        pass
+    def log_request(self, code="-", size="-"):
+        self.response_status = code
+
+    def timed_request(self):
+        start = time.monotonic()
+        self.response_status = "-"
+        try:
+            self.handle_api()
+        finally:
+            elapsed = time.monotonic() - start
+            if elapsed >= 1:
+                parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
+                # Log only known endpoint names, never IDs, query strings or bodies.
+                action = parts[-1] if len(parts) in (2, 3) else "projects"
+                if action not in {
+                    "projects", "account", "models", "history", "usage", "files",
+                    "download", "chat", "start", "stop", "model-options", "chats", "answer",
+                }:
+                    action = "unknown"
+                print(
+                    f"Slow API request: {self.command} {action} "
+                    f"{self.response_status} {elapsed:.3f}s",
+                    flush=True,
+                )
 
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -769,7 +791,7 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
 
-    do_GET = do_POST = handle_api
+    do_GET = do_POST = timed_request
 
 
 if __name__ == "__main__":
