@@ -261,6 +261,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_controller_account(self):
         self.assertEqual(self.call("/account")["state"], "disconnected")
+        self.assertEqual(self.call("/account")["serverVersion"], api.VERSION)
         self.call("/account", token="bad", code=401)
         p = self.call("", {"name": "demo"}, 201)
         with patch.object(api, "start") as start:
@@ -280,7 +281,7 @@ class Lifecycle(unittest.TestCase):
                 }
             )
         )
-        self.assertEqual(self.call("/account"), {"state": "connected"})
+        self.assertEqual(self.call("/account"), {"state": "connected", "serverVersion": api.VERSION})
         with patch.object(account, "server"), patch.object(
             account, "rpc", return_value={"account": {"type": "chatgpt"}}
         ):

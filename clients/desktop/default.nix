@@ -3,6 +3,8 @@ let
   assets = pkgs.runCommand "ai-controller-ui" {} ''
     mkdir -p "$out/desktop"
     cp -r ${../ui} "$out/ui"
+    chmod u+w "$out/ui" "$out/ui/index.html"
+    substituteInPlace "$out/ui/index.html" --replace-fail '@appVersion@' '${pkgs.lib.removeSuffix "\n" (builtins.readFile ../../VERSION)}'
     cp ${./main.cjs} "$out/desktop/main.cjs"
     cp ${./preload.cjs} "$out/desktop/preload.cjs"
   '';

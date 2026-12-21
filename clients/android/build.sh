@@ -21,7 +21,7 @@ mkdir -p "$tmp/classes"
 loader=()
 if [[ -f /etc/NIXOS ]]; then loader=(ld.so); fi
 "${loader[@]}" "$tools/aapt2" compile --dir clients/android/res -o "$tmp/res.zip"
-"${loader[@]}" "$tools/aapt2" link "$tmp/res.zip" --replace-version --version-code "$version" -I "$platform" --manifest clients/android/AndroidManifest.xml -A clients/ui -o "$tmp/base.apk"
+"${loader[@]}" "$tools/aapt2" link "$tmp/res.zip" --replace-version --version-name "$(cat VERSION)" --version-code "$version" -I "$platform" --manifest clients/android/AndroidManifest.xml -A clients/ui -o "$tmp/base.apk"
 javac --release 8 -encoding UTF-8 -classpath "$platform" -d "$tmp/classes" clients/android/MainActivity.java
 java -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --min-api 28 --lib "$platform" --output "$tmp" "$tmp"/classes/de/fkz/aicontroller/*.class
 jar uf "$tmp/base.apk" -C "$tmp" classes.dex
@@ -57,3 +57,6 @@ fi
 echo "Verified signing certificate SHA-256: $digest"
 "${loader[@]}" "$tools/aapt2" dump badging "$tmp/signed.apk" | sed -n '1,8p'
 mv "$tmp/signed.apk" dist/ai-controller.apk
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+  echo "Android $(cat VERSION) · versionCode $version" >> "$GITHUB_STEP_SUMMARY"
+fi

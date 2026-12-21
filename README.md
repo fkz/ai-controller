@@ -45,6 +45,10 @@ In einer NixOS-Flake mit dem Input `ai-controller` kann das Paket über `environ
 
 ### Android-Updates und Signatur
 
+Unter **Verbindung** zeigen beide Apps die App-Version und nach erfolgreicher Verbindung die Serverversion. Die gemeinsame Versionsnummer steht in `VERSION` und wird manuell erhöht. Android zeigt zusätzlich den beim Build berechneten `versionCode` aus `git rev-list --first-parent --count HEAD`. Ein erneuter Build desselben Commits behält die Nummer. Ein Merge zählt als ein Schritt.
+
+Unter **Android-App aktualisieren** öffnet die App die erfolgreichen Builds von `main` auf GitHub. Den Code in der Zusammenfassung mit dem installierten vergleichen und eine neuere APK nach dem Download zur Installation öffnen.
+
 Ab Version 0.1.2 verwenden die APKs von `main` und die signierten lokalen Builds dasselbe Zertifikat. Frühere GitHub-Builds verwendeten jeweils einen flüchtigen Schlüssel. Für den Umstieg von einer solchen Installation muss die App einmalig deinstalliert werden. Projekte und Chats bleiben auf dem Controller. Die Serveradresse und den Controller-Token für die erneute Verbindung bereithalten.
 
 GitHub Actions liest `ANDROID_KEYSTORE_BASE64` und `ANDROID_KEYSTORE_PASSWORD` aus der auf `main` eingeschränkten Umgebung `android-signing`. Vor dem Upload prüft das Buildskript die APK-Signatur und den SHA-256-Fingerabdruck des Zertifikats. Bei fehlendem oder falschem Schlüssel bricht der Build ab. Der Android-Versionscode steigt mit der Anzahl der First-Parent-Commits auf `main`. Dafür ist ein vollständiger Checkout erforderlich.

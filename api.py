@@ -21,6 +21,8 @@ import time
 import urllib.parse
 import uuid
 
+VERSION = Path(__file__).with_name("VERSION").read_text().strip()
+
 import storage
 import worker
 
@@ -720,7 +722,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, account.models())
             if parts == ["projects", "account"]:
                 if not post:
-                    return self.reply(200, account.status())
+                    return self.reply(200, {**account.status(), "serverVersion": VERSION})
                 if body.get("action") == "login":
                     return self.reply(200, account.login())
                 if body.get("action") == "logout":

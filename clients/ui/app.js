@@ -109,6 +109,17 @@ async function request(path='',body=null,download='',credentials=config) {
     showDiagnostics()
   }
 }
+if(window.Android){
+  $('updates').hidden=false
+  transport({version:true}).then(({name,code})=>{
+    $('appVersion').textContent=name+' (versionCode '+code+')'
+  }).catch(()=>{$('appVersion').textContent='unbekannt'})
+  $('openBuilds').onclick=()=>transport({
+    external:'https://github.com/fkz/ai-controller/actions/workflows/apps.yml?query=branch%3Amain+is%3Asuccess'
+  }).catch(()=>{$('problem').textContent='GitHub konnte nicht geöffnet werden.'})
+}else{
+  $('appVersion').textContent=$('appVersion').dataset.version
+}
 function el(tag,text,cls='') {
   const n=document.createElement(tag)
   n.textContent=text
@@ -505,6 +516,7 @@ async function refreshAccount(){
     if(config!==origin||accountRequest!==task)return
     if(account.state==='checking'||(info.state==='connected'&&account.state!=='connected'))loadModels()
     account=info
+    $('serverVersion').textContent=account.serverVersion||'unbekannt'
     render()
   }catch(e){if(config===origin&&accountRequest===task){if(account.state==='checking')account={state:'error'};error=e.message;render()}}
   finally{if(accountRequest===task)accountRequest=null}
@@ -621,6 +633,7 @@ async function connect(credentials){
       }
     }
     account={state:'checking'}
+    $("serverVersion").textContent="wird geladen …"
     listRequest=accountRequest=null
     viewRequests=new Map()
     projects=list

@@ -5,6 +5,7 @@ let
     mkdir -p "$out"
     cp ${./account.py} "$out/account.py"
     cp ${./usage.py} "$out/usage.py"
+    cp ${./VERSION} "$out/VERSION"
     cp ${./api.py} "$out/api.py"
     cp ${./worker.py} "$out/worker.py"
     cp ${./storage.py} "$out/storage.py"

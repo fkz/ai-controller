@@ -71,7 +71,11 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 try {
                     JSONObject msg = new JSONObject(json);
-                    if (msg.has("external")) {
+                    if (msg.optBoolean("version")) {
+                        android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+                        finishRequest(id, new JSONObject().put("name", info.versionName)
+                            .put("code", info.getLongVersionCode()), null);
+                    } else if (msg.has("external")) {
                         Uri uri=Uri.parse(msg.getString("external"));
                         if (!("https".equals(uri.getScheme()) || "http".equals(uri.getScheme())) || uri.getHost()==null)
                             throw new IOException("Ungültiger Link");

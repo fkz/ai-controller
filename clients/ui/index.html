@@ -35,6 +35,12 @@
 <button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
 </div>
 <form id="connect">
+<p>App <span id="appVersion" data-version="@appVersion@">–</span> · Server <span id="serverVersion">nicht verbunden</span></p>
+<details id="updates" hidden>
+<summary>Android-App aktualisieren</summary>
+<p>Öffne den neuesten erfolgreichen Build und vergleiche den versionCode in der Zusammenfassung. Bei einer höheren Nummer lade ai-controller.apk unter „Artifacts“ herunter und öffne sie zur Installation. GitHub-Anmeldung erforderlich.</p>
+<button type="button" id="openBuilds">Builds auf GitHub öffnen ↗</button>
+</details>
 <p>Verbinde dich mit deinem Server, um Projekte zu öffnen und mit Codex zu arbeiten.</p>
 <label>Serveradresse<input type="url" required id="address" placeholder="https://controller.example.org" autocomplete="off"></label>
 <label>Controller-Token<input type="password" id="token" required autocomplete="off" placeholder="Token aus .state/api-token"></label>
