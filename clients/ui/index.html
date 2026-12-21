@@ -12,6 +12,7 @@
   <div class="views"><button id="byProject">Projekte</button><button id="byStatus">Status</button></div>
   <div id="summary" hidden></div>
   <nav id="list"></nav>
+  <button id="updateNotice" hidden></button>
   <button id="settings">⚙ &nbsp; Einstellungen</button>
 </aside>
 <main>
@@ -29,18 +30,17 @@
 <dialog id="connection" aria-labelledby="settingsTitle">
 <div id="connectionBrand" class="brand"><b class="logo">›_</b> AI Controller</div>
 <h1 id="settingsTitle">Controller verbinden</h1>
+<button type="button" id="settingsBack" hidden>← Alle Einstellungen</button>
+<div id="settingsLayout">
 <div id="settingsTabs" role="group" aria-label="Einstellungsbereich" hidden>
 <button type="button" id="connectionTab" aria-pressed="true">Verbindung</button>
 <button type="button" id="accountTab" aria-pressed="false">Konten</button>
 <button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
+<button type="button" id="versionsTab" aria-pressed="false">Versionen</button>
 </div>
+<div id="settingsDetail">
 <form id="connect">
-<p>App <span id="appVersion" data-version="@appVersion@">–</span> · Server <span id="serverVersion">nicht verbunden</span></p>
-<details id="updates" hidden>
-<summary>Android-App aktualisieren</summary>
-<p>Öffne den neuesten erfolgreichen Build und vergleiche den versionCode in der Zusammenfassung. Bei einer höheren Nummer lade ai-controller.apk unter „Artifacts“ herunter und öffne sie zur Installation. GitHub-Anmeldung erforderlich.</p>
-<button type="button" id="openBuilds">Builds auf GitHub öffnen ↗</button>
-</details>
+<h2 id="connectionHeading" hidden>Verbindung</h2>
 <p>Verbinde dich mit deinem Server, um Projekte zu öffnen und mit dem Agenten zu arbeiten.</p>
 <label>Serveradresse<input type="url" required id="address" placeholder="https://controller.example.org" autocomplete="off"></label>
 <label>Controller-Token<input type="password" id="token" required autocomplete="off" placeholder="Token aus .state/api-token"></label>
@@ -70,6 +70,17 @@
 <div id="timings"></div><p id="noTimings">Noch keine langsamen Anfragen aufgezeichnet.</p>
 <button id="clearTimings">Verlauf löschen</button>
 </section>
+<section id="versions" hidden>
+<h2>Versionen</h2>
+<p>App <strong id="appVersion" data-version="@appVersion@">–</strong></p>
+<p>Server <strong id="serverVersion">nicht verbunden</strong></p>
+<div id="updates" hidden>
+<p id="updateStatus" role="status"></p>
+<button type="button" id="checkUpdate">Nach Updates suchen</button>
+<button type="button" class="primary" id="installUpdate" hidden>Jetzt aktualisieren</button>
+</div>
+</section>
+</div></div>
 <footer><button id="cancel" type="button" hidden>Schließen</button><button class="primary" type="submit" form="connect" id="join">Verbinden →</button></footer>
 </dialog>
 <dialog id="create"><form id="projectForm"><h1>Neues Projekt</h1>

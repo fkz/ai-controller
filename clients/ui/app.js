@@ -111,12 +111,42 @@ async function request(path='',body=null,download='',credentials=config) {
 }
 if(window.Android){
   $('updates').hidden=false
-  transport({version:true}).then(({name,code})=>{
-    $('appVersion').textContent=name+' (versionCode '+code+')'
-  }).catch(()=>{$('appVersion').textContent='unbekannt'})
-  $('openBuilds').onclick=()=>transport({
-    external:'https://github.com/fkz/ai-controller/actions/workflows/apps.yml?query=branch%3Amain+is%3Asuccess'
-  }).catch(()=>{$('problem').textContent='GitHub konnte nicht geöffnet werden.'})
+  $('versionsTab').textContent='Versionen & Updates'
+  let available
+  async function checkUpdate(){
+    $('checkUpdate').disabled=true
+    $('installUpdate').hidden=$('updateNotice').hidden=true
+    $('updateStatus').textContent='Suche nach Updates …'
+    try{
+      const current=await transport({version:true})
+      $('appVersion').textContent=current.name+' (Build '+current.code+')'
+      const latest=await transport({checkUpdate:true})
+      if(latest.code>current.code){
+        available=latest.code
+        const title='Update auf '+latest.name+' (Build '+available+')'
+        $('updateNotice').textContent=title+' installieren'
+        $('updateStatus').textContent=title+' verfügbar. Android fragt beim ersten Mal nach der Installation aus dieser Quelle.'
+        $('installUpdate').hidden=$('updateNotice').hidden=false
+      }else $('updateStatus').textContent='Die App ist aktuell.'
+    }catch(e){$('updateStatus').textContent=e.message}
+    finally{$('checkUpdate').disabled=false}
+  }
+  $('installUpdate').onclick=async()=>{
+    $('checkUpdate').disabled=$('installUpdate').disabled=true
+    $('updateStatus').textContent='Update wird vorbereitet …'
+    try{
+      await transport({installUpdate:available})
+      $('updateStatus').textContent='Bestätige die Installation in Android.'
+    }catch(e){$('updateStatus').textContent=e.message}
+    finally{$('checkUpdate').disabled=$('installUpdate').disabled=false}
+  }
+  $('checkUpdate').onclick=checkUpdate
+  $('updateNotice').onclick=()=>{
+    if(!config)return
+    openSettings('versions')
+    $('installUpdate').click()
+  }
+  checkUpdate()
 }else{
   $('appVersion').textContent=$('appVersion').dataset.version
 }
@@ -703,25 +733,46 @@ function selectTab(tab){
 $('usageTab').onclick=()=>selectTab('usage')
 $('chatTab').onclick=()=>selectTab('history')
 $('filesTab').onclick=()=>selectTab('files')
-$('connection').oncancel=e=>{if(!config)e.preventDefault()}
+const wideSettings=matchMedia('(min-width: 760px)')
+let settingsSection
+$('connection').oncancel=e=>{
+  if(!config)e.preventDefault()
+  else if(!wideSettings.matches&&settingsSection){
+    e.preventDefault()
+    selectSettings(null)
+  }
+}
 function selectSettings(section){
-  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['diagnosticsTab','diagnostics']]){
+  if(wideSettings.matches&&!section)section='connect'
+  settingsSection=section
+  $('settingsTabs').hidden=!wideSettings.matches&&!!section
+  $('settingsBack').hidden=wideSettings.matches||!section
+  $('settingsDetail').hidden=!section
+  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['diagnosticsTab','diagnostics'],['versionsTab','versions']]){
     const active=panel===section
     $(tab).setAttribute('aria-pressed',String(active))
     $(panel).hidden=!active
   }
   $('join').hidden=section!=='connect'
-  $('connection').classList.toggle('diagnostics-view',section==='diagnostics')
+  $('connection').scrollTop=0
   showDiagnostics()
 }
-$('settings').onclick=()=>{
+function openSettings(section){
   if(!config)return
   $('connectionBrand').hidden=true
+  $('connectionHeading').hidden=false
   $('settingsTitle').textContent='Einstellungen'
-  $('settingsTabs').hidden=$('cancel').hidden=false
-  selectSettings('connect')
+  $('connection').classList.add('settings-view')
+  $('cancel').hidden=false
+  selectSettings(section)
   $('connection').showModal()
 }
+wideSettings.addEventListener('change',()=>{
+  if(config&&$('connection').open)selectSettings(settingsSection)
+})
+$('settings').onclick=()=>openSettings(null)
+$('settingsBack').onclick=()=>selectSettings(null)
+$('versionsTab').onclick=()=>selectSettings('versions')
 $('connectionTab').onclick=()=>selectSettings('connect')
 let googleState='unknown',googleUrl=''
 async function googleAccount(action){
@@ -793,7 +844,7 @@ async function connect(credentials){
     }
     googleState='unknown'
     account={state:'checking'}
-    $("serverVersion").textContent="wird geladen …"
+    $('serverVersion').textContent='wird geladen …'
     listRequest=accountRequest=null
     viewRequests=new Map()
     projects=list

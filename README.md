@@ -46,9 +46,11 @@ In einer NixOS-Flake mit dem Input `ai-controller` kann das Paket über `environ
 
 ### Android-Updates und Signatur
 
-Unter **Verbindung** zeigen beide Apps die App-Version und nach erfolgreicher Verbindung die Serverversion. Die gemeinsame Versionsnummer steht in `VERSION` und wird manuell erhöht. Android zeigt zusätzlich den beim Build berechneten `versionCode` aus `git rev-list --first-parent --count HEAD`. Ein erneuter Build desselben Commits behält die Nummer. Ein Merge zählt als ein Schritt.
+Unter **Einstellungen → Versionen** (Android **Versionen & Updates**) zeigen beide Apps die App-Version und nach erfolgreicher Verbindung die Serverversion. Die gemeinsame Versionsnummer steht in `VERSION` und wird manuell erhöht. Android zeigt zusätzlich den beim Build berechneten `versionCode` aus `git rev-list --first-parent --count HEAD`. Ein erneuter Build desselben Commits behält die Nummer. Ein Merge zählt als ein Schritt.
 
-Unter **Android-App aktualisieren** öffnet die App die erfolgreichen Builds von `main` auf GitHub. Den Code in der Zusammenfassung mit dem installierten vergleichen und eine neuere APK nach dem Download zur Installation öffnen.
+Ab 0.1.4 prüft Android beim App-Start und unter **Nach Updates suchen** die [öffentliche Versionsdatei](https://github.com/fkz/ai-controller/releases/latest/download/android.json). Dabei erhält GitHub die IP-Adresse, aber keine Controller-Zugangsdaten. Bei höherem Build erscheint ein Hinweis. **Jetzt aktualisieren** lädt die APK, prüft SHA-256, Paketnamen, Build und Signatur und öffnet den Android-Installer. Beim ersten Mal ggf. Installationen aus dieser Quelle erlauben und anschließend die Installation bestätigen. Für ältere Apps einmal die [aktuelle APK](https://github.com/fkz/ai-controller/releases/latest/download/ai-controller.apk) manuell installieren. Ein GitHub-Konto ist nicht erforderlich.
+
+Der signierte Workflow veröffentlicht pro neuem Build von `main` ein öffentliches GitHub Release `android-<versionCode>` mit APK und Versionsdatei. Das jeweils neueste Release muss beide Dateien enthalten.
 
 Ab Version 0.1.2 verwenden die APKs von `main` und die signierten lokalen Builds dasselbe Zertifikat. Frühere GitHub-Builds verwendeten jeweils einen flüchtigen Schlüssel. Für den Umstieg von einer solchen Installation muss die App einmalig deinstalliert werden. Projekte und Chats bleiben auf dem Controller. Die Serveradresse und den Controller-Token für die erneute Verbindung bereithalten.
 

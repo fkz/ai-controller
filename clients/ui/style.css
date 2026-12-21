@@ -80,9 +80,19 @@ nav .children .waiting{color:#ffd891}
 #loading progress{grid-column:1/-1;width:100%;height:5px;accent-color:var(--accent)}
 #loadingElapsed{font-variant-numeric:tabular-nums}
 #connection{max-height:calc(100dvh - 32px);overflow:auto}
-#connection.diagnostics-view{width:min(92%,640px)}
-#settingsTabs{display:flex;flex-wrap:wrap;gap:6px;margin:18px 0 24px;padding-bottom:12px;border-bottom:1px solid var(--stroke)}
-#settingsTabs button{flex:1;padding:8px;font-size:13px;color:var(--mute)}
+#settingsTabs{display:flex;flex-direction:column;gap:6px}
+#settingsTabs button{text-align:left;padding:13px;display:flex;justify-content:space-between;align-items:center}
+#settingsTabs button:after{content:"›";color:var(--mute)}
+#settingsBack{margin-bottom:18px}
+#settingsLayout{margin-top:20px}
+#settingsDetail{min-width:0}
+#updateNotice,#updateStatus{color:var(--accent)}
+#updates button{margin-bottom:8px}
+@media(min-width:760px){
+  #connection.settings-view{width:min(92%,860px)}
+  .settings-view #settingsLayout{display:grid;grid-template-columns:210px minmax(0,1fr);gap:26px;min-height:320px}
+  .settings-view #settingsTabs{border-right:1px solid var(--stroke);padding-right:16px}
+}
 #settingsTabs button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:#23312f}
 #connection section h2{font-size:17px}
 #accountStatus{font-weight:600;color:var(--accent);margin-bottom:8px}

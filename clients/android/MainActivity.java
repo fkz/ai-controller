@@ -26,6 +26,26 @@ public class MainActivity extends Activity {
     private final ExecutorService prompts = Executors.newCachedThreadPool();
     private JSONObject saving;
     private int saveId;
+    private int permissionRequest;
+    private long pendingCode;
+
+    private void installUpdate(int id, long code) {
+        pool.execute(() -> {
+            try {
+                Updates.prepare(this,code);
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW)
+                            .setDataAndType(UpdateProvider.APK, UpdateProvider.MIME)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                        finishRequest(id,null,null);
+                    } catch (Exception e) { finishRequest(id,null,"Installer nicht verfügbar"); }
+                });
+            } catch (Exception e) { finishRequest(id,null,"Download oder Prüfung fehlgeschlagen. Bitte erneut prüfen."); }
+        });
+    }
+
 
     @Override public void onCreate(Bundle bundle) {
         super.onCreate(bundle);
@@ -71,7 +91,21 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 try {
                     JSONObject msg = new JSONObject(json);
-                    if (msg.optBoolean("version")) {
+                    if (msg.optBoolean("checkUpdate")) {
+                        pool.execute(() -> {
+                            try { finishRequest(id,Updates.check(),null); }
+                            catch (Exception e) { finishRequest(id,null,"Update-Prüfung fehlgeschlagen"); }
+                        });
+                    } else if (msg.has("installUpdate")) {
+                        long code = msg.getLong("installUpdate");
+                        if (getPackageManager().canRequestPackageInstalls()) installUpdate(id,code);
+                        else {
+                            permissionRequest=id;
+                            pendingCode=code;
+                            startActivityForResult(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:"+getPackageName())),10);
+                        }
+                    } else if (msg.optBoolean("version")) {
                         android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
                         finishRequest(id, new JSONObject().put("name", info.versionName)
                             .put("code", info.getLongVersionCode()), null);
@@ -99,6 +133,11 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
         super.onActivityResult(requestCode,resultCode,data);
+        if (requestCode==10) {
+            if (getPackageManager().canRequestPackageInstalls()) installUpdate(permissionRequest,pendingCode);
+            else finishRequest(permissionRequest,null,"Installation nicht erlaubt");
+            return;
+        }
         if (requestCode==9 && saving!=null) {
             if (resultCode==RESULT_OK && data!=null && data.getData()!=null) execute(saveId,saving,data.getData());
             else finishRequest(saveId,null,null);
