@@ -204,3 +204,10 @@ def access():
                 "last_refresh": datetime.now(timezone.utc).isoformat(),
             }
         )
+
+
+def models():
+    """Discover models before the first prompt without provisioning a VM."""
+    with lock, server(timeout_seconds=15) as proc:
+        result = rpc(proc, 2, "model/list", {"includeHidden": False})
+        return [m["model"] for m in result["data"] if not m.get("hidden")]

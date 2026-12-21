@@ -24,7 +24,14 @@ def report(events, now=None):
         if e.get("vmEvent") == "end" and e["vm"] in machines:
             machines[e["vm"]]["end"] = row["time"]
         if e.get("role") == "user":
-            prompts.append({"seq": row["seq"], "time": row["time"], "usage": None})
+            prompts.append(
+                {
+                    "seq": row["seq"],
+                    "time": row["time"],
+                    "usage": None,
+                    "model": e.get("model"),
+                }
+            )
         if "stopReason" not in e or not prompts or "stop" in prompts[-1]:
             continue
         item = prompts[-1]

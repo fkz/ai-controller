@@ -27,6 +27,15 @@ IDLE_SECONDS = int(os.getenv("IDLE_MINUTES", "30")) * 60
 if IDLE_SECONDS < 60:
     raise ValueError("IDLE_MINUTES must be positive")
 locks = {}
+active = {}
+
+
+def phase(p, step):
+    state = active.get(p["id"])
+    if state:
+        state["step"] = step
+
+
 db_lock = threading.Lock()
 
 
@@ -101,9 +110,11 @@ def start(p):
     storage.check_config()
     worker.secret("hcloud")
     with tempfile.TemporaryDirectory() as work:
+        phase(p, "restore" if p.get("snapshot") else "start")
         archive = (
             storage.restore(Path(work), p["snapshot"]) if p.get("snapshot") else None
         )
+        phase(p, "start")
         fresh = p["status"] == "off"
         if fresh:
             p.update(instance=uuid.uuid4().hex, vm=None)
@@ -123,6 +134,7 @@ def start(p):
         event(p, dict(vmEvent="start", vm=p["vm"], at=at))
         p["ip"] = server["public_net"]["ipv4"]["ip"]
         save(p, "starting")
+        phase(p, "setup")
         worker.ready(p, archive)
         save(p, "running")
 
@@ -155,7 +167,7 @@ def stop(p):
     save(p, "off")
 
 
-def chat(p, prompt):
+def chat(p, prompt, model=None, request_id=None):
     subscription = p.get("auth") == "chatgpt"
     if subscription:
         access = account.access()
@@ -163,6 +175,7 @@ def chat(p, prompt):
         access = None
         worker.secret("openai")
     start(p)
+    phase(p, "connect")
     proc = worker.connect(p, access)
     del access
     # Avoid a fixed wall-clock cutoff on active, long-running turns.
@@ -205,7 +218,22 @@ def chat(p, prompt):
                             )
                         )
                 elif method == "session/prompt" and msg["method"] == "session/update":
-                    event(p, msg["params"]["update"])
+                    update = msg["params"]["update"]
+                    kind = update.get("sessionUpdate")
+                    if kind in ("tool_call", "tool_call_update"):
+                        phase(
+                            p,
+                            (
+                                "working"
+                                if update.get("status") in ("completed", "failed")
+                                else "tool"
+                            ),
+                        )
+                    elif kind == "agent_message_chunk":
+                        phase(p, "answer")
+                    elif kind == "agent_thought_chunk":
+                        phase(p, "thinking")
+                    event(p, update)
                 continue
             if msg.get("id") == i:
                 if "error" in msg:
@@ -218,12 +246,38 @@ def chat(p, prompt):
         if not subscription:
             rpc(4, "authenticate", {"methodId": "api-key"})
         params = dict(cwd="/home/runner/workspace", mcpServers=[])
+        phase(p, "session")
         if p.get("session"):
-            rpc(2, "session/load", dict(params, sessionId=p["session"]))
+            session = rpc(2, "session/load", dict(params, sessionId=p["session"]))
         else:
-            p["session"] = rpc(2, "session/new", params)["sessionId"]
-            save(p, "running")
-        event(p, dict(role="user", text=prompt))
+            session = rpc(2, "session/new", params)
+            p["session"] = session["sessionId"]
+        option = next(
+            (o for o in session.get("configOptions", []) if o["id"] == "model"), {}
+        )
+        choices = [item["value"] for item in option.get("options", [])]
+        p["models"] = choices
+        selected = model
+        save(p, "running")
+        if selected and selected not in choices:
+            raise Conflict(
+                "Modell nicht verfügbar. Bitte ein anderes Modell auswählen."
+            )
+        if selected and selected != option.get("currentValue"):
+            changed = rpc(
+                5,
+                "session/set_config_option",
+                dict(sessionId=p["session"], configId="model", value=selected),
+            )
+            if not any(
+                o["id"] == "model" and o["currentValue"] == selected
+                for o in changed["configOptions"]
+            ):
+                raise Conflict("Modellwechsel fehlgeschlagen")
+        p["model"] = selected or option.get("currentValue")
+        save(p, "running")
+        phase(p, "working")
+        event(p, dict(role="user", text=prompt, model=p["model"], requestId=request_id))
         result = rpc(
             3,
             "session/prompt",
@@ -316,6 +370,7 @@ def public(p):
         "backed_up": bool(p.get("snapshot")),
         "auth": p.get("auth", "api-key"),
         "busy": p["id"] in locks and locks[p["id"]].locked(),
+        "progress": active.get(p["id"]),
         "idle_minutes": IDLE_SECONDS // 60,
     }
 
@@ -360,6 +415,8 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.loads(self.rfile.read(length))
                     if not isinstance(body, dict):
                         return self.reply(400, {})
+            if not post and parts == ["projects", "models"]:
+                return self.reply(200, account.models())
             if parts == ["projects", "account"]:
                 if not post:
                     return self.reply(200, account.status())
@@ -406,8 +463,23 @@ class Handler(BaseHTTPRequestHandler):
                     prompt = body.get("prompt")
                     if not isinstance(prompt, str) or not prompt.strip():
                         return self.reply(400, {"error": "Missing prompt"})
+                    model = body.get("model", p.get("model"))
+                    rid = body.get("requestId")
+                    if any(
+                        v is not None
+                        and (not isinstance(v, str) or not 0 < len(v) <= 128)
+                        for v in (model, rid)
+                    ):
+                        return self.reply(400, {"error": "Invalid model or requestId"})
+                    if (
+                        model
+                        and model not in p.get("models", [])
+                        and model not in account.models()
+                    ):
+                        return self.reply(409, {"error": "Modell nicht verfügbar"})
+                    active[pid] = dict(step="auth", started=time.time())
                     try:
-                        result = chat(p, prompt)
+                        result = chat(p, prompt, model, rid)
                     finally:
                         touch(pid)
                 elif action in ("start", "stop"):
@@ -420,6 +492,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self.reply(404, {})
             finally:
+                active.pop(pid, None)
                 lock.release()
             self.reply(200, result)
         except account.LoginRequired as exc:

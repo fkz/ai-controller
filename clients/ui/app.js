@@ -1,6 +1,41 @@
 'use strict'
 const $ = id => document.getElementById(id)
 const pending = new Map(), actions = new Map(), drafts = new Map()
+const choices=new Map()
+let models=[]
+const steps={
+  sending:'Nachricht wird gesendet',auth:'Anmeldung wird geprüft',restore:'Sicherung wird geladen',
+  start:'VM startet',setup:'Arbeitsumgebung wird eingerichtet',connect:'Codex verbindet sich',
+  session:'Sitzung wird geöffnet',working:'Codex arbeitet',thinking:'Codex denkt nach',
+  tool:'Codex führt ein Werkzeug aus',answer:'Codex antwortet'
+}
+function tick(){
+  const start=actions.get(current)?.started||project()?.progress?.started
+  if(!start)return
+  const seconds=Math.max(0,Math.floor(Date.now()/1000-start))
+  $('elapsed').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
+}
+setInterval(tick,1000)
+async function loadModels(){
+  const origin=config
+  try{
+    const list=await request('/models')
+    if(config===origin){models=list;render()}
+  }catch{ /* The next session also returns the worker's model list. */ }
+}
+$('model').onchange=()=>choices.set(current,$('model').value)
+function renderModels(p,busy){
+  const available=p.models?.length?p.models:models
+  const menu=$('model')
+  const signature=JSON.stringify(available)
+  if(menu.dataset.list!==signature){
+    menu.dataset.list=signature
+    menu.replaceChildren(new Option('Wie in Codex',''),...available.map(m=>new Option(m,m)))
+  }
+  const value=choices.get(current)??p.model
+  menu.value=available.includes(value)?value:''
+  menu.disabled=busy||!available.length
+}
 let account={state:'disconnected'}
 let seq = 0, config, projects = [], current, files = false, usage=false, polling = false, lastView = '', error = ''
 window.receive = (id, result, failure) => {
@@ -82,7 +117,12 @@ function render(){
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
   $('send').disabled=busy||p.status==='deleting'
   $('toggle').disabled=busy
-  $('hint').textContent=busy?(actions.get(current)||'Auftrag läuft …'):
+  const task=actions.get(current)
+  renderModels(p,busy)
+  $('progress').hidden=!(p.progress||task?.prompt)
+  $('step').textContent=steps[p.progress?.step]||steps.sending
+  tick()
+  $('hint').textContent=busy?(task?.label||(p.progress?'':'Auftrag läuft …')):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
     'Automatischer Stopp nach '+(p.idle_minutes||30)+' Min. ohne Aktivität.'
   if(!busy && p.auth==='chatgpt' && account.state!=='connected'){
@@ -100,7 +140,8 @@ function empty(title,description,create=false){
   return n
 }
 function show(data,p) {
-  const signature=JSON.stringify([p.id,files,usage,data])
+  const task=actions.get(p.id)
+  const signature=JSON.stringify([p.id,files,usage,data,task?.requestId])
   if(signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
@@ -151,6 +192,9 @@ function show(data,p) {
       else if(e.permission)nodes.push(el('div','Berechtigungsanfrage abgelehnt','tool'))
       else if(e.stopReason&&e.stopReason!=='end_turn')nodes.push(el('div',e.stopReason,'tool'))
     }
+    if(task?.prompt&&!data.some(row=>row.event.requestId===task.requestId)){
+      nodes.push(el('article',task.prompt,'you pending'))
+    }
     if(!nodes.length)nodes.push(empty('Woran arbeiten wir?','Sende Codex die erste Aufgabe für „'+p.name+'“.'))
   }
   feed.replaceChildren(...nodes)
@@ -165,6 +209,7 @@ async function refresh(){
     if(config!==origin)return
     const info=await request('/account')
     if(config!==origin)return
+    if(info.state==="connected"&&account.state!=="connected")loadModels()
     account=info
     projects=list
     render()
@@ -208,6 +253,9 @@ $('connect').onsubmit=async e=>{
     $('connection').close()
     current=null
     drafts.clear()
+    choices.clear()
+    models=[]
+    loadModels()
     select(projects[0]?.id)
   }catch(e){$('problem').textContent=e.message}
   finally{$('join').disabled=false}
@@ -230,13 +278,27 @@ async function action(method,body={}){
   const p=project()
   if(!p||actions.has(p.id))return
   error=''
-  actions.set(p.id,{stop:'Sicherung und Stopp …',start:'VM startet …',chat:'Codex arbeitet …'}[method])
-  if(body.prompt)$('prompt').value=''
+  const task={started:Date.now()/1000,label:{stop:'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
+  if(body.prompt){
+    body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
+    Object.assign(task,body)
+    $('prompt').value=''
+    const feed=$('feed')
+    feed.querySelector('.empty')?.remove()
+    feed.append(el('article',body.prompt,'you pending'))
+    feed.scrollTop=feed.scrollHeight
+  }
+  actions.set(p.id,task)
+  setTimeout(refresh,350)
   render()
-  try{await request('/'+p.id+'/'+method,body)}
+  try{
+    await request('/'+p.id+'/'+method,body)
+    if(body.prompt)choices.delete(p.id)
+  }
   catch(e){
+    if(p.id!==current&&body.prompt&&!drafts.get(p.id))drafts.set(p.id,body.prompt)
     if(p.id===current){
-      error=e.message+' Prüfe den VM-Status.'
+      error=e.message.replace(/^Error invoking remote method .*?Error: /,'')
       if(body.prompt&&!$('prompt').value)$('prompt').value=body.prompt
     }
   }finally{actions.delete(p.id);render();refresh()}
@@ -247,7 +309,7 @@ $('composer').onsubmit=e=>{
   const prompt=$('prompt').value.trim()
   if(prompt&&!$('send').disabled){
     if(project().auth==='chatgpt'&&account.state!=='connected')return manageLogin()
-    action('chat',{prompt})
+    action('chat',{prompt,model:$('model').value||null})
   }
 }
 $('prompt').onkeydown=e=>{
@@ -255,4 +317,8 @@ $('prompt').onkeydown=e=>{
 }
 if(window.desktop)$('address').value='http://127.0.0.1:8765'
 $('connection').showModal()
-setInterval(refresh,2500)
+function poll(){
+  refresh()
+  setTimeout(poll,actions.size||project()?.progress?850:2500)
+}
+setTimeout(poll,2500)

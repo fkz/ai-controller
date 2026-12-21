@@ -162,6 +162,51 @@ class Lifecycle(unittest.TestCase):
                 )
             secret.assert_not_called()
 
+    def test_models_and_progress(self):
+        p = self.call("", {"name": "demo"}, 201)
+        route = "/" + p["id"] + "/chat"
+
+        def session():
+            proc = adapter("first", "text")
+            option = dict(
+                id="model", currentValue="a", options=[{"value": "a"}, {"value": "b"}]
+            )
+            rows = list(map(json.loads, proc.stdout))
+            rows[3]["result"]["configOptions"] = [option]
+            rows.insert(
+                4,
+                dict(id=5, result=dict(configOptions=[dict(option, currentValue="b")])),
+            )
+            proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
+            return proc
+
+        a, b = session(), session()
+
+        def started(project):
+            self.assertEqual(self.call("")[0]["progress"]["step"], "auth")
+
+        with patch.object(account, "models", return_value=["a", "b"]), patch.object(
+            account, "access", return_value="test"
+        ), patch.object(api, "start", side_effect=started) as start, patch.object(
+            worker, "connect", side_effect=[a, b]
+        ):
+            self.assertEqual(self.call("/models"), ["a", "b"])
+            self.call(route, dict(prompt="bad", model="missing"), 409)
+            start.assert_not_called()
+            self.call(route, dict(prompt="hi", model="b", requestId="client"))
+            self.call(route, dict(prompt="more"))
+        for proc in (a, b):
+            calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
+            self.assertEqual(calls[2]["method"], "session/set_config_option")
+            self.assertEqual(calls[2]["params"]["value"], "b")
+        result = self.call("")[0]
+        self.assertIsNone(result["progress"])
+        self.assertEqual(result["model"], "b")
+        self.assertEqual(result["models"], ["a", "b"])
+        self.assertEqual(
+            self.call("/" + p["id"] + "/history")[0]["event"]["requestId"], "client"
+        )
+
     def test_usage(self):
         p = self.call("", {"name": "demo"}, 201)
         for e in [
