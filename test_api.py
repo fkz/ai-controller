@@ -68,6 +68,63 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(resp.code, code, obj)
             return obj
 
+    def test_parallel_chats(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = "/" + pid
+        ready, boot = threading.Event(), threading.Event()
+        entered, release = threading.Event(), threading.Event()
+
+        def setup(*args):
+            ready.set()
+            self.assertTrue(boot.wait(5))
+
+        def connect(project, access, cid):
+            if cid == "main":
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return adapter(cid, "ok")
+
+        with patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "secret", return_value="key"), \
+                patch.object(worker, "create", return_value={"id": 1, "public_net": {
+                    "ipv4": {"ip": "localhost"}}}) as create, \
+                patch.object(worker, "ready", side_effect=setup), \
+                patch.object(worker, "connect", side_effect=connect), ThreadPoolExecutor() as pool:
+            future = pool.submit(self.call, path + "/chat", dict(prompt="first"))
+            try:
+                self.assertTrue(ready.wait(5))
+                cid = self.call(path + "/chats", {"name": "Second"}, 201)["id"]
+                boot.set()
+                self.assertTrue(entered.wait(5))
+                self.call(path + "/chat", dict(prompt="duplicate"), 409)
+                self.call(path + "/chat", dict(chatId=cid, prompt="parallel"))
+                state = self.call()[0]
+                self.assertEqual(state["chats"][0]["progress"]["step"], "connect")
+                self.assertIsNone(state["chats"][1]["progress"])
+                self.assertTrue(state["busy"])
+                self.assertFalse(state["exclusive"])
+                self.call(path + "/stop", {}, 409)
+            finally:
+                boot.set()
+                release.set()
+            future.result()
+            create.assert_called_once()
+        project = api.projects()[pid]
+        self.assertEqual(project["session"], "main")
+        self.assertEqual(project["chats"][cid]["session"], cid)
+        self.assertFalse(self.call()[0]["busy"])
+
+    def test_interleaved_usage(self):
+        p = self.call("", {"name": "demo"}, 201)
+        for cid in ("main", "other"):
+            api.event(p, {"role": "user"}, cid)
+        for cid, tokens in (("main", 12), ("other", 7)):
+            api.event(p, dict(stopReason="end_turn", usage=dict(totalTokens=tokens)), cid)
+        report = self.call("/" + p["id"] + "/usage")
+        self.assertEqual([x["usage"]["totalTokens"] for x in report["prompts"]], [12, 7])
+
     def test_questions(self):
         self.check_question(False)
 

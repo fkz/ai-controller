@@ -37,9 +37,6 @@ footer{justify-content:flex-end;margin-top:20px}#warning,#login{padding:14px 5%;
 @media(prefers-reduced-motion:reduce){#progress:before{animation:none}}
 .pending{opacity:.8}
 
-#chatBar:not([hidden]){display:flex;align-items:center;gap:10px;padding:8px 4%;border-bottom:1px solid var(--stroke)}
-#chatList{flex:1;min-width:0;margin:0}
-#newChat{white-space:nowrap}
 #questionForm{overflow:auto;max-height:60dvh;padding:14px 5%;border-top:1px solid var(--stroke);background:var(--panel)}
 #questionForm strong{color:var(--accent)}
 #questionForm fieldset{margin:12px 0;padding:0;border:0;min-width:0}
@@ -68,3 +65,13 @@ article hr{border:0;border-top:1px solid var(--stroke)}
 
 .options{flex-wrap:wrap;gap:6px}
 #hint{flex:1 1 160px}
+nav .project{padding:10px 6px;gap:8px}
+nav .project span{flex:1}
+nav .project b{color:var(--mute);font-size:13px}
+nav .project[aria-expanded=true] b{transform:rotate(90deg)}
+nav .children{margin:0 0 12px 10px;padding-left:9px;border-left:1px solid var(--stroke)}
+nav .children button{padding:8px 10px;display:block;font-size:14px}
+nav .children span,nav .children time{display:block}
+nav .children time,nav .add{color:var(--accent)}
+nav .children time{margin-top:3px;font-weight:400}
+nav .children .waiting{color:#ffd891}

@@ -76,7 +76,7 @@ def index(folder):
     files = {}
     with tarfile.open(folder / "state.tgz", "r|gz") as archive:
         for entry in archive:
-            if not entry.isfile() or not entry.name.startswith("workspace/"):
+            if not entry.isfile() or not entry.name.startswith(("workspace/", "worktrees/")):
                 continue
             name = entry.name.removeprefix("workspace/")
             if ".git" in name.split("/") or ".." in name.split("/"):

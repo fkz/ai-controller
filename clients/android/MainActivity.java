@@ -22,6 +22,8 @@ import org.json.*;
 public class MainActivity extends Activity {
     private WebView ui;
     private final ExecutorService pool = Executors.newFixedThreadPool(6);
+    // Long-running prompts must not starve polling and question answers.
+    private final ExecutorService prompts = Executors.newCachedThreadPool();
     private JSONObject saving;
     private int saveId;
 
@@ -134,7 +136,8 @@ public class MainActivity extends Activity {
     }
 
     private void execute(int id,JSONObject msg,Uri target) {
-        pool.execute(() -> {
+        ExecutorService executor = msg.optString("path").endsWith("/chat") ? prompts : pool;
+        executor.execute(() -> {
             HttpURLConnection conn=null;
             try {
                 if (msg.has("vault")) {
@@ -178,6 +181,7 @@ public class MainActivity extends Activity {
         });
     }
     @Override protected void onDestroy() {
+        prompts.shutdownNow();
         pool.shutdownNow();
         ui.destroy();
         super.onDestroy();

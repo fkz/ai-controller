@@ -10,7 +10,7 @@ const steps={
   tool:'Codex führt ein Werkzeug aus',answer:'Codex antwortet'
 }
 function tick(){
-  const start=actions.get(current)?.started||project()?.progress?.started
+  const start=selectedChat()?.progress?.started||actions.get(draftKey())?.started
   if(!start)return
   const seconds=Math.max(0,Math.floor(Date.now()/1000-start))
   $('elapsed').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
@@ -26,10 +26,10 @@ async function loadModels(){
   }catch{ /* The next session also returns the worker's model list. */ }
 }
 $('model').onchange=()=>{
-  choices.set(current,{model:$('model').value,effort:''})
+  choices.set(draftKey(),{model:$('model').value,effort:''})
   renderModels(project(),false)
 }
-$('effort').onchange=()=>choices.set(current,{model:$('model').value,effort:$('effort').value})
+$('effort').onchange=()=>choices.set(draftKey(),{model:$('model').value,effort:$('effort').value})
 const effortNames={none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch'}
 function renderModels(p,busy){
   const available=p.models?.length?p.models:models
@@ -39,7 +39,7 @@ function renderModels(p,busy){
     menu.dataset.list=signature
     menu.replaceChildren(new Option('Wie in Codex',''),...available.map(m=>new Option(m,m)))
   }
-  const value=choices.get(current)?.model??p.model
+  const value=choices.get(draftKey())?.model??p.model
   menu.value=available.includes(value)?value:''
   menu.disabled=busy||!available.length
   const level=$('effort')
@@ -50,7 +50,7 @@ function renderModels(p,busy){
     level.replaceChildren(new Option(menu.value?'Denken: Sitzung':'Modell wählen',''),
       ...levels.map(v=>new Option('Denken: '+(effortNames[v]||v),v)))
   }
-  const effort=choices.get(current)?.effort??p.effort
+  const effort=choices.get(draftKey())?.effort??p.effort
   level.value=levels.includes(effort)?effort:''
   level.disabled=busy||!levels.length
 }
@@ -90,8 +90,11 @@ document.querySelector('main').addEventListener('click',e=>{
 const selectedChats=new Map()
 const chatId=()=>selectedChats.get(current)||'main'
 const draftKey=()=>current+'/'+chatId()
-$('chatList').onchange=e=>select(current,e.target.value)
-$('newChat').onclick=()=>{
+const expanded=new Set()
+const selectedChat=()=>project()?.chats?.find(c=>c.id===chatId())
+let chatProject
+function newChat(id){
+  chatProject=id
   $('chatName').value=''
   $('chatError').textContent=''
   $('chatDialog').showModal()
@@ -100,13 +103,13 @@ $('newChat').onclick=()=>{
 $('cancelChat').onclick=()=>$('chatDialog').close()
 $('chatForm').onsubmit=async e=>{
   e.preventDefault()
-  const id=current, name=$('chatName').value.trim()
+  const id=chatProject, name=$('chatName').value.trim()
   if(!name||$('addChat').disabled)return
   $('addChat').disabled=true
   try{
     const chat=await request('/'+id+'/chats',{name})
-    if(current!==id)return
-    if(!project().chats.some(c=>c.id===chat.id))project().chats.push(chat)
+    const target=projects.find(item=>item.id===id)
+    if(!target.chats.some(c=>c.id===chat.id))target.chats.push(chat)
     $('chatDialog').close()
     select(id,chat.id)
   }catch(e){$('chatError').textContent=e.message}
@@ -115,6 +118,7 @@ $('chatForm').onsubmit=async e=>{
 function select(id,cid) {
   if(current) drafts.set(draftKey(),$('prompt').value)
   current=id
+  if(id)expanded.add(id)
   if(cid)selectedChats.set(id,cid)
   $('prompt').value=drafts.get(draftKey())||''
   error=''
@@ -128,7 +132,7 @@ function select(id,cid) {
   refresh()
 }
 function renderQuestion(p){
-  const form=$('questionForm'), q=p?.progress?.question
+  const form=$('questionForm'), q=selectedChat()?.progress?.question
   form.hidden=!q||q.chatId!==chatId()||files||usage
   if(!q){
     form.replaceChildren()
@@ -200,26 +204,59 @@ function renderQuestion(p){
   form.onsubmit=e=>{e.preventDefault();respond('accept')}
 }
 
-function render(){
-  const p=project()
-  $('list').replaceChildren(...projects.map(item=>{
-    const b=el('button','',item.id===current?'active':'')
-    b.append(el('i','',item.status),el('span',item.name+(item.progress?.question?' · Rückfrage':'')))
-    b.onclick=()=>select(item.id)
-    return b
-  }))
-  $('title').textContent=p?.name||'Projekte'
-  $('tabs').hidden=$('toggle').hidden=!p
-  $('chatBar').hidden=!p?.chats||files||usage
-  if(p?.chats){
-    const list=$('chatList'), waiting=p.progress?.question?.chatId
-    const signature=JSON.stringify([p.chats,waiting])
-    if(list.dataset.signature!==signature){
-      list.replaceChildren(...p.chats.map(c=>new Option(c.name+(waiting===c.id?' · Rückfrage':''),c.id)))
-      list.dataset.signature=signature
+function renderTree(){
+  const list=$('list')
+  const signature=JSON.stringify([current,chatId(),[...expanded],[...actions.keys()],
+    projects.map(p=>[p.id,p.name,p.status,p.exclusive,p.chats?.map(c=>
+      [c.id,c.name,c.progress?.step,!!c.progress?.question])])])
+  if(list.dataset.signature===signature)return
+  list.dataset.signature=signature
+  const nodes=projects.map(item=>{
+    const group=el('div','')
+    const open=expanded.has(item.id)
+    const b=el('button','','project')
+    const chats=item.chats||[{id:'main',name:'Hauptchat'}]
+    const running=chats.filter(c=>c.progress||actions.has(item.id+'/'+c.id))
+    const waiting=running.some(c=>c.progress?.question)
+    b.setAttribute('aria-expanded',String(open))
+    b.append(el('b','❯'),el('i','',item.status),el('span',item.name))
+    if(running.length)b.append(el('time',waiting?'Rückfrage':running.length+' aktiv'))
+    b.onclick=()=>{
+      if(open)expanded.delete(item.id)
+      else expanded.add(item.id)
+      renderTree()
     }
-    list.value=chatId()
-  }
+    group.append(b)
+    if(!open)return group
+    const children=el('div','','children')
+    for(const c of chats){
+      const selected=item.id===current&&c.id===chatId()
+      const button=el('button','',selected?'active':'')
+      button.append(el('span',c.name))
+      if(selected)button.setAttribute('aria-current','true')
+      const progress=c.progress
+      if(progress||actions.has(item.id+'/'+c.id)){
+        const waiting=progress?.question
+        button.append(el('time',waiting?'Rückfrage offen':steps[progress?.step]||steps.sending,waiting?'waiting':''))
+      }
+      button.onclick=()=>select(item.id,c.id)
+      children.append(button)
+    }
+    const add=el('button','＋ Neuer Chat','add')
+    add.disabled=!!(item.exclusive||actions.has(item.id))
+    add.onclick=()=>newChat(item.id)
+    children.append(add)
+    group.append(children)
+    return group
+  })
+  list.replaceChildren(...nodes)
+}
+
+function render(){
+  const p=project(), chat=selectedChat(), progress=chat?.progress
+  renderTree()
+  $('title').textContent=p&&!files&&!usage&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
+  $('tabs').hidden=$('toggle').hidden=!p
   renderQuestion(p)
   $('composer').hidden=!p||files||usage||!$('questionForm').hidden
   $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
@@ -241,17 +278,16 @@ function render(){
   $('usageTab').classList.toggle('selected',usage)
   $('chatTab').classList.toggle('selected',!files&&!usage)
   $('filesTab').classList.toggle('selected',files)
-  const busy=p.busy||actions.has(current)
+  const task=actions.get(draftKey())||actions.get(current)
+  const busy=!!(progress||task||(p.exclusive??p.busy))
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
   $('send').disabled=busy||p.status==='deleting'
-  $('newChat').disabled=busy
-  $('toggle').disabled=busy
-  const task=actions.get(current)
-  renderModels(p,busy)
-  $('progress').hidden=!(p.progress||task?.prompt)
-  $('step').textContent=p.progress?.question?'Rückfrage offen':steps[p.progress?.step]||steps.sending
+  $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
+  renderModels({...p,...(chatId()==='main'?{}:chat)},busy)
+  $('progress').hidden=!(progress||task?.prompt)
+  $('step').textContent=progress?.question?'Rückfrage offen':steps[progress?.step]||steps.sending
   tick()
-  $('hint').textContent=busy?(task?.label||(p.progress?'':'Auftrag läuft …')):
+  $('hint').textContent=busy?(task?.label||(progress?'':'Auftrag läuft …')):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
     'Automatischer Stopp nach '+(p.idle_minutes||30)+' Min. ohne Aktivität.'
   if(!busy && p.auth==='chatgpt' && account.state!=='connected'){
@@ -269,8 +305,8 @@ function empty(title,description,create=false){
   return n
 }
 function show(data,p) {
-  const task=actions.get(p.id)?.chatId===chatId()?actions.get(p.id):null
-  const signature=JSON.stringify([p.id,files,usage,data,task?.requestId])
+  const task=actions.get(draftKey())
+  const signature=JSON.stringify([draftKey(),files,usage,data,task?.requestId])
   if(signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
@@ -418,6 +454,7 @@ async function connect(credentials){
     $('connection').close()
     current=null
     drafts.clear()
+    expanded.clear()
     selectedChats.clear()
     choices.clear()
     catalog={}
@@ -443,7 +480,9 @@ $('projectForm').onsubmit=async e=>{
 }
 async function action(method,body={}){
   const p=project()
-  if(!p||actions.has(p.id))return
+  if(!p)return
+  const actionKey=body.prompt?draftKey():p.id
+  if(actions.has(actionKey))return
   error=''
   const task={started:Date.now()/1000,label:{stop:'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
   const key=draftKey()
@@ -459,12 +498,12 @@ async function action(method,body={}){
     feed.append(el('article',body.prompt,'you pending'))
     feed.scrollTop=feed.scrollHeight
   }
-  actions.set(p.id,task)
+  actions.set(actionKey,task)
   setTimeout(refresh,350)
   render()
   try{
     await request('/'+p.id+'/'+method,body)
-    if(body.prompt)choices.delete(p.id)
+    if(body.prompt)choices.delete(key)
   }
   catch(e){
     if(key!==draftKey()&&body.prompt&&!drafts.get(key))drafts.set(key,body.prompt)
@@ -472,7 +511,7 @@ async function action(method,body={}){
       error=e.message.replace(/^Error invoking remote method .*?Error: /,'')
       if(body.prompt&&!$('prompt').value)$('prompt').value=body.prompt
     }
-  }finally{actions.delete(p.id);render();refresh()}
+  }finally{actions.delete(actionKey);render();refresh()}
 }
 $('toggle').onclick=()=>action(project().status==='off'?'start':'stop')
 $('composer').onsubmit=e=>{
@@ -505,7 +544,7 @@ async function restore(){
 restore()
 function poll(){
   refresh()
-  setTimeout(poll,actions.size||project()?.progress?850:2500)
+  setTimeout(poll,actions.size||projects.some(p=>p.busy)?850:2500)
 }
 setTimeout(poll,2500)
 

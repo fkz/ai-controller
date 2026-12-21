@@ -1,6 +1,6 @@
 # AI Controller
 
-Ein kleiner Dienst für einen einzelnen vertrauenswürdigen Nutzer. Die Steuerung läuft auf einem dauerhaften Rechner. Jedes Projekt unterstützt mehrere Codex-Unterhaltungen und höchstens eine aktive Hetzner-VM. Der erste Prompt startet die VM. Über **+ Neuer Chat** eine Unterhaltung anlegen und über die Auswahlliste wechseln. Jeder Chat hat seine eigene ACP-Session und seinen eigenen Verlauf. Bestehende Unterhaltungen erscheinen im Hauptchat. Dateien, VM und Verbrauch sind projektweit gemeinsam. Pro Projekt läuft jeweils ein Auftrag. Nach einem erfolgreichen Stop liegen die Dateien auf einer Hetzner Storage Box, während SQLite den Chat auf dem Controller verfügbar hält.
+Ein kleiner Dienst für einen einzelnen vertrauenswürdigen Nutzer. Die Steuerung läuft auf einem dauerhaften Rechner. Jedes Projekt unterstützt mehrere Codex-Unterhaltungen und höchstens eine aktive Hetzner-VM. Der erste Prompt startet die VM. In der Seitenleiste ein Projekt aufklappen und einen Chat auswählen oder über **＋ Neuer Chat** anlegen. Chats eines Projekts laufen parallel auf derselben VM. Jeder Chat hat seine eigene ACP-Session, Modellauswahl, Rückfragen, Fortschrittsanzeige und Historie. Nach einem erfolgreichen Stop liegen die Dateien auf einer Hetzner Storage Box, während SQLite den Chat auf dem Controller verfügbar hält.
 
 ## Lokal starten
 
@@ -109,13 +109,19 @@ api "/$id/chat" --json '{"prompt":"Ergänze die Datei um eine zweite Zeile"}'
 api "/$id/stop" -X POST
 ```
 
-Die Beispiele benötigen Bash, curl und jq. Mit `POST /projects/{id}/start` lässt sich die VM auch separat starten. Der Chat-Aufruf wartet auf das Ende des Turns und liefert den Abschlussgrund. Die Antwort steht als ACP-Events in `history`, auch während der Generierung. Dateipfade für Downloads URL-kodieren. Parallele Schreiboperationen auf dasselbe Projekt liefern HTTP 409.
+Die Beispiele benötigen Bash, curl und jq. Mit `POST /projects/{id}/start` lässt sich die VM auch separat starten. Der Chat-Aufruf wartet auf das Ende des Turns und liefert den Abschlussgrund. Die Antwort steht als ACP-Events in `history`, auch während der Generierung. Dateipfade für Downloads URL-kodieren. Ein zweiter Auftrag im selben Chat und konkurrierende VM-Aktionen liefern HTTP 409.
 
 **Kosten** laufen bis zum erfolgreichen Stop weiter. Ein Client-Abbruch stoppt die VM nicht. Standardmäßig wird Ubuntu 24.04 auf cx23 in fsn1 mit öffentlicher IPv4 angefordert. `SERVER_TYPE` und `LOCATION` überschreiben diese Werte. Der erste Start installiert npm, Node 22 und codex-acp 2.16.1 über cloud-init. Bei einem Fehler den Status mit GET /projects und die VM in der Cloud Console prüfen. Ein erneuter Start versucht die bereits angeforderte VM zu finden. Ein Stop im Zustand `starting` verwirft den unvollständigen Start und behält die vorherige Sicherung. Bei einem Fehler in `deleting` den Stop erneut anfordern.
 
+## Arbeitsverzeichnisse
+
+Der Hauptchat behält das bisherige Arbeitsverzeichnis. Beim ersten Auftrag eines weiteren Chats erzeugt der Worker unter `/home/runner/worktrees/<Chat-ID>` einen Git-Worktree mit Branch `chat/<Chat-ID>` vom aktuellen HEAD des Hauptverzeichnisses. Das gilt auch für direkt darunter geklonte Repositories. Fehlt im Hauptverzeichnis eine Git-Historie, legt der Worker einen leeren Startcommit an. Eigene Dateien vor dem Abzweigen committen. Ungesicherte Änderungen älterer Chats bleiben im Hauptverzeichnis. Die Worktrees bleiben über Aufträge hinweg erhalten. Änderungen bei Bedarf per Git zusammenführen.
+
+Die Verzeichnisse trennen Dateiänderungen. Alle Chats verwenden denselben Unix-Benutzer, dieselbe VM und gemeinsame Git-Referenzen. Sie können auf die anderen Verzeichnisse zugreifen. Stoppen und Sichern ist erst nach Abschluss aller Aufträge möglich.
+
 ## Sicherung und Wiederanlauf
 
-Beim Stop beendet der Worker verbleibende Prozesse des Agenten und archiviert `/home/runner/workspace` sowie `.codex` ohne `.codex/auth.json`. Nur im Workspace abgelegte Dateien sind als separate Downloads verfügbar. Die API schreibt pro Stop ein neues Verzeichnis mit `state.tgz`, `manifest.json` (inklusive Historie, Session-ID und Dateizuordnung) und regulären Workspace-Dateien unter ihrem SHA-256-Wert. Git-Interna und Symlinks bleiben im Archiv. Über SFTP kann man Dateien direkt unter `BOX_DIR/Projekt-ID/Snapshot-ID/SHA256` abrufen. Der HTTP-Download liest die gewählte Datei über den Controller von der Box und prüft sie vor der Ausgabe.
+Beim Stop beendet der Worker verbleibende Prozesse des Agenten und archiviert `/home/runner/workspace`, `/home/runner/worktrees` sowie `.codex` ohne `.codex/auth.json`. Dateien aus zusätzlichen Chats erscheinen unter `worktrees/<Chat-ID>/` in den Downloads. Die API schreibt pro Stop ein neues Verzeichnis mit `state.tgz`, `manifest.json` (inklusive Historie, Session-ID und Dateizuordnung) und regulären Workspace-Dateien unter ihrem SHA-256-Wert. Git-Interna und Symlinks bleiben im Archiv. Über SFTP kann man Dateien direkt unter `BOX_DIR/Projekt-ID/Snapshot-ID/SHA256` abrufen. Der HTTP-Download liest die gewählte Datei über den Controller von der Box und prüft sie vor der Ausgabe.
 
 Der Controller liest alle Uploads zur Prüfung zurück und speichert den letzten geprüften Stand in SQLite, bevor er die VM löscht. Bei einem Sicherungsfehler bleibt die VM bestehen. Der nächste Start prüft und entpackt das Archiv am selben Pfad. Der Client ruft ACP v1 `session/load` mit der bisherigen ID auf. Bei einem Ladefehler wird kein neuer Chat angelegt.
 
@@ -158,8 +164,8 @@ Der Dienst heißt `ai-controller.service`. Sein Arbeitsverzeichnis ist `/var/lib
 
 ### Modell und Fortschritt
 
-Nach der Modellwahl lässt sich unter dem Eingabefeld die Denkstufe einstellen. „Denken: Sitzung“ übernimmt die aktuelle Stufe der Codex-Sitzung. Die Apps laden die verfügbaren Stufen über `GET /projects/model-options`. Beim Senden setzt `effort` die Stufe für das Projekt, `null` übernimmt die Sitzungseinstellung. Bei einem Modellwechsel die Stufe neu wählen.
+Nach der Modellwahl lässt sich unter dem Eingabefeld die Denkstufe einstellen. „Denken: Sitzung“ übernimmt die aktuelle Stufe der Codex-Sitzung. Die Apps laden die verfügbaren Stufen über `GET /projects/model-options`. Beim Senden setzt `effort` die Stufe für den Chat, `null` übernimmt die Sitzungseinstellung. Bei einem Modellwechsel die Stufe neu wählen.
 
-Die Auswahl unter dem Eingabefeld gilt ab dem nächsten Auftrag für das jeweilige Projekt. Vor dem ersten Chat liefert `GET /projects/models` den Modellkatalog des Controllers, ohne eine VM zu starten. Danach zeigt die App die von der Projektsitzung gemeldeten Modelle. Der Worker prüft die Auswahl vor dem Prompt. Bei einer nicht verfügbaren Version gibt die API HTTP 409 zurück.
+Die Auswahl unter dem Eingabefeld gilt ab dem nächsten Auftrag für den jeweiligen Chat. Vor dem ersten Chat liefert `GET /projects/models` den Modellkatalog des Controllers, ohne eine VM zu starten. Danach zeigt die App die von der Projektsitzung gemeldeten Modelle. Der Worker prüft die Auswahl vor dem Prompt. Bei einer nicht verfügbaren Version gibt die API HTTP 409 zurück.
 
-`POST /projects/{id}/chat` akzeptiert zusätzlich zu `prompt` die optionale Modell-ID `model` und eine optionale `requestId` zum Zuordnen der sofort angezeigten Nachricht. Ohne Modellfeld wird die Projektauswahl wiederverwendet, bei `null` die aktuelle Einstellung der Codex-Sitzung. Während des Auftrags liefert `GET /projects` unter `progress` den Schritt und die Startzeit in Unix-Sekunden. Die angezeigte Zeit ist die bisherige Laufzeit.
+`POST /projects/{id}/chat` akzeptiert zusätzlich zu `prompt` die optionale Modell-ID `model` und eine optionale `requestId` zum Zuordnen der sofort angezeigten Nachricht. Ohne Modellfeld wird die Chatauswahl wiederverwendet, bei `null` die aktuelle Einstellung der Codex-Sitzung. Während des Auftrags liefert `GET /projects` unter `chats[].progress` den Schritt und die Startzeit in Unix-Sekunden. Die angezeigte Zeit ist die bisherige Laufzeit.

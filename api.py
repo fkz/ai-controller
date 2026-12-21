@@ -29,10 +29,48 @@ if IDLE_SECONDS < 60:
     raise ValueError("IDLE_MINUTES must be positive")
 locks = {}
 active = {}
+admission = threading.Lock()
+writers = {}
+boot_locks = {}
+leases = {}
+turn = threading.local()
+
+
+@contextlib.contextmanager
+def operation(pid, action, cid):
+    # The first chat acquires the VM lock, the last one releases it.
+    lock = locks.setdefault(pid, threading.Lock())
+    shared = action in ("chat", "chats")
+    key = (pid, cid)
+    with admission:
+        if action == "chat" and key in active:
+            raise Conflict("Chat busy")
+        if not (shared and leases.get(pid)) and not lock.acquire(False):
+            raise Conflict("Project busy")
+        if shared:
+            leases[pid] = leases.get(pid, 0) + 1
+        if action == "chat":
+            active[key] = dict(step="auth", started=time.time())
+            turn.cid = cid
+    try:
+        yield
+    finally:
+        with admission:
+            if action == "chat":
+                active.pop(key)
+                del turn.cid
+            if shared:
+                leases[pid] -= 1
+            if not shared or not leases[pid]:
+                lock.release()
+
+
+def writer(pid):
+    return writers.setdefault(pid, threading.Lock())
 
 
 def phase(p, step):
-    state = active.get(p["id"])
+    state = active.get((p["id"], getattr(turn, "cid", None)))
     if state:
         state["step"] = step
 
@@ -94,9 +132,9 @@ def event(p, body, chat_id="main"):
 def history(p, chat_id=None):
     with db_lock:
         return [
-            dict(seq=i, time=t, event=json.loads(b))
-            for i, t, b in db.execute(
-                "SELECT seq,ts,body FROM events WHERE project=? AND (? IS NULL OR chat=?) ORDER BY seq",
+            dict(seq=i, time=t, event=json.loads(b), chatId=cid)
+            for i, t, b, cid in db.execute(
+                "SELECT seq,ts,body,chat FROM events WHERE project=? AND (? IS NULL OR chat=?) ORDER BY seq",
                 (p["id"], chat_id, chat_id),
             )
         ]
@@ -111,6 +149,16 @@ def start(p):
         return
     if p["status"] not in ("off", "starting"):
         raise Conflict("Finish the pending shutdown first")
+
+    def checkpoint(status):
+        # Creating chats stays responsive during a slow VM boot or restore.
+        with writer(p["id"]):
+            current = projects()[p["id"]]
+            for field in ("chats", "last_activity"):
+                if field in current:
+                    p[field] = current[field]
+            save(p, status)
+
     storage.check_config()
     worker.secret("hcloud")
     with tempfile.TemporaryDirectory() as work:
@@ -122,14 +170,14 @@ def start(p):
         fresh = p["status"] == "off"
         if fresh:
             p.update(instance=uuid.uuid4().hex, vm=None)
-            save(p, "starting")
+            checkpoint("starting")
             server = worker.create(p)
         else:
             server = worker.find(p)
             if not server:
                 raise Conflict("No VM found. Check Hetzner, then POST /stop to reset.")
         p["vm"] = server["id"]
-        save(p, "starting")
+        checkpoint("starting")
         at = (
             datetime.fromisoformat(server["created"]).timestamp()
             if server.get("created")
@@ -137,10 +185,10 @@ def start(p):
         )
         event(p, dict(vmEvent="start", vm=p["vm"], at=at))
         p["ip"] = server["public_net"]["ipv4"]["ip"]
-        save(p, "starting")
+        checkpoint("starting")
         phase(p, "setup")
         worker.ready(p, archive)
-        save(p, "running")
+        checkpoint("running")
 
 
 def stop(p):
@@ -198,7 +246,10 @@ def form_fields(params):
 
 def answer_question(pid, body):
     with question_lock:
-        pending = questions.get(pid)
+        cid = body.get("chatId")
+        if not isinstance(cid, str):
+            raise ValueError
+        pending = questions.get((pid, cid))
         if not pending:
             raise Conflict("Rückfrage beendet")
         form, ready, result = pending
@@ -236,19 +287,18 @@ def ask(pid, cid, params):
     timeout = params.get("_meta", {}).get("codex", {}).get("autoResolutionMs")
     seconds = min(1500, max(0, timeout / 1000)) if isinstance(timeout, int) else 1500
     with question_lock:
-        questions[pid] = form, ready, result
-        active[pid]["question"] = form
+        questions[pid, cid] = form, ready, result
+        active[pid, cid]["question"] = form
     try:
         ready.wait(seconds)
     finally:
         with question_lock:
-            questions.pop(pid, None)
-            active[pid].pop("question", None)
+            questions.pop((pid, cid), None)
+            active[pid, cid].pop("question", None)
     return result or {"action": "cancel"}
 
 
 def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None):
-    thread = p if chat_id == "main" else p["chats"][chat_id]
 
     def record(body):
         event(p, body, chat_id)
@@ -259,9 +309,27 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     else:
         access = None
         worker.secret("openai")
-    start(p)
+    pid = p["id"]
+    with boot_locks.setdefault(pid, threading.Lock()):
+        p = projects()[pid]
+        start(p)
+    thread = p if chat_id == "main" else p["chats"][chat_id]
+
+    def persist():
+        # Merge only this session into the latest project, including newly added chats.
+        with writer(pid):
+            latest = projects()[pid]
+            target = latest if chat_id == "main" else latest["chats"][chat_id]
+            for field in ("session", "model", "effort"):
+                if field in thread:
+                    target[field] = thread[field]
+            latest["models"] = p["models"]
+            latest.setdefault("efforts", {}).update(discovered)
+            save(latest, "running")
+
+    discovered = {}
     phase(p, "connect")
-    proc = worker.connect(p, access)
+    proc = worker.connect(p, access, chat_id)
     del access
     # Avoid a fixed wall-clock cutoff on active, long-running turns.
     progress = time.monotonic()
@@ -365,7 +433,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
         if not subscription:
             rpc(4, "authenticate", {"methodId": "api-key"})
-        params = dict(cwd="/home/runner/workspace", mcpServers=[])
+        params = dict(cwd=worker.directory(chat_id), mcpServers=[])
         phase(p, "session")
         if thread.get("session"):
             session = rpc(2, "session/load", dict(params, sessionId=thread["session"]))
@@ -378,7 +446,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         choices = [item["value"] for item in option.get("options", [])]
         p["models"] = choices
         selected = model
-        save(p, "running")
+        persist()
         if selected and selected not in choices:
             raise Conflict(
                 "Modell nicht verfügbar. Bitte ein anderes Modell auswählen."
@@ -400,9 +468,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                       if o["id"] == "reasoning_effort"), {})
         levels = [item["value"] for item in level.get("options", [])]
         if actual_model:
-            p.setdefault("efforts", {})[actual_model] = levels
+            discovered[actual_model] = levels
         if effort and effort not in levels:
-            save(p, "running")
+            persist()
             raise Conflict("Denkstufe für dieses Modell nicht verfügbar")
         if effort and effort != level.get("currentValue"):
             changed = rpc(
@@ -412,11 +480,11 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             if not any(o["id"] == "reasoning_effort" and o["currentValue"] == effort
                        for o in changed["configOptions"]):
                 raise Conflict("Denkstufe konnte nicht eingestellt werden")
-        p["model"] = actual_model
-        p["effort"] = effort
-        save(p, "running")
+        thread["model"] = actual_model
+        thread["effort"] = effort
+        persist()
         phase(p, "working")
-        record(dict(role="user", text=prompt, model=p["model"], effort=effort or level.get("currentValue"), requestId=request_id))
+        record(dict(role="user", text=prompt, model=thread["model"], effort=effort or level.get("currentValue"), requestId=request_id))
         result = rpc(
             3,
             "session/prompt",
@@ -513,14 +581,21 @@ def monitor():
 
 
 def public(p):
+    pid = p["id"]
+    with admission:
+        running = {cid: state.copy() for (project, cid), state in active.items() if project == pid}
+        busy = pid in locks and locks[pid].locked()
+    chats = [{"id": "main", "name": "Hauptchat", "progress": running.get("main")}]
+    for cid, item in p.get("chats", {}).items():
+        chats.append(dict(id=cid, name=item["name"], progress=running.get(cid),
+                          model=item.get("model"), effort=item.get("effort")))
     return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session")} | {
-        "chats": [{"id": "main", "name": "Hauptchat"}] + [
-            {"id": key, "name": item["name"]} for key, item in p.get("chats", {}).items()
-        ],
+        "chats": chats,
+        "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
         "auth": p.get("auth", "api-key"),
-        "busy": p["id"] in locks and locks[p["id"]].locked(),
-        "progress": active.get(p["id"], {}).copy() or None,
+        "busy": busy,
+        "progress": next(iter(running.values()), None),
         "idle_minutes": IDLE_SECONDS // 60,
     }
 
@@ -615,28 +690,30 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     return self.reply(400, {"error": "Antwort unvollständig oder ungültig"})
                 return self.reply(200, {"ok": True})
-            lock = locks.setdefault(pid, threading.Lock())
-            if not lock.acquire(False):
-                raise Conflict("Project busy")
-            try:
+            cid = body.get("chatId", "main")
+            if not isinstance(cid, str):
+                return self.reply(400, {"error": "Invalid chat"})
+            with operation(pid, action, cid):
                 p = projects()[pid]
                 if action == "chats":
                     name = body.get("name")
                     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 128:
                         return self.reply(400, {"error": "Invalid chat name"})
                     cid = uuid.uuid4().hex
-                    p.setdefault("chats", {})[cid] = {"name": name.strip()}
-                    save(p, p["status"])
+                    with writer(pid):
+                        p = projects()[pid]
+                        p.setdefault("chats", {})[cid] = {"name": name.strip()}
+                        save(p, p["status"])
                     return self.reply(201, {"id": cid, "name": name.strip()})
                 if action == "chat":
-                    cid = body.get("chatId", "main")
-                    if not isinstance(cid, str) or (cid != "main" and cid not in p.get("chats", {})):
+                    if cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
                     prompt = body.get("prompt")
                     if not isinstance(prompt, str) or not prompt.strip():
                         return self.reply(400, {"error": "Missing prompt"})
-                    model = body.get("model", p.get("model"))
-                    effort = body.get("effort", p.get("effort") if model == p.get("model") else None)
+                    settings = p if cid == "main" else p["chats"][cid]
+                    model = body.get("model", settings.get("model"))
+                    effort = body.get("effort", settings.get("effort") if model == settings.get("model") else None)
                     rid = body.get("requestId")
                     if any(
                         v is not None
@@ -650,11 +727,11 @@ class Handler(BaseHTTPRequestHandler):
                         and model not in account.models()
                     ):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
-                    active[pid] = dict(step="auth", started=time.time())
                     try:
                         result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort)
                     finally:
-                        touch(pid)
+                        with writer(pid):
+                            touch(pid)
                 elif action in ("start", "stop"):
                     try:
                         (start if action == "start" else stop)(p)
@@ -664,9 +741,6 @@ class Handler(BaseHTTPRequestHandler):
                     result = public(projects()[pid])
                 else:
                     return self.reply(404, {})
-            finally:
-                active.pop(pid, None)
-                lock.release()
             self.reply(200, result)
         except account.LoginRequired as exc:
             self.reply(409, {"error": str(exc)})

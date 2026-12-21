@@ -164,12 +164,78 @@ def backup(p, folder):
     cmd = """set -e
 pkill -KILL -u runner || true
 cd /home/runner
-runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' -czf - workspace .codex"""
+runuser -u runner -- mkdir -p worktrees
+runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' -czf - workspace worktrees .codex"""
     with (folder / "state.tgz").open("wb") as f:
         subprocess.run(ssh(p, cmd), stdout=f, check=True, timeout=7200)
 
 
-def connect(p, access=None):
+def directory(chat_id):
+    if chat_id == "main":
+        return "/home/runner/workspace"
+    if not chat_id or not all(c in "0123456789abcdef" for c in chat_id):
+        raise ValueError("Invalid chat ID")
+    return "/home/runner/worktrees/" + chat_id
+
+
+# Runs as runner, never as root. Serialize Git setup only, not the ACP processes.
+PREPARE = """
+import fcntl, subprocess, sys
+from pathlib import Path
+root = Path.cwd()
+source = root / 'workspace'
+trees = root / 'worktrees'
+trees.mkdir(exist_ok=True)
+lock = (root / '.worktrees.lock').open('a')
+fcntl.flock(lock, fcntl.LOCK_EX)
+cid = sys.argv[1]
+target = trees / cid
+branch = 'chat/' + cid
+
+def git(repo, *args, data=None):
+    return subprocess.check_output(['git', '-C', repo, *args], input=data).strip().decode()
+
+def checkout(repo, path):
+    if (path / '.git').exists():
+        git(path, 'rev-parse', '--git-dir')
+        return
+    if not (repo / '.git').exists():
+        git(repo, 'init', '-q')
+    if subprocess.call(['git', '-C', repo, 'rev-parse', '--verify', '--quiet', 'HEAD'],
+                       stdout=subprocess.DEVNULL):
+        # Seed an unborn branch without staging or committing any user's files.
+        tree = git(repo, 'mktree', data=b'')
+        commit = git(repo, '-c', 'user.name=Controller', '-c', 'user.email=controller@localhost',
+                     'commit-tree', tree, '-m', 'Initialize workspace')
+        git(repo, 'update-ref', 'HEAD', commit, '0' * len(commit))
+    if git(repo, 'branch', '--list', branch):
+        git(repo, 'worktree', 'add', str(path), branch)
+    else:
+        git(repo, 'worktree', 'add', '-b', branch, str(path), 'HEAD')
+
+if not (source / '.git').exists():
+    git(source, 'init', '-q')
+if cid != 'main':
+    checkout(source, target)
+    # Mark completion only after all nested repositories were checked out.
+    marker = Path(git(target, 'rev-parse', '--absolute-git-dir')) / 'controller-ready'
+    if not marker.exists():
+        for child in source.iterdir():
+            if not child.is_symlink() and (child / '.git').is_dir():
+                nested = target / child.name
+                if nested.is_symlink():
+                    raise RuntimeError('Worktree path is a symlink')
+                checkout(child, nested)
+        marker.touch()
+"""
+
+
+def connect(p, access=None, chat_id="main"):
+    cwd = directory(chat_id)
+    command = "cd /home/runner && runuser -u runner -- python3 -I -c "
+    subprocess.run(ssh(p, command + shlex.quote(PREPARE) + " " + chat_id),
+                   check=True, timeout=300)
+
     if p.get("auth") == "chatgpt":
         if not access:
             raise ValueError("Missing ChatGPT login")
@@ -179,8 +245,10 @@ def connect(p, access=None):
         script = """
         set -eu
         umask 077
+        exec 9>"$CODEX_HOME/auth.lock"
+        flock -s 9
         auth=$(mktemp "$CODEX_HOME/auth.json.XXXXXXXX")
-        trap 'rm -f -- "$auth" "$CODEX_HOME/auth.json"' EXIT
+        trap 'rm -f -- "$auth"; flock -n -x 9 && rm -f -- "$CODEX_HOME/auth.json"' EXIT
         IFS= read -r credential
         printf '%s\\n' "$credential" > "$auth"
         mv -Tf -- "$auth" "$CODEX_HOME/auth.json"
@@ -191,7 +259,7 @@ def connect(p, access=None):
         key = secret("openai")
         script = "IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && exec /usr/local/bin/codex-acp"
     cmd = (
-        "cd /home/runner/workspace && exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/usr/local/bin:/usr/bin:/bin /bin/sh -c "
+        f"cd {cwd} && exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/usr/local/bin:/usr/bin:/bin /bin/sh -c "
         + shlex.quote(script)
     )
     proc = subprocess.Popen(
@@ -221,7 +289,11 @@ import os, time
 def fail(exc):
     raise exc
 latest = os.lstat(".").st_ctime
-for parent, dirs, names in os.walk(".", onerror=fail):
+def entries():
+    yield from os.walk(".", onerror=fail)
+    if os.path.isdir("../worktrees"):
+        yield from os.walk("../worktrees", onerror=fail)
+for parent, dirs, names in entries():
     for name in dirs + names:
         entry = os.lstat(os.path.join(parent, name))
         latest = max(latest, entry.st_ctime)

@@ -17,7 +17,9 @@ def report(events, now=None):
     now = time.time() if now is None else now
     totals = {field: None for field in FIELDS}
     prompts, machines = [], {}
+    pending = {}
     for row in events:
+        cid = row.get("chatId", "main")
         e = row["event"]
         if e.get("vmEvent") == "start":
             machines.setdefault(e["vm"], {"start": e["at"], "end": None})
@@ -27,14 +29,16 @@ def report(events, now=None):
             prompts.append(
                 {
                     "seq": row["seq"],
+                    "chatId": cid,
                     "time": row["time"],
                     "usage": None,
                     "model": e.get("model"),
                 }
             )
-        if "stopReason" not in e or not prompts or "stop" in prompts[-1]:
+            pending[cid] = prompts[-1]
+        if "stopReason" not in e or cid not in pending:
             continue
-        item = prompts[-1]
+        item = pending.pop(cid)
         item["stop"] = e["stopReason"]
         counts = e.get("usage")
         quota = (e.get("_meta") or {}).get("quota") or {}
