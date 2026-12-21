@@ -1,0 +1,165 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+import urllib.request
+import urllib.parse
+
+SECRETS = Path(os.getenv("CREDENTIALS_DIRECTORY", ".secrets")).resolve()
+STATE = Path(".state").resolve()
+SSH_KEY = STATE / "worker"
+BOOT = """#cloud-config
+ssh_pwauth: false
+disable_root: false
+users:
+  - name: root
+    ssh_authorized_keys:
+      - {key}
+runcmd:
+  - |
+    set -eu
+    useradd -m -s /bin/bash runner
+    install -d -o runner -g runner /home/runner/workspace /home/runner/.codex
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y git npm
+    npm install -g node@22
+    export PATH=/usr/local/bin:$PATH
+    npm install -g @agentclientprotocol/codex-acp@2.16.1
+    codex-acp --version
+    touch /var/lib/ai-ready
+"""
+
+
+def secret(name):
+    value = (SECRETS / name).read_text().strip()
+    if not value:
+        raise ValueError(f"Empty secret: {name}")
+    return value
+
+
+def cloud(method, path, body=None):
+    req = urllib.request.Request(
+        "https://api.hetzner.cloud/v1/servers" + path,
+        json.dumps(body).encode() if body else None,
+        method=method,
+        headers={
+            "Authorization": "Bearer " + secret("hcloud"),
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=40) as response:
+        return json.load(response)
+
+
+def find(p):
+    labels = {"ai-project": p["id"], "ai-instance": p["instance"]}
+    selector = ",".join(k + "=" + v for k, v in labels.items())
+    servers = cloud("GET", "?" + urllib.parse.urlencode({"label_selector": selector}))[
+        "servers"
+    ]
+    if not servers:
+        return None
+    if len(servers) != 1:
+        raise ValueError("Multiple matching VMs")
+    s = servers[0]
+    if (
+        s["name"] != "ai-" + p["instance"]
+        or any(s["labels"].get(k) != v for k, v in labels.items())
+        or p.get("vm") not in (None, s["id"])
+    ):
+        raise ValueError("VM identity mismatch")
+    return s
+
+
+def create(p):
+    return cloud(
+        "POST",
+        "",
+        dict(
+            name="ai-" + p["instance"],
+            image="ubuntu-24.04",
+            server_type=os.getenv("SERVER_TYPE", "cx23"),
+            location=os.getenv("LOCATION", "fsn1"),
+            labels={"ai-project": p["id"], "ai-instance": p["instance"]},
+            user_data=BOOT.format(key=SSH_KEY.with_suffix(".pub").read_text().strip()),
+        ),
+    )["server"]
+
+
+def ssh(p, command):
+    return [
+        "ssh",
+        "-i",
+        str(SSH_KEY),
+        "-oIdentitiesOnly=yes",
+        "-oBatchMode=yes",
+        "-oConnectTimeout=8",
+        "-oServerAliveInterval=20",
+        "-oStrictHostKeyChecking=accept-new",
+        "-oUserKnownHostsFile=" + str(STATE / "known_hosts"),
+        "-oHostKeyAlias=" + p["instance"],
+        "root@" + p["ip"],
+        command,
+    ]
+
+
+def ready(p, archive=None):
+    for _ in range(90):
+        if (
+            subprocess.run(
+                ssh(p, "test -f /var/lib/ai-ready"),
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+            ).returncode
+            == 0
+        ):
+            break
+        time.sleep(5)
+    else:
+        raise TimeoutError("VM bootstrap failed, inspect cloud-init logs")
+    if archive:
+        with archive.open("rb") as f:
+            subprocess.run(
+                ssh(
+                    p,
+                    "cd /home/runner && runuser -u runner -- tar xzf - --no-same-owner",
+                ),
+                stdin=f,
+                check=True,
+                timeout=7200,
+            )
+
+
+def backup(p, folder):
+    # Stop leftover user processes before copying SQLite journals and workspace.
+    cmd = """set -e
+pkill -KILL -u runner || true
+cd /home/runner
+runuser -u runner -- tar --hard-dereference --exclude=.codex/auth.json -czf - workspace .codex"""
+    with (folder / "state.tgz").open("wb") as f:
+        subprocess.run(ssh(p, cmd), stdout=f, check=True, timeout=7200)
+
+
+def connect(p):
+    key = secret("openai")
+    cmd = """cd /home/runner/workspace && IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/codex-acp"""
+    proc = subprocess.Popen(
+        ssh(p, cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    proc.stdin.write(key + "\n")
+    return proc
+
+
+def remove(p):
+    s = find(p)
+    if s:
+        if s["id"] != p["vm"]:
+            raise ValueError("VM identity mismatch")
+        cloud("DELETE", "/" + str(p["vm"]))
+    for _ in range(40):
+        if not find(p):
+            return
+        time.sleep(3)
+    raise TimeoutError("VM deletion pending")
