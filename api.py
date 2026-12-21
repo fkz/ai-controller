@@ -557,9 +557,12 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         proc.stdout.close()
 
 
-def touch(pid):
+def touch(pid, completed_chat=None):
     current = projects()[pid]
     current["last_activity"] = time.time()
+    if completed_chat:
+        thread = current if completed_chat == "main" else current["chats"][completed_chat]
+        thread["completedAt"] = current["last_activity"]
     current.pop("idle_error", None)
     save(current, current["status"])
 
@@ -635,7 +638,10 @@ def public(p):
         chats.append(dict(id=cid, name=item["name"], progress=running.get(cid),
                           model=item.get("model"), effort=item.get("effort"),
                           sessionEffort=item.get("sessionEffort")))
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session")} | {
+    for chat_info in chats:
+        thread = p if chat_info["id"] == "main" else p["chats"][chat_info["id"]]
+        chat_info["completedAt"] = thread.get("completedAt")
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt")} | {
         "chats": chats,
         "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
@@ -804,11 +810,13 @@ class Handler(BaseHTTPRequestHandler):
                         and model not in account.models()
                     ):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
+                    completed = None
                     try:
                         result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort)
+                        completed = cid
                     finally:
                         with writer(pid):
-                            touch(pid)
+                            touch(pid, completed)
                 elif action in ("start", "stop"):
                     try:
                         (start if action == "start" else stop)(p)

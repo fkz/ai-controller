@@ -90,3 +90,29 @@ nav .children .waiting{color:#ffd891}
 #timings{max-height:45vh;overflow:auto;margin-bottom:12px}
 .timing{display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:10px 0;border-bottom:1px solid var(--stroke)}
 .timing b{font-variant-numeric:tabular-nums;color:var(--accent)}.timing time{grid-column:1/-1}
+
+#menu{display:block}
+.overview main{display:none}
+.overview aside{position:static;display:flex;width:100%;padding-inline:max(16px,(100% - 880px)/2);border:none;box-shadow:none;overflow:auto}
+.overview nav{min-height:120px}
+.overview nav>div{background:var(--panel);border:1px solid var(--stroke);border-radius:12px;padding:5px 12px;margin:0 0 10px}
+.overview nav .project{font-size:17px}
+.views,#summary:not([hidden]){display:flex;gap:5px}
+.views button,#summary button{flex:1;min-width:0;padding:7px 4px;font-size:13px}
+.views button[aria-pressed=true]{color:var(--accent);background:#23312f;border-color:#41655b}
+#summary:not([hidden]){flex-direction:column}
+#summary button{text-align:left;padding-inline:9px}
+#summary span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--mute);font-size:12px}
+nav h3{margin:8px;font-size:14px}
+nav .waiting,#summary button:first-child{color:#ffd891}
+nav .children span{white-space:normal;overflow-wrap:anywhere}
+@media(min-width:741px){
+  .overview #summary:not([hidden]){flex-direction:row}
+  .overview #summary button{padding:14px;font-size:16px}
+  .overview #summary span{white-space:normal;overflow-wrap:anywhere}
+}
+@media(max-height:780px){
+  aside{gap:6px;padding-block:9px;overflow:auto}
+  aside .brand{margin:0}
+  nav{min-height:110px}
+}

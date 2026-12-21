@@ -139,6 +139,8 @@ class Lifecycle(unittest.TestCase):
         project = api.projects()[pid]
         self.assertEqual(project["session"], "main")
         self.assertEqual(project["chats"][cid]["session"], cid)
+        for chat in self.call()[0]["chats"]:
+            self.assertGreater(chat["completedAt"], 0)
         self.assertFalse(self.call()[0]["busy"])
 
     def test_interleaved_usage(self):

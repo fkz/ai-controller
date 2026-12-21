@@ -116,15 +116,9 @@ function el(tag,text,cls='') {
   return n
 }
 const project=()=>projects.find(p=>p.id===current)
-const drawer=open=>document.body.classList.toggle('drawer',open)
-$('menu').onclick=()=>drawer(true)
-document.querySelector('main').addEventListener('click',e=>{
-  if(e.target!==$('menu') && document.body.classList.contains('drawer')) {
-    e.stopPropagation()
-    e.preventDefault()
-    drawer(false)
-  }
-},true)
+$('menu').onclick=()=>select()
+$('byProject').onclick=()=>{byStatus=false;renderTree()}
+$('byStatus').onclick=()=>{byStatus=true;renderTree()}
 const selectedChats=new Map()
 const chatId=()=>selectedChats.get(current)||'main'
 const draftKey=()=>current+'/'+chatId()
@@ -175,7 +169,6 @@ function select(id,cid) {
   usage=false
   resetView()
   $('login').hidden=true
-  drawer(false)
   render()
   refresh()
 }
@@ -252,23 +245,82 @@ function renderQuestion(p){
   form.onsubmit=e=>{e.preventDefault();respond('accept')}
 }
 
+let byStatus=false
+const seen=new Map()
+function readKey(p,c){
+  return JSON.stringify(['read',config.url,p.id,c.id])
+}
+function markRead(p,c){
+  if(!c?.completedAt||document.hidden||files||usage)return
+  const key=readKey(p,c), stamp=String(c.completedAt)
+  if(seen.get(key)===stamp)return
+  seen.set(key,stamp)
+  try{localStorage.setItem(key,stamp)}catch{}
+  renderTree()
+}
+function chatRow(p,c){
+  const progress=c.progress, active=progress||actions.has(p.id+'/'+c.id)
+  const key=readKey(p,c)
+  if(!seen.has(key)){
+    try{seen.set(key,localStorage.getItem(key))}catch{}
+  }
+  const unread=!active&&c.completedAt&&seen.get(key)!==String(c.completedAt)
+  const rank=progress?.question||unread?0:active?1:2
+  const label=progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:''
+  return {p,c,rank,label}
+}
+function chatButton({p,c,rank,label}){
+  const selected=p.id===current&&c.id===chatId()
+  const button=el('button','',selected?'active':'')
+  if(selected)button.setAttribute('aria-current','true')
+  button.append(el('span',byStatus?p.name+' · '+c.name:c.name))
+  if(label)button.append(el('time',label,rank===0?'waiting':''))
+  button.onclick=()=>select(p.id,c.id)
+  return button
+}
 function renderTree(){
-  const list=$('list')
-  const signature=JSON.stringify([current,chatId(),[...expanded],[...actions.keys()],
-    projects.map(p=>[p.id,p.name,p.status,p.exclusive,p.chats?.map(c=>
-      [c.id,c.name,c.progress?.step,!!c.progress?.question])])])
+  const list=$('list'), summary=$('summary')
+  const groups=projects.map(p=>(p.chats||[{id:'main',name:'Hauptchat'}])
+    .map(c=>chatRow(p,c)).sort((a,b)=>a.rank-b.rank))
+  const signature=JSON.stringify([byStatus,current,chatId(),[...expanded],[...actions.keys()],
+    projects.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>[c.id,c.name,label])])])
   if(list.dataset.signature===signature)return
   list.dataset.signature=signature
-  const nodes=projects.map(item=>{
+  $('byProject').setAttribute('aria-pressed',String(!byStatus))
+  $('byStatus').setAttribute('aria-pressed',String(byStatus))
+  summary.hidden=!byStatus
+  summary.replaceChildren()
+  if(byStatus){
+    const rows=groups.flat()
+    const sections=['Aufmerksamkeit','Aktiv','Weitere'].map((title,rank)=>{
+      const matches=rows.filter(row=>row.rank===rank)
+      const counts=new Map()
+      for(const {p} of matches)counts.set(p,(counts.get(p)||0)+1)
+      const heading=matches.length+' · '+title
+      const jump=el('button',heading)
+      const section=el('div','','children')
+      const detail=Array.from(counts,([p,n])=>n+' × '+p.name).join(' · ')
+      if(detail)jump.append(el('span',detail))
+      jump.title=detail
+      jump.onclick=()=>section.scrollIntoView({block:'start'})
+      summary.append(jump)
+      section.append(el('h3',heading),...matches.map(chatButton))
+      return section
+    })
+    list.replaceChildren(...sections)
+    return
+  }
+  const nodes=projects.map((item,i)=>{
     const group=el('div','')
     const open=expanded.has(item.id)
     const b=el('button','','project')
-    const chats=item.chats||[{id:'main',name:'Hauptchat'}]
-    const running=chats.filter(c=>c.progress||actions.has(item.id+'/'+c.id))
-    const waiting=running.some(c=>c.progress?.question)
+    const rows=groups[i]
+    const attention=rows.filter(r=>r.rank===0).length
+    const running=rows.filter(r=>r.rank===1).length
     b.setAttribute('aria-expanded',String(open))
     b.append(el('b','❯'),el('i','',item.status),el('span',item.name))
-    if(running.length)b.append(el('time',waiting?'Rückfrage':running.length+' aktiv'))
+    if(attention)b.append(el('time',attention+' offen','waiting'))
+    if(running)b.append(el('time',running+' aktiv'))
     b.onclick=()=>{
       if(open)expanded.delete(item.id)
       else expanded.add(item.id)
@@ -277,19 +329,7 @@ function renderTree(){
     group.append(b)
     if(!open)return group
     const children=el('div','','children')
-    for(const c of chats){
-      const selected=item.id===current&&c.id===chatId()
-      const button=el('button','',selected?'active':'')
-      button.append(el('span',c.name))
-      if(selected)button.setAttribute('aria-current','true')
-      const progress=c.progress
-      if(progress||actions.has(item.id+'/'+c.id)){
-        const waiting=progress?.question
-        button.append(el('time',waiting?'Rückfrage offen':steps[progress?.step]||steps.sending,waiting?'waiting':''))
-      }
-      button.onclick=()=>select(item.id,c.id)
-      children.append(button)
-    }
+    children.append(...rows.map(chatButton))
     const add=el('button','＋ Neuer Chat','add')
     add.disabled=!!(item.exclusive||actions.has(item.id))
     add.onclick=()=>newChat(item.id,add)
@@ -302,6 +342,11 @@ function renderTree(){
 
 function render(){
   const p=project(), chat=selectedChat(), progress=chat?.progress
+  document.body.classList.toggle('overview',!p)
+  const anchor=p?$('feed'):$('list')
+  for(const id of ['warning','login']){
+    if($(id).parentNode!==anchor.parentNode)anchor.before($(id))
+  }
   renderTree()
   $('editChat').hidden=!chat||files||usage
   $('title').textContent=p&&!files&&!usage&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
@@ -475,6 +520,7 @@ async function refreshView(){
     const data=await request('/'+key)
     if(config===origin&&viewRequests===requests&&viewKey()===key){
       show(data,project()||p)
+      if(!files&&!usage)markRead(p,p.chats?.find(c=>c.id===chatId()))
       loadedView=key
       viewFailed=false
     }
@@ -487,7 +533,6 @@ function refresh(){
   refreshAccount()
 }
 async function manageLogin(){
-  drawer(false)
   const origin=config
   const logout=account.state==='connected'
   if(logout&&!confirm('ChatGPT für alle Projekte dieses Controllers abmelden?'))return
@@ -528,7 +573,6 @@ function selectSettings(section){
 }
 $('settings').onclick=()=>{
   if(!config)return
-  drawer(false)
   $('connectionBrand').hidden=true
   $('settingsTitle').textContent='Einstellungen'
   $('settingsTabs').hidden=$('cancel').hidden=false
@@ -591,11 +635,11 @@ async function connect(credentials){
     choices.clear()
     catalog={}
     models=[]
-    select(projects[0]?.id)
+    select()
   }catch(e){$('problem').textContent=e.message}
   finally{$('join').disabled=$('forget').disabled=false;$('join').textContent='Verbinden →'}
 }
-$('newProject').onclick=()=>{drawer(false);$('create').showModal();$('name').focus()}
+$('newProject').onclick=()=>{$('create').showModal();$('name').focus()}
 $('back').onclick=()=>$('create').close()
 $('projectForm').onsubmit=async e=>{
   e.preventDefault()

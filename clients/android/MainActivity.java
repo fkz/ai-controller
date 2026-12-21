@@ -47,6 +47,7 @@ public class MainActivity extends Activity {
         }
         setContentView(root);
         root.requestApplyInsets();
+        ui.getSettings().setDomStorageEnabled(true);
         ui.getSettings().setJavaScriptEnabled(true);
         ui.getSettings().setDomStorageEnabled(true);
         ui.getSettings().setAllowFileAccess(false);
