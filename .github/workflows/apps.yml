@@ -37,6 +37,8 @@ jobs:
   android:
     name: Android APK
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: write
     environment: android-signing
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -63,6 +65,29 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish verified Android update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          code=$(git rev-list --first-parent --count HEAD)
+          tag="android-$code"
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded build"
+            exit 0
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Build already published"
+            exit 0
+          fi
+          version=$(cat VERSION)
+          hash=$(sha256sum dist/ai-controller.apk | cut -d' ' -f1)
+          jq -n --arg name "$version" --argjson code "$code" --arg sha256 "$hash" \
+            '{name:$name,code:$code,sha256:$sha256}' > dist/android.json
+          gh release create "$tag" --target "$GITHUB_SHA" --latest \
+            --title "Android $version (Build $code)" --generate-notes \
+            dist/android.json dist/ai-controller.apk
 
   android-check:
     name: Android build without signing
