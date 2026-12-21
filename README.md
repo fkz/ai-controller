@@ -4,7 +4,7 @@ Ein kleiner Dienst für einen einzelnen vertrauenswürdigen Nutzer. Die Steuerun
 
 ## Lokal starten
 
-Python 3.11+, OpenSSH mit SFTP und ein beschreibbares, dauerhaftes Arbeitsverzeichnis werden benötigt. Alle Befehle im Projektverzeichnis ausführen.
+Python 3.11+, Codex CLI mit app-server für ChatGPT-Projekte, OpenSSH mit SFTP und ein beschreibbares, dauerhaftes Arbeitsverzeichnis werden benötigt. Alle Befehle im Projektverzeichnis ausführen.
 
 ```sh
 mkdir -p -m 700 .secrets
@@ -49,7 +49,17 @@ Für Android ab Version 9 mit aktuellem System-WebView, JDK 21, Android SDK Plat
 
 Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.state/api-token`. Der Token wird für die App-Sitzung im Speicher gehalten. Android benötigt HTTPS mit einem vertrauenswürdigen Zertifikat. Für Fernzugriff den Controller hinter einem privaten HTTPS-Reverse-Proxy betreiben, etwa im VPN. Lange Zeitlimits für Start, Chat und Sicherung vorsehen. Der Dienst bindet weiterhin nur an Loopback. Die Apps melden sich mit dem Controller-Token an und erhalten dadurch auch Zugriff auf kostenpflichtige VM-Aktionen.
 
-**Neues Projekt → ChatGPT-Abo → Anlegen** erstellt zunächst nur das Projekt. Beim ersten Prompt auf einer neuen VM zeigt die App einen Gerätecode. In der App auf „OpenAI öffnen“ klicken und den selbst angeforderten Code bei OpenAI eingeben. Gegebenenfalls die Geräteanmeldung in den ChatGPT-Sicherheitseinstellungen erlauben. Die Anmeldung erfolgt über den Codex-Adapter auf der VM und folgt den [Bedingungen und Limits des ChatGPT-Plans](https://developers.openai.com/codex/auth/). Der Controller hält den Code nur im Arbeitsspeicher. Die Datei `.codex/auth.json` bleibt von der Sicherung ausgeschlossen. Nur vertrauenswürdige Projekte ausführen, da der Worker während der Sitzung Zugriff auf die Anmeldung hat. Nach einem VM-Wechsel erneut anmelden.
+### Gemeinsame ChatGPT-Anmeldung
+
+In der Seitenleiste **ChatGPT anmelden** wählen, die OpenAI-Seite über den Button öffnen und dort den selbst angeforderten Gerätecode eingeben. Gegebenenfalls die Geräteanmeldung in den ChatGPT-Sicherheitseinstellungen erlauben. Die Anmeldung erfolgt auf dem Controller und folgt den [Bedingungen und Limits des ChatGPT-Plans](https://developers.openai.com/codex/auth/). Sie erfordert keine VM. Nach einem Login **Neues Projekt → ChatGPT-Abo → Anlegen** wählen. Falls die Anmeldung vom ersten Prompt aus gestartet wurde, den erhaltenen Entwurf anschließend erneut senden.
+
+Alle Abo-Projekte verwenden dieselbe Anmeldung. Codex verwaltet sie im privaten Verzeichnis `.state/codex-login` auf dem Controller. Der aktuelle Zugriffstoken wird je Auftrag per SSH über stdin an `codex login --with-access-token` übergeben. Er kann auf dem Worker während des Auftrags verwendet werden. Nur eigene vertrauenswürdige Projekte ausführen. Die dauerhafte Anmeldung und der Refresh-Token bleiben auf dem Controller. Die Worker-Anmeldedatei wird nach dem Prozessende entfernt und bei der Sicherung ausgeschlossen. Ein VM-Wechsel allein erfordert keine erneute Anmeldung. Wenn OpenAI die Anmeldung nicht verlängern kann, in der Seitenleiste neu anmelden. Abmelden betrifft alle Abo-Projekte. Nur dem Besitzer des Kontos Zugriff auf den Controller geben.
+
+`POST /projects/account` mit `{"action":"login"}` startet die Geräteanmeldung. `GET /projects/account` liefert den Zustand und während der Anmeldung den Code. Den Code nicht weitergeben oder protokollieren. `POST /projects/account` mit `{"action":"logout"}` meldet das Konto ab.
+
+### Verbrauch
+
+Der Reiter **Verbrauch** zeigt pro Projekt die gemessenen Token und Einzelaufträge aus `GET /projects/{id}/usage`. Die Summen verwenden jeweils nur die abschließende ACP-Messung, ersatzweise die gleichwertige Quota-Angabe. Kontextfenster-Updates werden nicht summiert. Fehlende Messungen, etwa bei einem abgebrochenen Auftrag, bleiben als solche kenntlich. Reasoning und Cache sind zusätzliche Aufschlüsselungen. Aus Token kann kein verlässlicher Anteil am gemeinsamen ChatGPT-Abolimit berechnet werden. VM-Laufzeit und je VM aufgerundete Stunden basieren auf den erfassten Start- und Löschereignissen. Die Werte sind keine Rechnung. Für ältere VMs ohne erfasste Ereignisse gibt es keine rückwirkende Messung.
 
 ## Automatischer Stopp
 
@@ -59,7 +69,7 @@ Nach Ablauf sichert der Controller das Projekt und löscht die VM nach erfolgrei
 
 ## API
 
-In einer zweiten Shell im gleichen Verzeichnis ausführen. Die ersten beiden Aufrufe sind kostenfrei. Das Shell-Beispiel nutzt den expliziten API-Key-Modus mit separater Abrechnung und startet eine kostenpflichtige VM. Ohne das Feld `auth` wählen neue Projekte ChatGPT. Bei diesem Modus während des ersten Chat-Aufrufs in einer zweiten Shell `GET /projects/{id}/login` abfragen und den Code bei https://auth.openai.com/codex/device eingeben. Bereits vorhandene Projekte ohne gespeichertes Auth-Feld bleiben im API-Key-Modus.
+In einer zweiten Shell im gleichen Verzeichnis ausführen. Die ersten beiden Aufrufe sind kostenfrei. Das Shell-Beispiel nutzt den expliziten API-Key-Modus mit separater Abrechnung und startet eine kostenpflichtige VM. Ohne das Feld `auth` wählen neue Projekte ChatGPT. Bei diesem Modus vor dem ersten Auftrag die gemeinsame Anmeldung abschließen. Bereits vorhandene Projekte ohne gespeichertes Auth-Feld bleiben im API-Key-Modus.
 
 ```sh
 api() {

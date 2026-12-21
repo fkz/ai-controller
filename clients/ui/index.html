@@ -11,11 +11,12 @@
   <button id="newProject" class="primary">＋ Neues Projekt</button>
   <small>PROJEKTE</small>
   <nav id="list"></nav>
+  <button id="account">ChatGPT anmelden</button>
   <button id="settings">⚙ &nbsp; Verbindung</button>
 </aside>
 <main>
 <header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><span id="status"></span><button id="toggle" hidden></button></header>
-<section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><span id="auth"></span></section>
+<section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
 <div id="warning" hidden></div>
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
 <div id="feed"></div>
@@ -34,7 +35,7 @@
 <dialog id="create"><form id="projectForm"><h1>Neues Projekt</h1>
 <label>Projektname<input id="name" required maxlength="128" placeholder="Meine Webseite"></label>
 <label>Codex-Zugang<select id="method"><option value="chatgpt">ChatGPT-Abo</option><option value="api-key">API-Key · nach Verbrauch</option></select></label>
-<p>Beim ersten Prompt startet eine kostenpflichtige VM. Bei jeder neuen VM ist eine erneute ChatGPT-Anmeldung nötig.</p>
+<p>Beim ersten Prompt startet eine kostenpflichtige VM. Abo-Projekte verwenden die gemeinsame ChatGPT-Anmeldung des Controllers.</p>
 <footer><button id="back" type="button">Abbrechen</button><button class="primary">Anlegen</button></footer></form></dialog>
 <script src="app.js"></script>
 </body></html>

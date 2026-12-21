@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shlex
 import threading
 import time
 import urllib.request
@@ -28,7 +29,7 @@ runcmd:
     apt-get install -y git npm
     npm install -g node@22
     export PATH=/usr/local/bin:$PATH
-    npm install -g @agentclientprotocol/codex-acp@2.16.1
+    npm install -g @openai/codex@0.178.0 @agentclientprotocol/codex-acp@2.16.1
     codex-acp --version
     touch /var/lib/ai-ready
 """
@@ -168,17 +169,33 @@ runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' -czf -
         subprocess.run(ssh(p, cmd), stdout=f, check=True, timeout=7200)
 
 
-def connect(p):
-    key = None if p.get("auth") == "chatgpt" else secret("openai")
-    cmd = "cd /home/runner/workspace && "
-    if key:
-        cmd += "IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && "
-    cmd += """exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/codex-acp"""
+def connect(p, access=None):
+    if p.get("auth") == "chatgpt":
+        if not access:
+            raise ValueError("Missing ChatGPT login")
+        key = access
+        # The worker gets only an access token over SSH stdin. Never sync the
+        # managed account cache or pass any token via process arguments.
+        script = """
+        set -eu
+        umask 077
+        trap 'rm -f -- "$CODEX_HOME/auth.json"' EXIT
+        IFS= read -r credential
+        printf '%s\\n' "$credential" | /usr/local/bin/codex login --with-access-token >/dev/null 2>&1
+        unset credential
+        /usr/local/bin/codex-acp
+        """
+    else:
+        key = secret("openai")
+        script = "IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && exec /usr/local/bin/codex-acp"
+    cmd = (
+        "cd /home/runner/workspace && exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/usr/local/bin:/usr/bin:/bin /bin/sh -c "
+        + shlex.quote(script)
+    )
     proc = subprocess.Popen(
         ssh(p, cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
-    if key:
-        proc.stdin.write(key + "\n")
+    proc.stdin.write(key + "\n")
     return proc
 
 

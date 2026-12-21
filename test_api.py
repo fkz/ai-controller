@@ -9,6 +9,8 @@ import urllib.request
 import urllib.error
 
 import api
+import account
+import usage
 import storage
 import worker
 
@@ -72,6 +74,7 @@ class Lifecycle(unittest.TestCase):
         self.url += "/" + pid
         a, b = adapter("first", "hello"), adapter("first", "again")
         snap = dict(files={"demo": {}}, path="test")
+        self.enterContext(patch.object(account, "access", return_value="test-access"))
         with patch.object(worker, "secret", return_value="key"), patch.object(
             worker,
             "create",
@@ -94,58 +97,113 @@ class Lifecycle(unittest.TestCase):
             self.call("/stop", {})
             remove.assert_called_once()
             self.assertEqual(self.call("/files"), snap["files"])
-            self.assertEqual(len(self.call("/history")), 3)
+            self.assertEqual(len(self.call("/history")), 5)
             self.assertEqual(create.call_count, 1)
             self.call("/chat", {"prompt": "again"})
             self.assertEqual(create.call_count, 2)
             self.assertEqual(ready.call_args.args[1], "restored")
             calls = list(map(json.loads, b.stdin.getvalue().splitlines()))
-            self.assertEqual(calls[1]["method"], "authenticate")
-            load = calls[2]
+            load = calls[1]
             self.assertEqual(load["method"], "session/load")
             self.assertEqual(load["params"]["sessionId"], "first")
-            self.assertEqual(len(self.call("/history")), 6)
+            self.assertEqual(len(self.call("/history")), 9)
 
-    def test_subscription_login(self):
+    def test_controller_account(self):
+        self.assertEqual(self.call("/account")["state"], "disconnected")
+        self.call("/account", token="bad", code=401)
         p = self.call("", {"name": "demo"}, 201)
-        self.assertEqual(p["auth"], "chatgpt")
-        self.url += "/" + p["id"]
-        proc = adapter("first", "hi")
-        original = list(proc.stdout)
-
-        def lines():
-            yield original[0]
-            yield json.dumps(
+        with patch.object(api, "start") as start:
+            self.call("/" + p["id"] + "/chat", {"prompt": "test"}, 409)
+            start.assert_not_called()
+        account.home().mkdir()
+        (account.home() / "auth.json").write_text(
+            json.dumps(
                 {
-                    "method": "elicitation/create",
-                    "id": 99,
-                    "params": {
-                        "mode": "url",
-                        "url": "https://auth.openai.com/codex/device",
-                        "message": "Sign in to ChatGPT and enter this code: TEST-1234",
-                    },
+                    "auth_mode": "chatgpt",
+                    "tokens": {"access_token": "access", "refresh_token": "private"},
                 }
             )
-            self.assertEqual(self.call("/login"), {"code": "TEST-1234"})
-            self.assertEqual(self.call("/history"), [])
-            yield from original[1:]
+        )
+        self.assertEqual(self.call("/account"), {"state": "connected"})
+        with patch.object(account, "server"), patch.object(
+            account, "rpc", return_value={"account": {"type": "chatgpt"}}
+        ):
+            self.assertEqual(account.access(), "access")
 
-        proc.stdout = lines()
+    def test_subscription_login(self):
         with patch.object(api, "start"), patch.object(
-            worker, "connect", return_value=proc
+            account, "access", return_value="access"
         ), patch.object(worker, "secret") as secret:
-            self.call("/chat", {"prompt": "Hallo"})
+            for name in ("first", "second"):
+                p = self.call("", {"name": name}, 201)
+                proc = adapter(name, "hi")
+                with patch.object(worker, "connect", return_value=proc) as connect:
+                    self.call("/" + p["id"] + "/chat", {"prompt": "Hallo"})
+                    self.assertEqual(connect.call_args.args[1], "access")
+                calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
+                self.assertEqual(
+                    [x["method"] for x in calls],
+                    ["initialize", "session/new", "session/prompt"],
+                )
+                self.assertNotIn(
+                    "access", json.dumps(self.call("/" + p["id"] + "/history"))
+                )
             secret.assert_not_called()
-        calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
-        self.assertEqual(calls[1]["params"]["methodId"], "chat-gpt-device-code")
-        self.assertEqual(calls[2]["result"]["action"], "accept")
-        self.assertEqual(self.call("/login"), {})
-        self.assertNotIn("TEST-1234", json.dumps(self.call("/history")))
+
+    def test_usage(self):
+        p = self.call("", {"name": "demo"}, 201)
+        for e in [
+            {"role": "user", "text": "a"},
+            {"sessionUpdate": "usage_update", "used": 10000},
+            {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 15,
+                    "inputTokens": 3,
+                    "cachedReadTokens": 8,
+                    "outputTokens": 4,
+                    "thoughtTokens": 2,
+                },
+                "_meta": {"quota": {"token_count": {"totalTokens": 15}}},
+            },
+            {"role": "user", "text": "b"},
+            {"stopReason": "cancelled"},
+            {"role": "user", "text": "c"},
+            {
+                "stopReason": "end_turn",
+                "_meta": {
+                    "quota": {"token_count": {"totalTokens": 7, "cachedInputTokens": 2}}
+                },
+            },
+        ]:
+            api.event(p, e)
+        report = self.call("/" + p["id"] + "/usage")
+        self.assertEqual(report["totals"]["totalTokens"], 22)
+        self.assertEqual(report["totals"]["cachedReadTokens"], 10)
+        self.assertEqual(report["measured"], 2)
+        self.assertIsNone(report["prompts"][1]["usage"])
+        self.assertNotIn("text", json.dumps(report))
+        other = self.call("", {"name": "other"}, 201)
+        self.assertIsNone(
+            self.call("/" + other["id"] + "/usage")["totals"]["totalTokens"]
+        )
+
+    def test_vm_hours(self):
+        events = [
+            {"time": 0, "event": {"vmEvent": "start", "vm": 1, "at": 0}},
+            {"time": 10, "event": {"vmEvent": "start", "vm": 1, "at": 0}},
+            {"time": 70, "event": {"vmEvent": "end", "vm": 1}},
+            {"time": 100, "event": {"vmEvent": "start", "vm": 2, "at": 100}},
+        ]
+        report = usage.report(events, 3701)
+        self.assertEqual(report["vmSeconds"], 3671)
+        self.assertEqual(report["vmHours"], 3)
 
     def test_idle(self):
         p = self.call("", {"name": "timer"}, 201)
         pid = p["id"]
         p = api.projects()[pid]
+        p["vm"] = 123
         p["last_activity"] = 100
         api.save(p, "running")
         with patch.object(api, "IDLE_SECONDS", 1800), patch.object(

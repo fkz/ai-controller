@@ -1,7 +1,8 @@
 'use strict'
 const $ = id => document.getElementById(id)
 const pending = new Map(), actions = new Map(), drafts = new Map()
-let seq = 0, config, projects = [], current, files = false, polling = false, lastView = '', error = ''
+let account={state:'disconnected'}
+let seq = 0, config, projects = [], current, files = false, usage=false, polling = false, lastView = '', error = ''
 window.receive = (id, result, failure) => {
   const callback = pending.get(id)
   pending.delete(id)
@@ -39,6 +40,7 @@ function select(id) {
   $('prompt').value=drafts.get(id)||''
   error=''
   files=false
+  usage=false
   lastView=''
   $('feed').replaceChildren()
   $('login').hidden=true
@@ -56,16 +58,25 @@ function render(){
   }))
   $('title').textContent=p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p
-  $('composer').hidden=!p||files
+  $('composer').hidden=!p||files||usage
   $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
   $('warning').textContent=error||(p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':'')
   $('warning').hidden=!$('warning').textContent
+  $('account').textContent=account.state==='connected'?'ChatGPT abmelden':account.state==='pending'?'Anmeldung läuft …':'ChatGPT anmelden'
+  $('account').disabled=account.state==='pending'
+  $('login').hidden=!account.code
+  $('code').textContent=account.code||''
+  if(account.state==='error'&&!error){
+    $('warning').textContent='ChatGPT-Anmeldung prüfen und erneut verbinden.'
+    $('warning').hidden=false
+  }
   if(!p){
     $('feed').replaceChildren(empty('Dein erstes Projekt','Lege ein Projekt an, um mit Codex zu arbeiten.',true))
     return
   }
   $('auth').textContent=p.auth==='chatgpt'?'ChatGPT-Abo':'API-Key'
-  $('chatTab').classList.toggle('selected',!files)
+  $('usageTab').classList.toggle('selected',usage)
+  $('chatTab').classList.toggle('selected',!files&&!usage)
   $('filesTab').classList.toggle('selected',files)
   const busy=p.busy||actions.has(current)
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
@@ -74,7 +85,9 @@ function render(){
   $('hint').textContent=busy?(actions.get(current)||'Auftrag läuft …'):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
     'Automatischer Stopp nach '+(p.idle_minutes||30)+' Min. ohne Aktivität.'
-  if(!p.login_required){$('login').hidden=true;$('code').textContent=''}
+  if(!busy && p.auth==='chatgpt' && account.state!=='connected'){
+    $('hint').textContent='Vor dem ersten Auftrag ChatGPT anmelden. Die Nachricht bleibt als Entwurf erhalten.'
+  }
 }
 function empty(title,description,create=false){
   const n=el('div','','empty')
@@ -87,13 +100,35 @@ function empty(title,description,create=false){
   return n
 }
 function show(data,p) {
-  const signature=JSON.stringify([p.id,files,data])
+  const signature=JSON.stringify([p.id,files,usage,data])
   if(signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
   lastView=signature
   const nodes=[]
-  if(files) {
+  if(usage) {
+    const fmt=n=>n==null?'–':n.toLocaleString('de-DE')
+    const row=(label,n)=>{
+      const line=el('div','','file metric')
+      line.append(el('span',label),el('b',n))
+      nodes.push(line)
+    }
+    nodes.push(el('small','PROJEKT GESAMT'))
+    row('Gemessene Token',fmt(data.totals.totalTokens))
+    row('Prompts mit Messwert',data.measured+' / '+data.prompts.length)
+    row('Eingabe ohne Cache',fmt(data.totals.inputTokens))
+    row('Cache gelesen',fmt(data.totals.cachedReadTokens))
+    row('Cache geschrieben',fmt(data.totals.cachedWriteTokens))
+    row('Ausgabe',fmt(data.totals.outputTokens))
+    row('Reasoning',fmt(data.totals.thoughtTokens))
+    nodes.push(el('time','Reasoning kann in der Ausgabe enthalten sein. Fehlende Werte sind mit – markiert. Token entsprechen keinem festen Anteil am Abo.'))
+    row('VM-Laufzeit',fmt(Math.round(data.vmSeconds/60))+' min')
+    row('Angefangene VM-Stunden',fmt(data.vmHours))
+    nodes.push(el('small','EINZELNE AUFTRÄGE'))
+    for(const entry of [...data.prompts].reverse()){
+      row(new Date(entry.time*1000).toLocaleString('de-DE')+' · '+(entry.model||'Codex'),entry.usage?fmt(entry.usage.totalTokens)+' Token':'Keine Messung')
+    }
+  } else if(files) {
     for(const [path,item] of Object.entries(data)){
       const b=el('button','','file')
       b.append(el('span',path),el('time',item.size.toLocaleString('de-DE')+' B'),el('b','↓'))
@@ -119,7 +154,7 @@ function show(data,p) {
     if(!nodes.length)nodes.push(empty('Woran arbeiten wir?','Sende Codex die erste Aufgabe für „'+p.name+'“.'))
   }
   feed.replaceChildren(...nodes)
-  if(scroll)feed.scrollTop=files?0:feed.scrollHeight
+  if(scroll)feed.scrollTop=(files||usage)?0:feed.scrollHeight
 }
 async function refresh(){
   if(!config||polling)return
@@ -128,25 +163,33 @@ async function refresh(){
   try{
     const list=await request()
     if(config!==origin)return
+    const info=await request('/account')
+    if(config!==origin)return
+    account=info
     projects=list
     render()
-    const p=project(), tab=files
+    const p=project(), tab=usage?'usage':files?'files':'history'
     if(!p)return
-    if(p.login_required){
-      const challenge=await request('/'+p.id+'/login')
-      if(current===p.id&&challenge.code){
-        $('login').hidden=false
-        $('code').textContent=challenge.code
-      }
-    }
-    const data=await request('/'+p.id+(tab?'/files':'/history'))
-    if(current===p.id&&files===tab&&config===origin)show(data,p)
+    const data=await request('/'+p.id+'/'+tab)
+    if(current===p.id&&tab===(usage?'usage':files?'files':'history')&&config===origin)show(data,p)
   }catch(e){$('warning').hidden=false;$('warning').textContent=e.message}
   finally{polling=false}
 }
+async function manageLogin(){
+  drawer(false)
+  const logout=account.state==='connected'
+  if(logout&&!confirm('ChatGPT für alle Projekte dieses Controllers abmelden?'))return
+  $('account').disabled=true
+  error=''
+  try{account=await request('/account',{action:logout?'logout':'login'})}
+  catch(e){error=e.message}
+  render()
+}
+$('account').onclick=manageLogin
 $('verify').onclick=()=>transport({login:true})
-$('chatTab').onclick=()=>{files=false;render();refresh()}
-$('filesTab').onclick=()=>{files=true;render();refresh()}
+$('usageTab').onclick=()=>{usage=true;files=false;render();refresh()}
+$('chatTab').onclick=()=>{usage=false;files=false;render();refresh()}
+$('filesTab').onclick=()=>{usage=false;files=true;render();refresh()}
 $('connection').oncancel=e=>{if(!config)e.preventDefault()}
 $('settings').onclick=()=>{drawer(false);$('cancel').hidden=false;$('connection').showModal()}
 $('cancel').onclick=()=>$('connection').close()
@@ -157,6 +200,7 @@ $('connect').onsubmit=async e=>{
   try {
     const list=await request('',null,'',credentials)
     if(!Array.isArray(list))throw Error('Unerwartete Antwort des Controllers')
+    account=await request('/account',null,'',credentials)
     projects=list
     config=credentials
     $('token').value=''
@@ -201,7 +245,10 @@ $('toggle').onclick=()=>action(project().status==='off'?'start':'stop')
 $('composer').onsubmit=e=>{
   e.preventDefault()
   const prompt=$('prompt').value.trim()
-  if(prompt&&!$('send').disabled)action('chat',{prompt})
+  if(prompt&&!$('send').disabled){
+    if(project().auth==='chatgpt'&&account.state!=='connected')return manageLogin()
+    action('chat',{prompt})
+  }
 }
 $('prompt').onkeydown=e=>{
   if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&innerWidth>740){e.preventDefault();$('composer').requestSubmit()}

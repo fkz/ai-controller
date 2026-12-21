@@ -3,6 +3,8 @@ let
   cfg = config.services.ai-controller;
   app = pkgs.runCommand "ai-controller" { } ''
     mkdir -p "$out"
+    cp ${./account.py} "$out/account.py"
+    cp ${./usage.py} "$out/usage.py"
     cp ${./api.py} "$out/api.py"
     cp ${./worker.py} "$out/worker.py"
     cp ${./storage.py} "$out/storage.py"
@@ -35,7 +37,7 @@ in {
     description = "AI project controller";
     wantedBy = [ "multi-user.target" ];
     after = [ "network-online.target" ];
-    path = [ pkgs.openssh ];
+    path = [ pkgs.openssh pkgs.codex ];
     serviceConfig = {
       DynamicUser = true;
       StateDirectory = "ai-controller";

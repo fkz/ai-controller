@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import secrets
-import re
+from datetime import datetime
+import account
+import usage
 import shutil
 import sqlite3
 import subprocess
@@ -25,8 +27,6 @@ IDLE_SECONDS = int(os.getenv("IDLE_MINUTES", "30")) * 60
 if IDLE_SECONDS < 60:
     raise ValueError("IDLE_MINUTES must be positive")
 locks = {}
-# Login challenges must never enter the event log, snapshots, or SQLite.
-logins = {}
 db_lock = threading.Lock()
 
 
@@ -115,6 +115,12 @@ def start(p):
                 raise Conflict("No VM found. Check Hetzner, then POST /stop to reset.")
         p["vm"] = server["id"]
         save(p, "starting")
+        at = (
+            datetime.fromisoformat(server["created"]).timestamp()
+            if server.get("created")
+            else time.time()
+        )
+        event(p, dict(vmEvent="start", vm=p["vm"], at=at))
         p["ip"] = server["public_net"]["ipv4"]["ip"]
         save(p, "starting")
         worker.ready(p, archive)
@@ -142,6 +148,7 @@ def stop(p):
             p["snapshot"] = storage.publish(folder, p, history(p))
             save(p, "deleting")
     worker.remove(p)
+    event(p, dict(vmEvent="end", vm=p["vm"]))
     for k in ("instance", "vm", "ip"):
         p.pop(k, None)
     p.pop("idle_error", None)
@@ -150,10 +157,14 @@ def stop(p):
 
 def chat(p, prompt):
     subscription = p.get("auth") == "chatgpt"
-    if not subscription:
+    if subscription:
+        access = account.access()
+    else:
+        access = None
         worker.secret("openai")
     start(p)
-    proc = worker.connect(p)
+    proc = worker.connect(p, access)
+    del access
     # Avoid a fixed wall-clock cutoff on active, long-running turns.
     progress = time.monotonic()
     finished = threading.Event()
@@ -178,31 +189,7 @@ def chat(p, prompt):
             msg = json.loads(line)
             if "method" in msg:
                 if "id" in msg:
-                    if (
-                        subscription
-                        and method == "authenticate"
-                        and msg["method"] == "elicitation/create"
-                    ):
-                        challenge = msg["params"]
-                        code = re.search(
-                            r"code: ([A-Za-z0-9-]{4,32})\s*$",
-                            challenge.get("message", ""),
-                        )
-                        if (
-                            challenge.get("mode") != "url"
-                            or not code
-                            or challenge.get("url", "").rstrip("/")
-                            != "https://auth.openai.com/codex/device"
-                        ):
-                            raise RuntimeError("Unexpected device login challenge")
-                        logins[p["id"]] = {"code": code[1]}
-                        send(
-                            dict(
-                                id=msg["id"],
-                                result={"action": "accept", "content": None},
-                            )
-                        )
-                    elif msg["method"] == "session/request_permission":
+                    if msg["method"] == "session/request_permission":
                         event(p, {"permission": "cancelled"})
                         send(
                             dict(
@@ -227,16 +214,9 @@ def chat(p, prompt):
         raise RuntimeError("ACP disconnected")
 
     try:
-        capabilities = {"elicitation": {"url": {}}} if subscription else {}
-        rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
-        try:
-            rpc(
-                4,
-                "authenticate",
-                {"methodId": "chat-gpt-device-code" if subscription else "api-key"},
-            )
-        finally:
-            logins.pop(p["id"], None)
+        rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        if not subscription:
+            rpc(4, "authenticate", {"methodId": "api-key"})
         params = dict(cwd="/home/runner/workspace", mcpServers=[])
         if p.get("session"):
             rpc(2, "session/load", dict(params, sessionId=p["session"]))
@@ -336,7 +316,6 @@ def public(p):
         "backed_up": bool(p.get("snapshot")),
         "auth": p.get("auth", "api-key"),
         "busy": p["id"] in locks and locks[p["id"]].locked(),
-        "login_required": p["id"] in logins,
         "idle_minutes": IDLE_SECONDS // 60,
     }
 
@@ -381,6 +360,16 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.loads(self.rfile.read(length))
                     if not isinstance(body, dict):
                         return self.reply(400, {})
+            if parts == ["projects", "account"]:
+                if not post:
+                    return self.reply(200, account.status())
+                if body.get("action") == "login":
+                    return self.reply(200, account.login())
+                if body.get("action") == "logout":
+                    if any(lock.locked() for lock in list(locks.values())):
+                        raise Conflict("Project busy")
+                    return self.reply(200, account.logout())
+                return self.reply(400, {"error": "Unknown action"})
             if parts == ["projects"]:
                 if not post:
                     return self.reply(200, [public(p) for p in projects().values()])
@@ -398,8 +387,8 @@ class Handler(BaseHTTPRequestHandler):
             _, pid, action = parts
             p = projects()[pid]
             if not post:
-                if action == "login":
-                    return self.reply(200, logins.get(pid, {}))
+                if action == "usage":
+                    return self.reply(200, usage.report(history(p)))
                 if action == "history":
                     return self.reply(200, history(p))
                 if action == "files":
@@ -433,6 +422,8 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 lock.release()
             self.reply(200, result)
+        except account.LoginRequired as exc:
+            self.reply(409, {"error": str(exc)})
         except Conflict as exc:
             self.reply(409, {"error": str(exc)})
         except (json.JSONDecodeError, UnicodeDecodeError):
