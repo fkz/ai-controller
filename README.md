@@ -268,7 +268,6 @@ Neue Chats erhalten standardmäßig Git-Worktrees vom aktuellen Upstream bei mö
 
 ```nix
 services.ai-controller = {
-  network.controllerAddress = "203.0.113.10"; # Durch die öffentliche Controller-IPv4 ersetzen
   worker = {
     enable = true;
     configuration = { pkgs, ... }: {
@@ -289,7 +288,7 @@ Der Schalter gilt für alle deklarierten Projekte. Ohne ihn bleibt Ubuntu aktiv.
 
 #### Netzwerk
 
-Controller und Worker können in getrennten Hetzner-Projekten laufen. Als `network.controllerAddress` die feste öffentliche IPv4 eintragen, von der die SSH-Verbindungen des Controllers ausgehen. Die Dokumentationsadresse im Beispiel ist nicht routbar. Für das Worker-Projekt benötigt der Controller einen API-Token mit Schreibzugriff.
+Controller und Worker können in getrennten Hetzner-Projekten laufen. Der Controller ermittelt die lokale Quelladresse der IPv4-Standardroute, ohne Daten zu senden. Bei NAT oder abweichender SSH-Route die öffentliche Ausgangsadresse als `network.controllerAddress` setzen. Private Adressen werden abgelehnt. Für das Worker-Projekt benötigt der Controller einen API-Token mit Schreibzugriff.
 
 Beim ersten Start erzeugt der Controller im Worker-Projekt eine Firewall namens `ai-worker-<IP mit Bindestrichen>`. Sie erlaubt eingehend nur TCP 22 und 2222 von der Controller-Adresse. Vor jedem weiteren Start prüft er die Regeln. Bei Abweichungen bricht er ab. Die Firewall bleibt zur Wiederverwendung bestehen. Installer und NixOS-Worker filtern zusätzlich lokal über nftables. Bei Änderungen der Controller-IP laufende Worker vorher stoppen.
 
@@ -298,3 +297,18 @@ Beim ersten Start erzeugt der Controller im Worker-Projekt eine Firewall namens 
 Pro Start wird eine x86_64-VM mit kostenpflichtiger öffentlicher IPv4 und ohne öffentliche IPv6 angefordert. Das anfängliche Ubuntu erhält den öffentlichen SSH-Schlüssel und eine Instanzkennung per Cloud-Init. Der Controller überträgt einen eigenen NixOS-Installer einschließlich kexec per SSH. Er startet aus dem RAM auf Port 2222. Nach Prüfung der Instanzkennung und der ungemounteten Festplatte schreibt der Controller das komprimierte Image auf `/dev/sda`, hinterlegt den öffentlichen Schlüssel und startet die VM neu. Anschließend wird das Projekt-Backup von der Storage Box wiederhergestellt.
 
 Jeder neue Worker benötigt Zeit für die Übertragung und ausreichend RAM für den Installer. Es entstehen keine neuen Hetzner-Snapshots. Bestehende Snapshots bleiben unberührt. Bei fehlgeschlagener Erstinstallation versucht der Controller, die neue VM zu löschen. Nach einem unterbrochenen Start mit Status `starting` gegebenenfalls das Projekt stoppen und neu starten. Bestehende VMs werden nicht neu beschrieben.
+
+#### Optionales gemeinsames Image mit Cachix
+
+```nix
+services.ai-controller.worker.cachix = {
+  name = "my-cache";
+  publicKey = "my-cache.cachix.org-1:REPLACE_WITH_PUBLIC_KEY";
+};
+```
+
+Der Cache muss öffentlich lesbar sein. Den vollständigen öffentlichen Schlüssel aus Cachix eintragen. Der Controller und die Worker vertrauen diesem Schlüssel für Nix-Store-Pfade. Das Schreib-Token bleibt ausschließlich in der CI. Keine vertraulichen Dateien in Worker-Konfigurationen einbetten.
+
+Im Cache-Modus bestimmt `worker.configuration` das gemeinsame Basisimage. Die CI baut `config.system.build.aiWorkerArtifacts` mit dem Installer, genau einem Basisimage und den Systemen einschließlich `projects.<id>.vm.configuration`. Den gesamten Ergebnisbaum mit `cachix push` veröffentlichen. Der Controller referenziert pro Projekt nur den Zielpfad als Text. Die Worker laden fehlende signierte Store-Pfade direkt herunter. Bei einem abweichenden System aktivieren sie dessen Bootkonfiguration und starten neu. Erst nach Prüfung des gebooteten Systempfads beginnt die Wiederherstellung. Bei fehlenden Cache-Einträgen bricht der Start ab.
+
+Ohne `worker.cachix` bleibt der bisherige Modus mit projektspezifischen Images aktiv.

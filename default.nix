@@ -14,16 +14,30 @@ let
   };
   cfg = config.services.ai-controller;
   net = cfg.network;
-  network = import ./worker-network.nix net;
+  network = ./worker-network.nix;
   installer = import ./installer.nix { inherit pkgs network; };
-  projectConfig = lib.mapAttrs (_: project:
+  cache = cfg.worker.cachix;
+  cached = cfg.worker.enable && cache != null;
+  cacheSettings = {
+    extra-substituters = [ "https://${cache.name}.cachix.org" ];
+    extra-trusted-public-keys = [ cache.publicKey ];
+  };
+  workerSystem = extra: import ./worker-image.nix {
+    inherit pkgs agy;
+    modules = [ network cfg.worker.configuration ]
+      ++ lib.optional cached { nix.settings = cacheSettings; }
+      ++ extra;
+  };
+  base = workerSystem [];
+  systems = lib.mapAttrs (_: project: workerSystem [ project.vm.configuration ]) cfg.projects;
+  projectConfig = lib.mapAttrs (id: project:
     removeAttrs project [ "vm" ] // lib.optionalAttrs cfg.worker.enable {
       inherit (net) controllerAddress;
       installer = toString installer;
-      image = toString (import ./worker-image.nix {
-        inherit pkgs agy;
-        modules = [ network cfg.worker.configuration project.vm.configuration ];
-      });
+      image = toString (if cached then base.image else systems.${id}.image);
+    } // lib.optionalAttrs cached {
+      # Only the worker should realise the project closure.
+      targetSystem = builtins.unsafeDiscardStringContext (toString systems.${id}.toplevel);
     }
   ) cfg.projects;
   app = pkgs.runCommand "ai-controller" { } ''
@@ -45,8 +59,17 @@ in {
     enable = lib.mkEnableOption "AI project controller";
     worker.enable = lib.mkEnableOption "IPv4 NixOS workers installed directly via SSH";
     network.controllerAddress = lib.mkOption {
-      type = lib.types.strMatching "[0-9.]+";
-      description = "Public IPv4 source address of the controller for SSH.";
+      type = lib.types.nullOr (lib.types.strMatching "[0-9.]+");
+      default = null;
+      description = "Override automatic detection of the public SSH source IPv4.";
+    };
+    worker.cachix = lib.mkOption {
+      default = null;
+      description = "Publicly readable Cachix cache for signed worker systems.";
+      type = with lib.types; nullOr (submodule {
+        options.name = lib.mkOption { type = strMatching "[a-z0-9][a-z0-9-]*"; };
+        options.publicKey = lib.mkOption { type = strMatching "[A-Za-z0-9.-]+:[A-Za-z0-9+/]{43}="; };
+      });
     };
     worker.configuration = lib.mkOption {
       type = lib.types.deferredModule;
@@ -141,6 +164,18 @@ in {
       description = "Optional directory with read-only server secrets that can be granted to projects.";
     };
   };
+  config.nix.settings = lib.mkIf (cfg.enable && cached) cacheSettings;
+  config.system.build.aiWorkerManifest = lib.mkIf (cfg.projects != null)
+    (pkgs.writeText "projects.json" (builtins.toJSON projectConfig));
+  config.system.build.aiWorkerArtifacts = lib.mkIf cached (pkgs.linkFarm "ai-worker-artifacts" (
+    [
+      { name = "installer"; path = installer; }
+      { name = "base"; path = base.image; }
+    ] ++ lib.mapAttrsToList (id: system: {
+      name = "project-${id}";
+      path = system.toplevel;
+    }) systems
+  ));
   config.assertions = lib.optional (cfg.enable && cfg.worker.enable) {
     assertion = cfg.projects != null && lib.all (p: p.packages == []) (lib.attrValues cfg.projects);
     message = "NixOS workers require projects and use environment.systemPackages instead of Ubuntu packages.";
@@ -171,7 +206,7 @@ in {
       NoNewPrivileges = true;
     };
     environment = {
-      AI_PROJECTS = lib.mkIf (cfg.projects != null) (toString (pkgs.writeText "projects.json" (builtins.toJSON projectConfig)));
+      AI_PROJECTS = lib.mkIf (cfg.projects != null) (toString config.system.build.aiWorkerManifest);
       IDLE_MINUTES = toString cfg.idleMinutes;
       STORAGE_BOX = cfg.storageBox;
       TMPDIR = "/var/lib/ai-controller";

@@ -56,6 +56,9 @@ let
     partitionTableType = "legacy";
     diskSize = "auto";
   };
-in pkgs.runCommand "worker.img.gz" {} ''
-  gzip -1n < ${disk}/worker.img > "$out"
-''
+in {
+  inherit (system.config.system.build) toplevel;
+  image = pkgs.runCommand "worker.img.gz" {} ''
+    gzip -1n < ${disk}/worker.img > "$out"
+  '';
+}

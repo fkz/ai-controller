@@ -21,9 +21,11 @@ let
           };
         };
         system.activationScripts.installerKey = ''
-          mkdir -p /root/.ssh
+          mkdir -p /root/.ssh /var/lib
           for arg in $(cat /proc/cmdline); do
             case "$arg" in
+              ai_controller=*)
+                echo "ip saddr ''${arg#ai_controller=} tcp dport { 22, 2222 } accept" > /var/lib/ai-controller.nft ;;
               ai_key=*) echo "ssh-ed25519 ''${arg#ai_key=}" > /root/.ssh/authorized_keys ;;
             esac
           done
@@ -37,7 +39,7 @@ let
   launch = pkgs.writeShellScript "launch" ''
     set -eu
     ${kexec}/bin/kexec --load /root/ai-kernel --initrd=/root/ai-initrd \
-      --command-line "init=${system.build.toplevel}/init ${toString boot.kernelParams} ai_key=$1 ai_instance=$2"
+      --command-line "init=${system.build.toplevel}/init ${toString boot.kernelParams} ai_key=$1 ai_instance=$2 ai_controller=$3"
     sync
     exec ${kexec}/bin/kexec -e
   '';

@@ -28,6 +28,16 @@ class IPv4Worker(unittest.TestCase):
             dict(direction="in", protocol="tcp", port=port, source_ips=["9.9.9.9/32"])
             for port in ("22", "2222")])
 
+    @patch("worker.socket.socket")
+    def test_controller_route(self, socket):
+        route = socket.return_value.__enter__.return_value
+        route.getsockname.return_value = ("9.9.9.9", 10000)
+        self.assertEqual(worker.controller_address({}), "9.9.9.9")
+        route.getsockname.return_value = ("10.0.0.2", 10000)
+        with self.assertRaises(ValueError):
+            worker.controller_address({})
+        self.assertEqual(worker.controller_address({"controllerAddress": "1.1.1.1"}), "1.1.1.1")
+
     def test_reuse_firewall(self):
         self.cloud.return_value = dict(firewalls=[self.firewall()])
         self.assertEqual(worker.worker_firewall("9.9.9.9"), 17)
@@ -73,7 +83,7 @@ class IPv4Worker(unittest.TestCase):
         # Extracting a Nix-built archive must not change /root ownership.
         self.assertIn("--no-same-owner", commands[1][-1])
         self.assertIn("--no-overwrite-dir", commands[1][-1])
-        self.assertIn("ai-launch test abc", commands[1][-1])
+        self.assertIn("ai-launch test abc 9.9.9.9", commands[1][-1])
         self.assertIn("2222", commands[2])
         self.assertIn("ai_instance=abc", commands[2][-1])
         self.assertIn("dd of=/dev/sda", commands[3][-1])
@@ -88,3 +98,24 @@ class IPv4Worker(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             worker.install(self.project)
         self.assertTrue(all("ai-instance" in c.args[0][-1] for c in run.call_args_list))
+
+    @patch("worker.subprocess.run", return_value=Mock(returncode=0))
+    def test_signed_system_before_restore(self, run):
+        target = "/nix/store/" + "a" * 32 + "-nixos-system-test-26.05"
+        worker.specs["demo"]["targetSystem"] = target
+        archive = worker.SSH_KEY.parent / "state.tar.gz"
+        archive.touch()
+        worker.ready(self.project, archive)
+        commands = [c.args[0][-1] for c in run.call_args_list]
+        self.assertIn("nix-store --realise " + target, commands[1])
+        self.assertIn("switch-to-configuration boot", commands[1])
+        self.assertIn("/run/booted-system", commands[2])
+        self.assertIn(target, commands[2])
+        self.assertIn("tar xzf", commands[3])
+
+    @patch("worker.subprocess.run", return_value=Mock(returncode=0))
+    def test_invalid_cached_system(self, run):
+        worker.specs["demo"]["targetSystem"] = "/tmp/untrusted"
+        with self.assertRaises(ValueError):
+            worker.ready(self.project)
+        run.assert_called_once()

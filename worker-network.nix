@@ -1,10 +1,13 @@
-{ controllerAddress, ... }:
+{ pkgs, ... }:
 {
   networking = {
     useDHCP = false;
     useNetworkd = true;
     nameservers = [ "1.1.1.1" "9.9.9.9" ];
     nftables.enable = true;
+    # A dummy rule is used only by the sandboxed build-time syntax check.
+    nftables.checkRulesetRedirects."/var/lib/ai-controller.nft" =
+      pkgs.writeText "check-controller-rule" "ip saddr 192.0.2.1 tcp dport { 22, 2222 } accept\n";
     nftables.tables.worker = {
       family = "inet";
       content = ''
@@ -13,7 +16,7 @@
           iifname "lo" accept
           ct state established,related accept
           udp sport 67 udp dport 68 accept
-          ip saddr ${controllerAddress} tcp dport { 22, 2222 } accept
+          include "/var/lib/ai-controller.nft"
         }
         chain output {
           type filter hook output priority -10; policy accept;

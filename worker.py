@@ -2,6 +2,8 @@ import base64
 import hashlib
 import ipaddress
 import json
+import re
+import socket
 import os
 from pathlib import Path
 import subprocess
@@ -139,6 +141,19 @@ specs = {}
 firewall_lock = threading.Lock()
 
 
+def controller_address(spec):
+    address = spec.get("controllerAddress")
+    if address is None:
+        # UDP connect selects the default route without transmitting a packet.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("1.1.1.1", 443))
+            address = sock.getsockname()[0]
+    ip = ipaddress.IPv4Address(address)
+    if not ip.is_global or ip.is_multicast:
+        raise ValueError("Set network.controllerAddress to the public SSH source IPv4")
+    return str(ip)
+
+
 def worker_firewall(address):
     ip = ipaddress.IPv4Address(address)
     if not ip.is_global or ip.is_multicast:
@@ -167,7 +182,7 @@ def create(p):
     boot = dict(image="ubuntu-24.04", user_data=BOOT.format(
         setup=setup, key=SSH_KEY.with_suffix(".pub").read_text().strip()))
     if spec.get("image"):
-        boot = dict(image="ubuntu-24.04", firewalls=[dict(firewall=worker_firewall(spec["controllerAddress"]))],
+        boot = dict(image="ubuntu-24.04", firewalls=[dict(firewall=worker_firewall(controller_address(spec)))],
                     public_net=dict(enable_ipv4=True, enable_ipv6=False),
                     user_data="#cloud-config\ndisable_root: false\nwrite_files:\n"
                               "  - path: /etc/ai-instance\n"
@@ -204,11 +219,14 @@ def ssh(p, command):
     ]
 
 
-def ready(p, archive=None):
+def wait_ready(p, target=None):
+    probe = "test -f /var/lib/ai-ready"
+    if target:
+        probe += ' && test "$(readlink -f /run/booted-system)" = ' + shlex.quote(target)
     for _ in range(90):
         if (
             subprocess.run(
-                ssh(p, "test -f /var/lib/ai-ready"),
+                ssh(p, probe),
                 stderr=subprocess.DEVNULL,
                 timeout=20,
             ).returncode
@@ -218,6 +236,24 @@ def ready(p, archive=None):
         time.sleep(5)
     else:
         raise TimeoutError("VM did not become ready")
+
+
+def ready(p, archive=None):
+    wait_ready(p)
+    target = specs.get(p.get("id"), {}).get("targetSystem")
+    if target:
+        if not re.fullmatch(r"/nix/store/[a-z0-9]{32}-nixos-system-[a-zA-Z0-9+._-]+", target):
+            raise ValueError("Invalid worker system path")
+        # A store path alone permits substitution but no local build.
+        command = f"""set -eu
+if [ "$(readlink -f /run/booted-system)" != "{target}" ]; then
+    nix-store --realise {target}
+    nix-env --profile /nix/var/nix/profiles/system --set {target}
+    {target}/bin/switch-to-configuration boot
+    systemd-run --on-active=2s /run/current-system/sw/bin/systemctl reboot
+fi"""
+        subprocess.run(ssh(p, command), check=True, timeout=1800)
+        wait_ready(p, target)
     if archive:
         with archive.open("rb") as f:
             subprocess.run(
@@ -484,6 +520,7 @@ partprobe /dev/sda
 udevadm settle
 mkdir -p /mnt
 mount /dev/sda1 /mnt
+install -Dm600 /var/lib/ai-controller.nft /mnt/var/lib/ai-controller.nft
 install -d -m700 /mnt/root/.ssh
 printf '%s\\n' """ + shlex.quote(key) + """ > /mnt/root/.ssh/authorized_keys
 chmod 600 /mnt/root/.ssh/authorized_keys
@@ -526,7 +563,7 @@ def install(p):
     else:
         raise TimeoutError("IPv4 bootstrap SSH unavailable")
     key = " ".join(SSH_KEY.with_suffix(".pub").read_text().split()[:2])
-    args = shlex.join([key.split()[1], instance])
+    args = shlex.join([key.split()[1], instance, controller_address(spec)])
     command = (probe + " && tar --no-same-owner --no-overwrite-dir -xf - -C / && "
                "systemd-run --on-active=3s /bin/bash /root/ai-launch " + args)
     with open(spec["installer"], "rb") as stream:
