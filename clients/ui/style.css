@@ -160,3 +160,6 @@ article .worker-file{font: .92em/1.5 monospace;background:#101217;border-radius:
 #stopSpeech,#sendSpeech{width:42px;height:42px;padding:0;border-radius:13px;font-size:22px}
 #stopSpeech{color:#ff7373}
 #composer.recording :is(#dictate,#turnActions,#send){display:none}
+
+#replyStatus{display:flex;gap:8px;padding:0 5%;width:min(100%,910px);margin-inline:auto}
+#replyStatus button{flex:1;padding:8px;font-size:14px}

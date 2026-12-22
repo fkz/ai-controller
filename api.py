@@ -47,7 +47,7 @@ turn = threading.local()
 def operation(pid, action, cid):
     # The first chat acquires the VM lock, the last one releases it.
     lock = locks.setdefault(pid, threading.Lock())
-    shared = action in ("chat", "chats", "read")
+    shared = action in ("chat", "chats", "read", "later")
     key = (pid, cid)
     with admission:
         if action == "chat" and key in active:
@@ -752,6 +752,7 @@ def touch(pid, completed_chat=None):
     current["last_activity"] = time.time()
     if completed_chat:
         thread = current if completed_chat == "main" else current["chats"][completed_chat]
+        thread.pop("savedForLater", None)
         thread["completedAt"] = current["last_activity"]
     current.pop("idle_error", None)
     save(current, current["status"])
@@ -843,8 +844,9 @@ def public(p):
         chat_info.update(auth=auth, agent=AGENTS[auth], models=thread.get("models", []),
                          efforts=thread.get("efforts", {}))
         chat_info["completedAt"] = thread.get("completedAt")
+        chat_info["savedForLater"] = thread.get("savedForLater", False)
         chat_info["readThrough"] = thread.get("readThrough")
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough")} | {
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater")} | {
         "chats": chats,
         "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
@@ -873,7 +875,7 @@ class Handler(BaseHTTPRequestHandler):
                 action = parts[-1] if len(parts) in (2, 3) else "projects"
                 if action not in {
                     "projects", "account", "models", "history", "usage", "files",
-                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read",
+                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later",
                 }:
                     action = "unknown"
                 print(
@@ -1000,7 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True})
             with operation(pid, action, cid):
                 p = projects()[pid]
-                if action == "read":
+                if action in ("read", "later"):
                     with writer(pid):
                         p = projects()[pid]
                         thread = p if cid == "main" else p.get("chats", {}).get(cid)
@@ -1009,7 +1011,13 @@ class Handler(BaseHTTPRequestHandler):
                         stamp = thread.get("completedAt")
                         if not stamp or body.get("completedAt") != stamp:
                             return self.reply(409, {"error": "Chat wurde aktualisiert"})
-                        thread["readThrough"] = stamp
+                        if action == "read":
+                            thread["readThrough"] = stamp
+                            thread.pop("savedForLater", None)
+                        elif isinstance(body.get("savedForLater"), bool):
+                            thread["savedForLater"] = body["savedForLater"]
+                        else:
+                            return self.reply(400, {"error": "Invalid savedForLater"})
                         save(p, p["status"])
                     return self.reply(200, {"ok": True})
                 if action == "chats":

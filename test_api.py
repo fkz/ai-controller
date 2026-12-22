@@ -235,11 +235,24 @@ class Lifecycle(unittest.TestCase):
         main, second = self.call()[0]["chats"]
         self.assertIsNone(main["readThrough"])
         body = dict(chatId=cid, completedAt=second["completedAt"])
+        later = dict(body, savedForLater=True)
+        self.call(path + "/later", later)
+        main, second = self.call()[0]["chats"]
+        self.assertFalse(main["savedForLater"])
+        self.assertTrue(second["savedForLater"])
+        self.assertIsNone(second["readThrough"])
+        self.call(path + "/later", dict(body, savedForLater=False))
+        self.assertFalse(self.call()[0]["chats"][1]["savedForLater"])
+        self.call(path + "/later", later)
         self.call(path + "/read", body)
+        self.assertFalse(self.call()[0]["chats"][1]["savedForLater"])
         main, second = self.call()[0]["chats"]
         self.assertIsNone(main["readThrough"])
         self.assertEqual(second["readThrough"], body["completedAt"])
+        self.call(path + "/later", later)
         api.touch(pid, cid)
+        self.call(path + "/later", later, 409)
+        self.assertFalse(self.call()[0]["chats"][1]["savedForLater"])
         self.call(path + "/read", body, 409)
         second = self.call()[0]["chats"][1]
         self.assertNotEqual(second["readThrough"], second["completedAt"])

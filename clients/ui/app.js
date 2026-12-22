@@ -304,24 +304,31 @@ function renderQuestion(p){
 }
 
 let byStatus=false
-$('markRead').onclick=async()=>{
-  const chat=selectedChat(), button=$('markRead')
+$('markRead').onclick=()=>setReplyStatus('read')
+$('saveLater').onclick=()=>setReplyStatus('later')
+async function setReplyStatus(action){
+  const chat=selectedChat()
   if(!chat?.completedAt)return
-  button.disabled=true
+  const body={chatId:chat.id,completedAt:chat.completedAt}
+  if(action==='later')body.savedForLater=!chat.savedForLater
+  $('markRead').disabled=$('saveLater').disabled=true
   try{
-    await request('/'+current+'/read',{chatId:chat.id,completedAt:chat.completedAt})
+    await request('/'+current+'/'+action,body)
     error=''
   }catch(e){error=e.message;render()}
-  finally{button.disabled=false;refreshList()}
+  finally{
+    await refreshList()
+    $('markRead').disabled=$('saveLater').disabled=false
+  }
 }
 function isUnread(c){
   return !!c?.completedAt&&c.readThrough!==c.completedAt
 }
 function chatRow(p,c){
   const progress=c.progress, active=progress||actions.has(p.id+'/'+c.id)
-  const unread=!active&&isUnread(c)
-  const rank=progress?.question||unread?0:active?1:2
-  const label=progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:''
+  const unread=!active&&!c.savedForLater&&isUnread(c)
+  const rank=progress?.question||unread?0:active?1:c.savedForLater?2:3
+  const label=progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:c.savedForLater?'Für später':''
   return {p,c,rank,label}
 }
 function compareChats(a,b){
@@ -360,7 +367,7 @@ function renderTree(){
   summary.replaceChildren()
   if(byStatus){
     const rows=groups.flat().sort(compareChats)
-    const sections=['Aufmerksamkeit','Aktiv','Weitere'].map((title,rank)=>{
+    const sections=['Aufmerksamkeit','Aktiv','Für später','Weitere'].map((title,rank)=>{
       const matches=rows.filter(row=>row.rank===rank)
       const counts=new Map()
       for(const {p} of matches)counts.set(p,(counts.get(p)||0)+1)
@@ -430,7 +437,9 @@ function render(){
     if($(id).parentNode!==anchor.parentNode)anchor.before($(id))
   }
   renderTree()
-  $('markRead').hidden=files||usage||!isUnread(chat)||!!progress||actions.has(draftKey())
+  $('replyStatus').hidden=files||usage||!chat?.completedAt||!!progress||actions.has(draftKey())
+  $('markRead').hidden=!isUnread(chat)&&!chat?.savedForLater
+  $('saveLater').textContent=chat?.savedForLater?'Vormerkung aufheben':'Für später vormerken'
   $('editChat').hidden=!chat||files||usage
   $('title').textContent=p&&!files&&!usage&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p

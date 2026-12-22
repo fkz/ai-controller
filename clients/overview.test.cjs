@@ -8,12 +8,17 @@ test('questions and unread results lead active and idle chats',()=>{
     source.slice(source.indexOf('function isUnread'),source.indexOf('function chatButton'))+
     'chatRow',{actions:new Map(),steps:{sending:'sending'}})
   const p={id:'one'}, c={id:'main',completedAt:1}
-  assert.equal(chatRow(p,{id:'empty'}).rank,2)
+  assert.equal(chatRow(p,{id:'empty'}).rank,3)
   assert.equal(chatRow(p,{...c,progress:{}}).rank,1)
   assert.equal(chatRow(p,{...c,progress:{question:{}}}).rank,0)
   assert.equal(chatRow(p,c).label,'Ungelesen')
+  const later={...c,savedForLater:true}
+  assert.equal(chatRow(p,later).rank,2)
+  assert.equal(chatRow(p,later).label,'Für später')
+  assert.equal(chatRow(p,{...later,progress:{}}).rank,1)
+  assert.equal(chatRow(p,{...later,progress:{question:{}}}).rank,0)
   c.readThrough=1
-  assert.equal(chatRow(p,c).rank,2)
+  assert.equal(chatRow(p,c).rank,3)
   assert.equal(chatRow(p,{...c,completedAt:2}).rank,0)
 })
 
