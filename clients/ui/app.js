@@ -455,6 +455,9 @@ function render(){
   const task=actions.get(draftKey())||actions.get(current)
   const busy=!!(progress||task||(p.exclusive??p.busy))
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
+  $('turnActions').hidden=!progress?.controllable||progress.interrupt==='stop'
+  $('waiting').textContent=(progress?.queued||[]).map((text,i)=>(i+1)+'. '+text).join('\n')
+  $('send').hidden=!$('turnActions').hidden
   $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   renderModels({...p,...(chatId()==='main'?{}:chat)},busy)
@@ -947,9 +950,26 @@ async function action(method,body={}){
   }finally{actions.delete(actionKey);render();refresh()}
 }
 $('toggle').onclick=()=>action(project().status==='off'?'start':'stop')
+for(const method of ['steer','queue','interrupt']){
+  $(method).onclick=async()=>{
+    const key=draftKey(), input=$('prompt'), original=input.value
+    const prompt=method==='interrupt'?'':original.trim()
+    if(!prompt&&method!=='interrupt')return input.focus()
+    const button=$(method)
+    button.disabled=true
+    error=''
+    try{
+      await request('/'+current+'/'+method,{chatId:chatId(),prompt})
+      if(prompt&&drafts.get(key)===original)drafts.delete(key)
+      if(prompt&&key===draftKey()&&input.value===original)input.value=''
+    }catch(e){if(key===draftKey())error=e.message}
+    finally{button.disabled=false;render();refresh()}
+  }
+}
 $('composer').onsubmit=async e=>{
   e.preventDefault()
   const prompt=$('prompt').value.trim()
+  if(prompt&&!$('turnActions').hidden)return $('queue').click()
   if(prompt&&!$('send').disabled){
     const auth=selectedChat()?.auth||project().auth
     if(auth==='google'){

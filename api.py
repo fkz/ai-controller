@@ -353,7 +353,10 @@ def wait_for_answer(pid, cid, form, seconds):
         questions[pid, cid] = form, ready, result
         active[pid, cid]["question"] = form
     try:
-        ready.wait(seconds)
+        deadline = time.monotonic() + seconds
+        while not ready.wait(min(.2, max(0, deadline - time.monotonic()))):
+            if time.monotonic() >= deadline or active[pid, cid].get("interrupt"):
+                break
     finally:
         with question_lock:
             questions.pop((pid, cid), None)
@@ -495,10 +498,22 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
 
     threading.Thread(target=receive, daemon=True).start()
 
+    state = active.get((pid, chat_id), {})
+
     def rpc(i, method, params):
         send(dict(id=i, method=method, params=params))
         nonlocal progress
-        while (msg := incoming.get()) is not None:
+        cancelled = False
+        while True:
+            if method == "session/prompt" and state.get("interrupt") and not cancelled:
+                send(dict(method="session/cancel", params=dict(sessionId=thread["session"])))
+                cancelled = True
+            try:
+                msg = incoming.get(timeout=.2)
+            except queue.Empty:
+                continue
+            if msg is None:
+                break
             progress = time.monotonic()
             if "method" in msg:
                 if "id" in msg:
@@ -631,22 +646,39 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             thread["activeMode"] = configure_mode(initial_session, thread["session"], mode, rpc)
             thread["permissionMode"] = mode
         persist()
-        phase(p, "working")
-        record(dict(role="user", text=prompt, model=thread["model"], effort=thread["sessionEffort"], requestId=request_id))
-        result = rpc(
-            3,
-            "session/prompt",
-            dict(sessionId=thread["session"], prompt=[dict(type="text", text=prompt)]),
-        )
-        record(result)
-        turn_id = 10
-        while followups and result.get("stopReason") == "end_turn":
-            text = "\n".join(followups)
-            followups.clear()
+        turn_id = 3
+        text = prompt
+        user_message = True
+        state.update(controllable=True, queued=[], steering=[])
+        while True:
+            phase(p, "working")
+            if user_message:
+                record(dict(role="user", text=text, model=thread["model"],
+                            effort=thread["sessionEffort"], requestId=request_id))
             result = rpc(turn_id, "session/prompt", dict(
                 sessionId=thread["session"], prompt=[dict(type="text", text=text)]))
             record(result)
-            turn_id += 1
+            turn_id = max(10, turn_id + 1)
+            request_id = None
+            user_message = True
+            with admission:
+                interrupt = state.pop("interrupt", None)
+                if interrupt == "stop":
+                    state["controllable"] = False
+                    break
+                if state["steering"]:
+                    text = "\n".join(state["steering"])
+                    state["steering"] = []
+                    followups.clear()
+                elif followups and result.get("stopReason") == "end_turn":
+                    text = "\n".join(followups)
+                    followups.clear()
+                    user_message = False
+                elif state["queued"]:
+                    text, *state["queued"] = state["queued"]
+                else:
+                    state["controllable"] = False
+                    break
         if answer and result.get("stopReason") == "end_turn":
             try:
                 name = suggest_name(send, incoming, prompt, "".join(answer))
@@ -901,6 +933,21 @@ class Handler(BaseHTTPRequestHandler):
             cid = body.get("chatId", "main")
             if not isinstance(cid, str):
                 return self.reply(400, {"error": "Invalid chat"})
+            if action in ("steer", "queue", "interrupt"):
+                text = body.get("prompt")
+                if action != "interrupt" and (not isinstance(text, str) or not text.strip()):
+                    return self.reply(400, {"error": "Missing prompt"})
+                with admission:
+                    state = active.get((pid, cid), {})
+                    if not state.get("controllable") or state.get("interrupt") == "stop":
+                        raise Conflict("Kein laufender Auftrag")
+                    if action == "interrupt":
+                        state.update(interrupt="stop", queued=[], steering=[])
+                    elif action == "steer":
+                        state.update(interrupt="steer", steering=state["steering"] + [text])
+                    else:
+                        state["queued"] = state["queued"] + [text]
+                return self.reply(200, {"ok": True})
             with operation(pid, action, cid):
                 p = projects()[pid]
                 if action == "chats":

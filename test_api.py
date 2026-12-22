@@ -317,7 +317,11 @@ class Lifecycle(unittest.TestCase):
     def test_late_async_question(self):
         self.check_question(True)
 
-    def check_question(self, asynchronous):
+    def test_turn_controls(self):
+        self.check_question(False, "steer")
+        self.check_question(False, "interrupt")
+
+    def check_question(self, asynchronous, control=None):
         pid = self.call("", {"name": "demo"}, 201)["id"]
         path = "/" + pid
         cid = self.call(path + "/chats", {"name": "Second"}, 201)["id"]
@@ -334,6 +338,8 @@ class Lifecycle(unittest.TestCase):
         if asynchronous:
             params["_meta"] = {"codex": {"delivery": "async"}}
             rows.append(dict(id=10, result=dict(stopReason="end_turn")))
+        if control == "steer":
+            rows.extend(dict(id=i, result=dict(stopReason="end_turn")) for i in (10, 11, 12))
         rows.insert(4, dict(id=45, method="elicitation/create", params=params))
         proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
         from concurrent.futures import ThreadPoolExecutor
@@ -342,11 +348,25 @@ class Lifecycle(unittest.TestCase):
                 patch.object(worker, "connect", return_value=proc), ThreadPoolExecutor() as pool:
             future = pool.submit(self.call, path + "/chat", dict(prompt="ask", chatId=cid, supportsQuestions=True))
             for _ in range(100):
-                q = (self.call("")[0]["progress"] or {}).get("question")
+                project = next(item for item in self.call("") if item["id"] == pid)
+                q = (project["progress"] or {}).get("question")
                 if q:
                     break
                 time.sleep(.01)
             self.assertEqual(q["chatId"], cid)
+            if control:
+                self.call(path + "/queue", dict(prompt="wrong chat"), 409)
+                for text in ("first", "second"):
+                    self.call(path + "/queue", dict(chatId=cid, prompt=text))
+                self.call(path + "/" + control, dict(chatId=cid, prompt="now"))
+                future.result(timeout=3)
+                calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
+                self.assertIn("session/cancel", [c.get("method") for c in calls])
+                prompts = [c["params"]["prompt"][0]["text"] for c in calls
+                           if c.get("method") == "session/prompt"]
+                self.assertEqual(prompts, ["ask", "now", "first", "second"]
+                                 if control == "steer" else ["ask"])
+                return
             reply = dict(chatId=cid, id=q["id"], action="accept",
                          content={"lang": "None of the above", "lang_note": "Rust"})
             self.call(path + "/answer", dict(reply, chatId="main"), 409)

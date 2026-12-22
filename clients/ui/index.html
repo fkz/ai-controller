@@ -25,6 +25,10 @@
 <form id="questionForm" hidden aria-label="Rückfrage"></form>
 <form id="composer" hidden>
 <div id="progress" hidden><span id="step" role="status"></span><time id="elapsed"></time></div>
+<div id="turnActions" hidden><div id="waiting"></div>
+<button type="button" id="steer" title="Antwort unterbrechen und mit neuer Anweisung fortfahren">Steer</button>
+<button type="button" id="queue">Queue message</button>
+<button type="button" id="interrupt" title="Auftrag stoppen und Warteschlange leeren">Stop</button></div>
 <div class="box"><textarea id="prompt" rows="2" placeholder="Aufgabe eingeben …" aria-label="Nachricht"></textarea><button class="primary" id="send" aria-label="Senden">↑</button></div><div class="options"><select id="model" aria-label="Modell"></select><select id="effort" aria-label="Denkstufe" title="Denkstufe"></select><select id="permissionMode" hidden aria-label="Freigaben für diesen Chat" title="Freigaben für diesen Chat"><option value="auto">Auto</option><option value="accept-edits">Änderungen erlauben</option><option value="default">Nachfragen</option></select><div id="hint"></div></div></form>
 </main>
 <dialog id="connection" aria-labelledby="settingsTitle">
