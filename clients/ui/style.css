@@ -161,13 +161,23 @@ article .worker-file{font: .92em/1.5 monospace;background:#101217;border-radius:
 #stopSpeech{color:#ff7373}
 #composer.recording :is(#dictate,#turnActions,#send){display:none}
 
-#replyStatus{display:flex;gap:8px;padding:0 5%;width:min(100%,910px);margin-inline:auto}
+#replyStatus{display:flex;gap:8px;padding:0 5% 12px;width:min(100%,910px);margin-inline:auto}
 #replyStatus button{flex:1;padding:8px;font-size:14px}
 
 #chatSearch{width:100%;margin:0;min-width:0;font-size:14px}
 #archiveFilter{display:flex;align-items:center;gap:6px;margin:0;font-size:14px;cursor:pointer}
 #showArchived{margin:0;width:auto}
 #replyStatus button{min-width:0;overflow-wrap:anywhere}
-#archiveChat{order:1}
+#chatActions{display:contents}
+#chatActions svg{width:19px;height:19px;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+#replyStatus svg,header #chatActions span{display:none}
+header #chatActions button,header #editChat{padding:0;width:36px;height:36px;flex:none}
+@media(max-width:520px){
+  header{gap:4px;padding-inline:6px;flex-wrap:wrap}
+  header h2{min-width:60px}
+  header #toggle{padding-inline:6px}
+  #replyStatus{padding-inline:10px;gap:5px}
+  #replyStatus button{padding:6px 3px;font-size:13px}
+}
 aside{overflow:auto}
 nav{min-height:110px}

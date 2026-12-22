@@ -24,11 +24,6 @@
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
 <div id="loading" hidden role="status"><progress aria-label="Ansicht wird geladen"></progress><span id="loadingText"></span><time id="loadingElapsed"></time></div>
 <div id="feed"></div>
-<div id="replyStatus" hidden>
-<button id="markRead">✓ Als gelesen markieren</button>
-<button id="archiveChat">Archivieren</button>
-<button id="saveLater">Für später vormerken</button>
-</div>
 <form id="questionForm" hidden aria-label="Rückfrage"></form>
 <form id="composer" hidden>
 <div id="progress" hidden><span id="step" role="status"></span><time id="elapsed"></time></div>
@@ -41,6 +36,13 @@
 </div>
 <button hidden type="button" id="stopSpeech" aria-label="Aufnahme stoppen und Text übernehmen">■</button><button hidden class="primary" type="button" id="sendSpeech" aria-label="Transkribieren und senden">↑</button><button hidden type="button" id="dictate" aria-label="Spracheingabe" title="Spracheingabe"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M9 22h6"/></svg></button>
 <button class="primary" id="send" aria-label="Senden">↑</button></div><div class="options"><select id="model" aria-label="Modell"></select><select id="effort" aria-label="Denkstufe" title="Denkstufe"></select><select id="permissionMode" hidden aria-label="Freigaben für diesen Chat" title="Freigaben für diesen Chat"><option value="auto">Auto</option><option value="accept-edits">Änderungen erlauben</option><option value="default">Nachfragen</option></select><div id="hint"></div></div></form>
+<div id="replyStatus" hidden>
+<button id="markRead">✓ Als gelesen markieren</button>
+<div id="chatActions">
+<button id="saveLater"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v17l-7-5-7 5Z"/></svg><span>Für später vormerken</span></button>
+<button id="archiveChat"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h18v5H3zM5 8v13h14V8"/><path id="archiveArrow" d="M12 11v7m-3-3 3 3 3-3"/></svg><span>Archivieren</span></button>
+</div>
+</div>
 </main>
 <dialog id="connection" aria-labelledby="settingsTitle">
 <div id="connectionBrand" class="brand"><b class="logo">›_</b> AI Controller</div>

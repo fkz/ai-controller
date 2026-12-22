@@ -463,6 +463,27 @@ function updateTurnActions(){
 }
 $('prompt').oninput=updateTurnActions
 
+function renderChatActions(chat,hidden){
+  const bar=$('replyStatus'), buttons=$('chatActions')
+  const below=!hidden&&(isUnread(chat)||chat.savedForLater)
+  bar.hidden=!below
+  buttons.hidden=hidden
+  if(hidden)return
+  if(below&&buttons.parentNode!==bar)bar.append(buttons)
+  if(!below&&buttons.parentNode===bar)$('editChat').after(buttons)
+  $('saveLater').hidden=!chat.completedAt
+  $('saveLater').setAttribute('aria-pressed',String(!!chat.savedForLater))
+  $('archiveArrow').setAttribute('transform',chat.archived?'rotate(180 12 14.5)':'rotate(0)')
+  for(const [button,label] of [
+    [$('saveLater'),chat.savedForLater?'Vormerkung aufheben':'Für später vormerken'],
+    [$('archiveChat'),chat.archived?'Wiederherstellen':'Archivieren']
+  ]){
+    button.title=label
+    button.setAttribute('aria-label',label)
+    button.querySelector('span').textContent=label
+  }
+}
+
 function render(){
   const p=project(), chat=selectedChat(), progress=chat?.progress
   document.body.classList.toggle('overview',!p)
@@ -471,11 +492,7 @@ function render(){
     if($(id).parentNode!==anchor.parentNode)anchor.before($(id))
   }
   renderTree()
-  $('replyStatus').hidden=files||usage||!chat||!!progress||actions.has(draftKey())
-  $('archiveChat').textContent=chat?.archived?'Wiederherstellen':'Archivieren'
-  $('saveLater').hidden=!chat?.completedAt
-  $('markRead').hidden=!isUnread(chat)&&!chat?.savedForLater
-  $('saveLater').textContent=chat?.savedForLater?'Vormerkung aufheben':'Für später vormerken'
+  renderChatActions(chat,files||usage||!chat||!!progress||actions.has(draftKey()))
   $('editChat').hidden=!chat||files||usage
   $('title').textContent=p&&!files&&!usage&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p

@@ -75,3 +75,31 @@ test('search filters chat and project names and respects archive visibility',()=
   assert.equal(visible(projects,'reise',true)[0].chats.length,1)
   assert.equal(visible(projects,'',true)[0].chats.length,2)
 })
+
+test('chat actions follow the read button or move next to edit',()=>{
+  const header={}
+  const bar={append(node){node.parentNode=this}}
+  const buttons={parentNode:bar}
+  const control=()=>({setAttribute(){},querySelector(){return {}}})
+  const nodes={replyStatus:bar,chatActions:buttons,saveLater:control(),archiveChat:control(),
+    archiveArrow:control(),editChat:{after(node){node.parentNode=header}}}
+  const render=vm.runInNewContext(
+    source.slice(source.indexOf('function isUnread'),source.indexOf('function chatRow'))+
+    source.slice(source.indexOf('function renderChatActions'),source.indexOf('function render(){'))+
+    'renderChatActions',{$:id=>nodes[id]})
+  render({completedAt:1,readThrough:1},false)
+  assert.equal(bar.hidden,true)
+  assert.equal(buttons.parentNode,header)
+  render({completedAt:2,readThrough:1},false)
+  assert.equal(bar.hidden,false)
+  assert.equal(buttons.parentNode,bar)
+  render({completedAt:2,savedForLater:true},false)
+  assert.equal(nodes.saveLater.title,'Vormerkung aufheben')
+  assert.equal(buttons.parentNode,bar)
+  render({archived:true},false)
+  assert.equal(buttons.parentNode,header)
+  assert.equal(nodes.archiveChat.title,'Wiederherstellen')
+  assert.equal(nodes.saveLater.hidden,true)
+  render(null,true)
+  assert.ok(buttons.hidden&&bar.hidden)
+})
