@@ -810,3 +810,237 @@ class DictationTests(unittest.TestCase):
         for value in (None, "", "!!!", "AA=="):
             with self.assertRaises(ValueError):
                 api.transcribe(value)
+
+
+class LimitsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for key, value in dict(
+            STATE=Path(tmp.name), SSH_KEY=Path(tmp.name) / "worker"
+        ).items():
+            self.enterContext(patch.object(worker, key, value))
+        self.enterContext(patch.object(storage, "BOX", "test@host"))
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        server = api.ThreadingHTTPServer(("127.0.0.1", 0), api.Handler)
+        self.url = "http://127.0.0.1:%s/projects" % server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def call(self, path="", body=None, code=200, token=None):
+        req = urllib.request.Request(
+            self.url + path,
+            json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": "Bearer " + (token or api.token)},
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as e:
+            resp = e
+        with resp:
+            obj = json.load(resp)
+            self.assertEqual(resp.code, code, obj)
+            return obj
+
+    def test_parse_codex_limits(self):
+        parsed = account.parse_limits(
+            {
+                "rateLimits": {
+                    "limitId": "codex",
+                    "planType": "plus",
+                    "primary": {
+                        "usedPercent": 42,
+                        "windowDurationMins": 300,
+                        "resetsAt": 1766402000,
+                    },
+                    "secondary": {
+                        "usedPercent": 15,
+                        "windowDurationMins": 10080,
+                        "resetsAt": 1766900000,
+                    },
+                },
+                "rateLimitsByLimitId": {
+                    "codex": {
+                        "limitId": "codex",
+                        "planType": "plus",
+                        "primary": {
+                            "usedPercent": 42,
+                            "windowDurationMins": 300,
+                            "resetsAt": 1766402000,
+                        },
+                        "secondary": {
+                            "usedPercent": 15,
+                            "windowDurationMins": 10080,
+                            "resetsAt": 1766900000,
+                        },
+                    },
+                    "codex_spark": {
+                        "limitId": "codex_spark",
+                        "limitName": "Spark",
+                        "primary": {
+                            "usedPercent": 5,
+                            "windowDurationMins": 300,
+                            "resetsAt": 1766403000,
+                        },
+                    },
+                },
+            }
+        )
+        self.assertEqual(parsed["state"], "connected")
+        self.assertEqual(parsed["plan"], "Plus")
+        self.assertEqual([g["name"] for g in parsed["groups"]], ["Codex", "Spark"])
+        self.assertEqual(
+            [(w["label"], w["usedPercent"], w["resetsAt"]) for w in parsed["groups"][0]["windows"]],
+            [
+                ("5-Stunden-Fenster", 42, 1766402000),
+                ("Wochenfenster", 15, 1766900000),
+            ],
+        )
+
+    def test_parse_antigravity_limits(self):
+        parsed = agy_login.parse_limits(
+            {
+                "status": "success",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "description": "Personal plan",
+                        "groups": [
+                            {
+                                "name": "Gemini",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-5h",
+                                        "name": "5-hour",
+                                        "window": "5 hours",
+                                        "remaining_fraction": 0.72,
+                                        "reset_time": "2026-12-22T12:00:00Z",
+                                    },
+                                    {
+                                        "id": "gemini-weekly",
+                                        "name": "Weekly",
+                                        "window": "7 days",
+                                        "remaining_fraction": 0.0,
+                                        "reset_time": "2026-12-25T00:00:00Z",
+                                    },
+                                    {
+                                        "id": "unused",
+                                        "name": "Bonus",
+                                        "window": "5 hours",
+                                        "remaining_fraction": 1.0,
+                                        "reset_time": "1970-01-01T00:00:00Z",
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                },
+            }
+        )
+        self.assertEqual(parsed["state"], "connected")
+        self.assertEqual(parsed["description"], "Personal plan")
+        windows = parsed["groups"][0]["windows"]
+        self.assertEqual(windows[0]["label"], "5-Stunden-Fenster")
+        self.assertEqual(windows[0]["usedPercent"], 28)
+        self.assertGreater(windows[0]["resetsAt"], 0)
+        self.assertEqual(windows[1]["label"], "Wochenfenster")
+        self.assertEqual(windows[1]["usedPercent"], 100)
+        self.assertEqual(windows[2]["label"], "Bonus · 5-Stunden-Fenster")
+        self.assertEqual(windows[2]["usedPercent"], 0)
+        self.assertIsNone(windows[2]["resetsAt"])
+
+    def test_limits_endpoint_caching_and_refresh(self):
+        self.call("/limits", token="wrong", code=401)
+        # Disconnected accounts require no subprocesses.
+        initial = self.call("/limits")
+        self.assertEqual(initial["chatgpt"]["state"], "disconnected")
+        self.assertEqual(initial["antigravity"]["state"], "disconnected")
+
+        codex_reply = {
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "pro",
+                "primary": {"usedPercent": 30, "windowDurationMins": 300, "resetsAt": 1766402000},
+                "secondary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": 1766900000},
+            }
+        }
+        agy_stdout = json.dumps(
+            {
+                "status": "success",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini",
+                                "buckets": [
+                                    {
+                                        "name": "5-hour",
+                                        "remaining_fraction": 0.65,
+                                        "reset_time": "2026-12-22T12:00:00Z",
+                                    },
+                                    {
+                                        "name": "Weekly",
+                                        "remaining_fraction": 0.9,
+                                        "reset_time": "2026-12-25T00:00:00Z",
+                                    },
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+        account.home().mkdir()
+        (account.home() / "auth.json").write_text(
+            json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok", "account_id": "acc"}})
+        )
+        token_file = agy_login.credentials()[0]
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text("oauth")
+        api.invalidate_limits()
+
+        with patch.object(account, "server"), patch.object(
+            account, "rpc", return_value=codex_reply
+        ) as codex_rpc, patch.object(
+            agy_login.subprocess,
+            "run",
+            return_value=Mock(returncode=0, stdout=agy_stdout, stderr=""),
+        ) as agy_run:
+            first = self.call("/limits")
+            second = self.call("/limits")
+            self.assertEqual(codex_rpc.call_count, 1)
+            self.assertEqual(agy_run.call_count, 1)
+            self.assertEqual(first, second)
+            self.assertEqual(first["chatgpt"]["groups"][0]["windows"][0]["usedPercent"], 30)
+            self.assertEqual(first["antigravity"]["groups"][0]["windows"][0]["usedPercent"], 35)
+            self.assertEqual(first["antigravity"]["groups"][0]["windows"][1]["usedPercent"], 10)
+            self.call("/limits?refresh=1")
+            self.assertEqual(codex_rpc.call_count, 2)
+            self.assertEqual(agy_run.call_count, 2)
+
+    def test_limits_errors_do_not_leak_or_cache(self):
+        account.home().mkdir()
+        (account.home() / "auth.json").write_text(
+            json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "secret-tok", "account_id": "acc"}})
+        )
+        token_file = agy_login.credentials()[0]
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text("secret-oauth")
+        api.invalidate_limits()
+
+        with patch.object(account, "server", side_effect=RuntimeError("secret-tok leaked")), patch.object(
+            agy_login.subprocess,
+            "run",
+            return_value=Mock(returncode=1, stdout="", stderr="secret-oauth leaked"),
+        ) as agy_run:
+            res = self.call("/limits")
+            self.assertEqual(res["chatgpt"]["state"], "error")
+            self.assertEqual(res["antigravity"]["state"], "error")
+            self.assertNotIn("secret", json.dumps(res))
+            # Errors are not cached; next call retries.
+            self.call("/limits")
+            self.assertEqual(agy_run.call_count, 2)

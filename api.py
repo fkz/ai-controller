@@ -1,6 +1,7 @@
 """Single-controller service. Run from a persistent, private working directory."""
 
 import base64
+import concurrent.futures
 import http.client
 import io
 import wave
@@ -41,6 +42,38 @@ writers = {}
 boot_locks = {}
 leases = {}
 turn = threading.local()
+LIMITS_TTL = 60
+limits_lock = threading.Lock()
+limits_cache = None
+
+
+def invalidate_limits():
+    global limits_cache
+    limits_cache = None
+
+
+def read_limits(refresh=False):
+    global limits_cache
+    with limits_lock:
+        cached = limits_cache
+        if not refresh and cached and time.monotonic() - cached[0] < LIMITS_TTL:
+            return cached[1]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            chatgpt = pool.submit(account.limits)
+            antigravity = pool.submit(agy_login.limits)
+            payload = dict(
+                fetchedAt=int(time.time()),
+                chatgpt=chatgpt.result(),
+                antigravity=antigravity.result(),
+            )
+        if (
+            payload["chatgpt"].get("state") != "error"
+            and payload["antigravity"].get("state") != "error"
+        ):
+            limits_cache = (time.monotonic(), payload)
+        else:
+            limits_cache = None
+        return payload
 
 
 @contextlib.contextmanager
@@ -94,6 +127,7 @@ REPLY_FILTER = """
 
 def init():
     global db, token, lock_file
+    invalidate_limits()
     os.umask(0o077)
     worker.STATE.mkdir(exist_ok=True)
     lock_file = (worker.STATE / "controller.lock").open("a")
@@ -875,7 +909,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Log only known endpoint names, never IDs, query strings or bodies.
                 action = parts[-1] if len(parts) in (2, 3) else "projects"
                 if action not in {
-                    "projects", "account", "models", "history", "usage", "files",
+                    "projects", "account", "google", "limits", "models", "history", "usage", "files",
                     "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive",
                 }:
                     action = "unknown"
@@ -927,6 +961,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     return self.reply(400, {"error": "Ungültige Audiodaten"})
                 return self.reply(200, result)
+            if not post and parts == ["projects", "limits"]:
+                refresh = urllib.parse.parse_qs(url.query).get("refresh", [""])[0] in ("1", "true")
+                return self.reply(200, read_limits(refresh=refresh))
             if not post and parts == ["projects", "model-options"]:
                 return self.reply(200, account.models(details=True))
             if not post and parts == ["projects", "models"]:
@@ -936,15 +973,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, agy_login.status())
                 if body.get("action") == "logout" and active:
                     raise Conflict("Bitte laufende Aufträge abwarten.")
+                invalidate_limits()
                 return self.reply(200, agy_login.manage(body.get("action"), body.get("code")))
             if parts == ["projects", "account"]:
                 if not post:
                     return self.reply(200, {**account.status(), "serverVersion": VERSION})
                 if body.get("action") == "login":
+                    invalidate_limits()
                     return self.reply(200, account.login())
                 if body.get("action") == "logout":
                     if any(lock.locked() for lock in list(locks.values())):
                         raise Conflict("Project busy")
+                    invalidate_limits()
                     return self.reply(200, account.logout())
                 return self.reply(400, {"error": "Unknown action"})
             if parts == ["projects"]:
@@ -1080,6 +1120,7 @@ class Handler(BaseHTTPRequestHandler):
                         result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode)
                         completed = cid
                     finally:
+                        invalidate_limits()
                         with writer(pid):
                             touch(pid, completed)
                 elif action in ("start", "stop"):

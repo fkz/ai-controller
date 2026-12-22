@@ -15,6 +15,7 @@
   <div id="summary" hidden></div>
   <nav id="list"></nav>
   <button id="updateNotice" hidden></button>
+  <button id="limits">◔ &nbsp; Kontingente</button>
   <button id="settings">⚙ &nbsp; Einstellungen</button>
 </aside>
 <main>
@@ -114,6 +115,12 @@
 <div id="chatError" role="alert"></div>
 <footer><button id="cancelChat" type="button">Abbrechen</button><button id="addChat" class="primary">Speichern</button></footer>
 </form></dialog>
+<dialog id="limitsDialog" aria-labelledby="limitsTitle">
+<h1 id="limitsTitle">Kontingente</h1>
+<p>Aktueller Verbrauch deiner verbundenen Abos (5-Stunden- und Wochenfenster).</p>
+<div id="limitsContent" role="status"></div>
+<footer><button id="refreshLimits" type="button">Aktualisieren</button><button id="closeLimits" class="primary" type="button">Schließen</button></footer>
+</dialog>
 <script src="markdown-it.min.js"></script>
 <script src="markdown.js"></script>
 <script src="dictation.js"></script>

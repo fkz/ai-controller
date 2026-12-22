@@ -101,7 +101,7 @@ function transport(input) {
 }
 async function request(path='',body=null,download='',credentials=config) {
   const route=path.split('?')[0].split('/').filter(Boolean)
-  const operation=(body?'POST ':'GET ')+({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien',account:'Kontostatus',models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download'}[route.at(-1)]||'Projekte')
+  const operation=(body?'POST ':'GET ')+({history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',account:'Kontostatus',models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download'}[route.at(-1)]||'Projekte')
   const entry={operation,time:Date.now(),started:performance.now()}
   if(!download)runningRequests.add(entry)
   let result='OK'
@@ -731,13 +731,16 @@ function show(data,p) {
       if($('prompt').value===entry.text){$('prompt').value='';updateTurnActions()}
     }
   }
-  const signature=JSON.stringify([key,files,usage,data,task?.requestId])
+  const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
+  const signature=JSON.stringify([key,files,usage,data,task?.requestId,limitsSnap])
   if(signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
   lastView=signature
+  if(usage)lastUsageData=data
   const nodes=[]
   if(usage) {
+    nodes.push(...limitsNodes(()=>loadLimits(true),true))
     const fmt=n=>n==null?'–':n.toLocaleString('de-DE')
     const row=(label,n)=>{
       const line=el('div','','file metric')
@@ -791,6 +794,7 @@ const viewKey=()=>current?current+'/'+tabName()+(tabName()==='history'&&chatId()
 function resetView(){
   lastView=''
   loadedView=''
+  lastUsageData=null
   viewFailed=false
   $('feed').replaceChildren()
   updateLoading()
@@ -851,6 +855,165 @@ function refresh(){
   refreshList()
   refreshAccount()
 }
+let limitsData=null, limitsError='', limitsLoading=false, limitsOrigin=null, limitsLoadedAt=0, limitsRequest=null, lastUsageData=null
+function formatReset(resetsAt,now=Date.now()){
+  if(!Number.isFinite(resetsAt)||resetsAt<=0)return ''
+  const diff=Math.round(resetsAt-now/1000)
+  const date=new Date(resetsAt*1000)
+  const clock=date.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})
+  if(diff<=0)return 'Reset in Kürze'
+  if(diff<3600){
+    const mins=Math.max(1,Math.round(diff/60))
+    return 'Reset in '+mins+' Min. ('+clock+')'
+  }
+  if(diff<86400){
+    const hrs=Math.floor(diff/3600)
+    let mins=Math.round((diff%3600)/60)
+    const rel=mins===60?(hrs+1)+' Std.':mins?hrs+' Std. '+mins+' Min.':hrs+' Std.'
+    return 'Reset in '+rel+' ('+clock+')'
+  }
+  const days=Math.round(diff/86400)
+  const dayStr=date.toLocaleDateString('de-DE',{weekday:'short',day:'2-digit',month:'2-digit'})
+  return 'Reset '+dayStr+', '+clock+' (in '+(days===1?'1 Tag':days+' Tagen')+')'
+}
+function providerCard(title,info,now=Date.now()){
+  const card=el('div','','quota-card')
+  const head=el('div','','quota-head')
+  head.append(el('strong',title))
+  if(info?.plan)head.append(el('span',info.plan,'quota-badge'))
+  card.append(head)
+  if(!info||info.state==='disconnected'){
+    card.append(el('p','Nicht angemeldet. Unter Einstellungen → Konten anmelden.','quota-note'))
+    return card
+  }
+  if(info.state==='pending'){
+    card.append(el('p','Anmeldung läuft …','quota-note'))
+    return card
+  }
+  if(info.state==='error'){
+    card.append(el('p',info.error||'Kontingent konnte nicht geladen werden.','quota-error'))
+    return card
+  }
+  if(info.description)card.append(el('p',info.description,'quota-note'))
+  const groups=info.groups||[]
+  const showGroupTitles=groups.length>1||(groups.length===1&&groups[0].name&&groups[0].name!=='Codex'&&groups[0].name!=='Antigravity')
+  for(const group of groups){
+    const box=el('div','','quota-group')
+    if(showGroupTitles&&group.name)box.append(el('div',group.name,'quota-group-title'))
+    if(group.description)box.append(el('p',group.description,'quota-note'))
+    for(const win of group.windows||[]){
+      const item=el('div','','quota-window')
+      const row=el('div','','quota-row')
+      row.append(el('span',win.label||'Kontingent'))
+      const pct=Number.isFinite(win.usedPercent)?Math.max(0,Math.min(100,Math.round(win.usedPercent))):null
+      const level=pct==null?'':pct>=90?'high':pct>=70?'warn':''
+      const value=win.disabled?'Deaktiviert':pct!=null?pct+' % verbraucht':win.remainingAmount!=null?win.remainingAmount.toLocaleString('de-DE')+' übrig':'–'
+      row.append(el('b',value,level))
+      item.append(row)
+      if(pct!=null&&!win.disabled){
+        const bar=el('div','','quota-bar')
+        const fill=el('div','','quota-fill'+(level?' '+level:''))
+        fill.style.width=pct+'%'
+        bar.append(fill)
+        item.append(bar)
+      }
+      const reset=formatReset(win.resetsAt,now)
+      if(reset)item.append(el('time',reset))
+      if(win.description)item.append(el('p',win.description,'quota-note'))
+      box.append(item)
+    }
+    card.append(box)
+  }
+  if(!groups.length&&!info.description)card.append(el('p','Keine Kontingentdaten verfügbar.','quota-note'))
+  return card
+}
+function limitsNodes(onRefresh,withHeading=false,now=Date.now()){
+  const currentData=limitsOrigin===config?limitsData:null
+  const currentError=limitsOrigin===config?limitsError:''
+  const section=el('div','','quota-section')
+  if(withHeading){
+    const header=el('div','','quota-header')
+    header.append(el('small','ABO-KONTINGENTE'))
+    const btn=el('button',limitsLoading?'Wird geladen …':'Aktualisieren')
+    btn.type='button'
+    btn.disabled=limitsLoading
+    btn.onclick=onRefresh
+    header.append(btn)
+    section.append(header)
+  }
+  if(currentError)section.append(el('p',currentError,'quota-error'))
+  if(!currentData){
+    if(limitsLoading)section.append(el('p','Kontingente werden geladen …','quota-note'))
+    else if(!currentError)section.append(el('p','Noch nicht geladen.','quota-note'))
+    return [section]
+  }
+  section.append(
+    providerCard('ChatGPT (Codex)',currentData.chatgpt,now),
+    providerCard('Antigravity (Google)',currentData.antigravity,now)
+  )
+  if(Number.isFinite(currentData.fetchedAt)){
+    section.append(el('time','Stand: '+new Date(currentData.fetchedAt*1000).toLocaleTimeString('de-DE')))
+  }
+  return [section]
+}
+function renderLimitsDialog(){
+  const dialog=$('limitsDialog')
+  if(!dialog)return
+  if($('refreshLimits')){
+    $('refreshLimits').disabled=limitsLoading
+    $('refreshLimits').textContent=limitsLoading?'Wird geladen …':'Aktualisieren'
+  }
+  if(dialog.open)$('limitsContent').replaceChildren(...limitsNodes(()=>loadLimits(true),false))
+}
+function resetLimitsCache(){
+  limitsLoadedAt=0
+  limitsData=null
+  limitsError=''
+}
+async function loadLimits(force=false){
+  if(!config)return
+  if(limitsOrigin!==config){
+    limitsOrigin=config
+    resetLimitsCache()
+    limitsRequest=null
+  }
+  if(limitsRequest&&!force)return
+  if(!force&&limitsData&&Date.now()-limitsLoadedAt<60000){
+    renderLimitsDialog()
+    return
+  }
+  const origin=config, task={}
+  limitsRequest=task
+  limitsLoading=true
+  limitsError=''
+  renderLimitsDialog()
+  if(usage&&current&&lastUsageData)show(lastUsageData,project())
+  try{
+    const data=await request('/limits'+(force?'?refresh=1':''))
+    if(config!==origin||limitsRequest!==task)return
+    limitsData=data
+    limitsLoadedAt=Date.now()
+    limitsError=''
+  }catch(e){
+    if(config!==origin||limitsRequest!==task)return
+    limitsError=e.message
+  }finally{
+    if(limitsRequest===task){
+      limitsRequest=null
+      limitsLoading=false
+      renderLimitsDialog()
+      if(usage&&current&&lastUsageData)show(lastUsageData,project())
+    }
+  }
+}
+$('limits').onclick=()=>{
+  if(!config)return
+  $('limitsDialog').showModal()
+  renderLimitsDialog()
+  loadLimits(false)
+}
+$('refreshLimits').onclick=()=>loadLimits(true)
+$('closeLimits').onclick=()=>$('limitsDialog').close()
 async function manageLogin(){
   const origin=config
   const logout=account.state==='connected'
@@ -862,6 +1025,7 @@ async function manageLogin(){
   $('accountProblem').hidden=true
   try{
     const info=await request('/account',{action:logout?'logout':'login'})
+    resetLimitsCache()
     if(config===origin){
       account=info
       if(!logout&&info.state==='pending')$('connection').close()
@@ -875,6 +1039,7 @@ function selectTab(tab){
   if(tab===tabName())return
   usage=tab==='usage';files=tab==='files'
   resetView();render();refreshView()
+  if(usage)loadLimits(false)
 }
 $('usageTab').onclick=()=>selectTab('usage')
 $('chatTab').onclick=()=>selectTab('history')
@@ -928,6 +1093,7 @@ async function googleAccount(action){
   $('googleAccount').disabled=true
   try{
     const info=await request('/google',action?{action,code:action==='confirm'?code:undefined}:null)
+    if(action)resetLimitsCache()
     if(origin!==config)return
     googleState=info.state
     googleUrl=info.url||''
@@ -1065,7 +1231,7 @@ async function action(method,body={}){
       if(saved)restored.set(key,{requestId:body.requestId,text:body.prompt})
     }
     if(key===draftKey())error=message
-  }finally{actions.delete(actionKey);render();refresh()}
+  }finally{if(body.prompt)limitsLoadedAt=0;actions.delete(actionKey);render();refresh()}
 }
 $('toggle').onclick=()=>action(project().status==='off'?'start':'stop')
 for(const method of ['steer','queue','interrupt']){
