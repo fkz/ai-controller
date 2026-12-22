@@ -9,6 +9,7 @@ import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.spec.GCMParameterSpec;
 import android.content.Intent;
+
 import android.net.Uri;
 import android.os.Bundle;
 import android.view.WindowInsets;
@@ -86,12 +87,44 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> { if (!isDestroyed()) ui.evaluateJavascript(script, null); });
     }
 
+    private int speechRequest;
+    private Scrib scrib;
+
+    @Override public void onRequestPermissionsResult(int code,String[] names,int[] grants) {
+        super.onRequestPermissionsResult(code,names,grants);
+        if (code!=11 || speechRequest==0) return;
+        if (grants.length>0 && grants[0]==0) recordSpeech();
+        else {
+            finishRequest(speechRequest,null,"Mikrofonzugriff erforderlich.");
+            speechRequest=0;
+        }
+    }
+
+    private void recordSpeech() {
+        scrib=new Scrib(this,(text,error)->{
+            finishRequest(speechRequest,text==null ? null : JSONObject.quote(text),error);
+            speechRequest=0;
+            scrib=null;
+        });
+        scrib.start();
+    }
+
+    @Override protected void onStop() {
+        if (scrib!=null) scrib.finish(null,null);
+        super.onStop();
+    }
+
     public class Bridge {
         @JavascriptInterface public void request(int id, String json) {
             runOnUiThread(() -> {
                 try {
                     JSONObject msg = new JSONObject(json);
-                    if (msg.optBoolean("checkUpdate")) {
+                    if (msg.optBoolean("dictate")) {
+                        if (speechRequest!=0) throw new IOException("Diktat läuft bereits");
+                        speechRequest=id;
+                        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==0) recordSpeech();
+                        else requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},11);
+                    } else if (msg.optBoolean("checkUpdate")) {
                         pool.execute(() -> {
                             try { finishRequest(id,Updates.check(),null); }
                             catch (Exception e) { finishRequest(id,null,"Update-Prüfung fehlgeschlagen"); }

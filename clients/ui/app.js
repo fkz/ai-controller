@@ -1024,3 +1024,24 @@ $('feed').addEventListener('click',async event=>{
   try{await transport({external:link.href})}
   catch(e){error=e.message;render()}
 })
+
+if(window.Android){
+  const mic=$('dictate'), field=$('prompt')
+  mic.hidden=false
+  mic.onclick=async()=>{
+    const key=draftKey(), before=field.value
+    const start=field.selectionStart, end=field.selectionEnd
+    mic.disabled=true
+    $('speechError').textContent=''
+    try{
+      const words=(await transport({dictate:true}))?.trim()
+      if(!words || key!==draftKey() || field.value!==before)return
+      const left=/\S$/.test(before.slice(0,start))?' ':''
+      const right=/^[\p{L}\p{N}]/u.test(before.slice(end))?' ':''
+      field.setRangeText(left+words+right,start,end,'end')
+      field.dispatchEvent(new Event('input',{bubbles:true}))
+      field.focus()
+    }catch(error){$('speechError').textContent=error.message}
+    finally{mic.disabled=false}
+  }
+}

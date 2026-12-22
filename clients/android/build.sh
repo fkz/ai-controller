@@ -22,8 +22,14 @@ loader=()
 if [[ -f /etc/NIXOS ]]; then loader=(ld.so); fi
 "${loader[@]}" "$tools/aapt2" compile --dir clients/android/res -o "$tmp/res.zip"
 "${loader[@]}" "$tools/aapt2" link "$tmp/res.zip" --replace-version --version-name "$(cat VERSION)" --version-code "$version" -I "$platform" --manifest clients/android/AndroidManifest.xml -A clients/ui -o "$tmp/base.apk"
-javac --release 8 -encoding UTF-8 -classpath "$platform" -d "$tmp/classes" clients/android/*.java
-java -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --min-api 28 --lib "$platform" --output "$tmp" "$tmp"/classes/de/fkz/aicontroller/*.class
+# Scrib Open Transcribe API, https://github.com/23rd/Scrib/tree/master/app/src/main/aidl
+api=org/opentranscribe/api
+mkdir -p "$tmp/generated/$api"
+for src in clients/android/aidl/"$api"/*.aidl; do
+  "${loader[@]}" "$tools/aidl" -p"${platform%/*}/framework.aidl" -Iclients/android/aidl -o"$tmp/generated" "$src"
+done
+javac --release 8 -encoding UTF-8 -classpath "$platform" -d "$tmp/classes" clients/android/*.java "$tmp/generated/$api"/*.java
+java -cp "$tools/lib/d8.jar" com.android.tools.r8.D8 --min-api 28 --lib "$platform" --output "$tmp" "$tmp"/classes/de/fkz/aicontroller/*.class "$tmp/classes/$api"/*.class
 jar uf "$tmp/base.apk" -C "$tmp" classes.dex
 "${loader[@]}" "$tools/zipalign" -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
 if [[ ${1:-} == --check ]]; then
