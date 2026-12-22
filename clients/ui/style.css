@@ -138,3 +138,6 @@ article time{display:block;color:var(--mute);font-size:12px;margin-top:6px}
 .tool summary:hover,.steps summary:hover{color:var(--accent)}
 .tool pre{white-space:pre-wrap;max-height:45vh;overflow:auto;background:#101217;padding:12px;border-radius:6px;margin:4px 0}
 nav .children time[data-seconds]{color:var(--mute)}
+
+#feed[data-agent="antigravity"] article.agent:before{content:'Antigravity'}
+#questionForm legend{white-space:pre-wrap;max-width:100%}

@@ -75,7 +75,7 @@ Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.st
 
 Wenn Codex eine Rückfrage als Formular sendet, erscheint diese im jeweiligen Chat anstelle des Eingabefelds. Wähle eine Option oder gib eine eigene Antwort ein und drücke **Antwort senden**. **Überspringen** schließt die Rückfrage. Antworten werden im Chatverlauf gespeichert. Gib keine Zugangsdaten ein.
 
-Controller und Client müssen die Funktion unterstützen. Der Client setzt beim Senden `supportsQuestions: true`. Der Controller wartet höchstens 25 Minuten auf die Antwort, bei kürzeren Codex-Fristen entsprechend weniger. Die VM bleibt währenddessen kostenpflichtig aktiv. Endet der ursprüngliche Zug vor einer asynchronen Antwort, sendet der Controller sie als Folgeauftrag in derselben Session. Berechtigungsanfragen und als geheim markierte Formulare werden abgelehnt.
+Controller und Client müssen die Funktion unterstützen. Der Client setzt beim Senden `supportsQuestions: true`. Der Controller wartet höchstens 25 Minuten auf die Antwort, bei kürzeren Codex-Fristen entsprechend weniger. Die VM bleibt währenddessen kostenpflichtig aktiv. Endet der ursprüngliche Zug vor einer asynchronen Antwort, sendet der Controller sie als Folgeauftrag in derselben Session. Antigravity kann im Chat eine einmalige Freigabe anfordern. Prüfe den Werkzeugaufruf und wähle **Einmal erlauben** und **Freigabe bestätigen** oder **Ablehnen**. Ohne Bestätigung läuft die Anfrage nach 25 Minuten ab. Dauerfreigaben, Codex-Berechtigungsanfragen und als geheim markierte Formulare werden abgelehnt.
 
 ### Agent pro Chat und Google-Anmeldung
 

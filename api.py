@@ -298,9 +298,38 @@ def ask(pid, cid, params):
     if not fields:
         return {"action": "cancel"}
     form = dict(id=uuid.uuid4().hex, chatId=cid, fields=fields)
-    ready, result = threading.Event(), {}
     timeout = params.get("_meta", {}).get("codex", {}).get("autoResolutionMs")
     seconds = min(1500, max(0, timeout / 1000)) if isinstance(timeout, int) else 1500
+    return wait_for_answer(pid, cid, form, seconds)
+
+
+def request_permission(pid, cid, params):
+    tool = params.get("toolCall") or {}
+    options = params.get("options", [])
+    ids = [o.get("optionId") for o in options]
+    cancel = {"outcome": "cancelled"}
+    if not tool or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        return cancel
+    once = [o for o in options if o.get("kind") == "allow_once"]
+    if not once:
+        return cancel
+    details = [tool.get("title") or "Werkzeugaufruf"]
+    for key in ("rawInput", "locations", "content"):
+        if tool.get(key):
+            details.append(json.dumps(tool[key], ensure_ascii=False, indent=2))
+    field = dict(type="string", title="\n".join(details),
+                 oneOf=[{"const": o["optionId"], "title": "Einmal erlauben",
+                         "description": o.get("name")} for o in once],
+                 _meta={"codex": {"isSecret": False}})
+    form = dict(id=uuid.uuid4().hex, chatId=cid, permission=True, fields={"permission": field})
+    reply = wait_for_answer(pid, cid, form, 1500)
+    if reply["action"] != "accept":
+        return cancel
+    return dict(outcome="selected", optionId=reply["content"]["permission"])
+
+
+def wait_for_answer(pid, cid, form, seconds):
+    ready, result = threading.Event(), {}
     with question_lock:
         questions[pid, cid] = form, ready, result
         active[pid, cid]["question"] = form
@@ -447,13 +476,15 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                                 followups.append("Meine Antworten auf die Rückfragen: " +
                                                  json.dumps(rows, ensure_ascii=False))
                     elif msg["method"] == "session/request_permission":
-                        record({"permission": "cancelled"})
-                        send(
-                            dict(
-                                id=msg["id"],
-                                result={"outcome": {"outcome": "cancelled"}},
-                            )
-                        )
+                        outcome = {"outcome": "cancelled"}
+                        params = msg.get("params", {})
+                        if (forms and auth in ("google", "gemini-api-key")
+                                and method == "session/prompt"
+                                and params.get("sessionId") == thread["session"]):
+                            outcome = request_permission(p["id"], chat_id, params)
+                            progress = time.monotonic()
+                        record({"permission": outcome["outcome"]})
+                        send(dict(id=msg["id"], result={"outcome": outcome}))
                     else:
                         send(
                             dict(

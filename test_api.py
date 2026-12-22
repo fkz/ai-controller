@@ -235,6 +235,41 @@ class Lifecycle(unittest.TestCase):
         report = self.call("/" + p["id"] + "/usage")
         self.assertEqual([x["usage"]["totalTokens"] for x in report["prompts"]], [12, 7])
 
+    def test_antigravity_permission(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        path = "/" + self.call("", {"name": "demo", "auth": "google"}, 201)["id"]
+        params = dict(sessionId="test", toolCall=dict(title="Shell", rawInput={"command": "pwd"}),
+                      options=[dict(kind="allow_once", optionId="once"),
+                               dict(kind="allow_always", optionId="always")])
+        for approve in (True, False):
+            proc = adapter("test", "done")
+            rows = list(map(json.loads, proc.stdout))
+            rows.insert(4, dict(id=45, method="session/request_permission", params=params))
+            proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
+            with patch.object(api, "start"), patch.object(agy_login, "access", return_value="token"), \
+                    patch.object(worker, "connect", return_value=proc), ThreadPoolExecutor() as pool:
+                future = pool.submit(self.call, path + "/chat", dict(prompt="task", supportsQuestions=True))
+                for _ in range(100):
+                    q = (self.call()[0]["progress"] or {}).get("question")
+                    if q:
+                        break
+                    time.sleep(.01)
+                self.assertIsNotNone(q)
+                reply = dict(chatId="main", id=q["id"], action="accept")
+                self.assertTrue(q["permission"])
+                self.assertIn("pwd", q["fields"]["permission"]["title"])
+                self.call(path + "/answer", dict(reply, content={"permission": "always"}), 400)
+                if approve:
+                    self.call(path + "/answer", dict(reply, content={"permission": "once"}))
+                else:
+                    self.call(path + "/answer", dict(reply, action="cancel"))
+                future.result()
+            response = json.loads(proc.stdin.getvalue().splitlines()[-1])
+            expected = dict(outcome="selected", optionId="once") if approve else dict(outcome="cancelled")
+            self.assertEqual(response["result"]["outcome"], expected)
+
     def test_questions(self):
         self.check_question(False)
 

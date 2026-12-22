@@ -234,7 +234,8 @@ function renderQuestion(p){
   }
   if(form.hidden||form.dataset.id===q.id)return
   form.dataset.id=q.id
-  form.replaceChildren(el('strong','Rückfrage von Codex'))
+  const agent=selectedChat()?.agent==='antigravity'?'Antigravity':'Codex'
+  form.replaceChildren(el('strong',q.permission?agent+' bittet um Freigabe':'Rückfrage von '+agent))
   const entries=Object.entries(q.fields)
   const controls=new Map()
   for(const [key,field] of entries){
@@ -271,7 +272,7 @@ function renderQuestion(p){
     controls.set(key,{group,input,note})
     form.append(group)
   }
-  const cancel=el('button','Überspringen'), submit=el('button','Antwort senden','primary')
+  const cancel=el('button',q.permission?'Ablehnen':'Überspringen'), submit=el('button',q.permission?'Freigabe bestätigen':'Antwort senden','primary')
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
   cancel.type='button'
@@ -409,6 +410,7 @@ function render(){
   $('editChat').hidden=!chat||files||usage
   $('title').textContent=p&&!files&&!usage&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p
+  $('feed').dataset.agent=chat?.agent||p?.agent||'codex'
   renderQuestion(p)
   $('composer').hidden=!p||files||usage||!$('questionForm').hidden
   $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
@@ -546,7 +548,7 @@ function historyNodes(data,feed){
       nodes.push(node)
     }else if(e.permission){
       flush()
-      nodes.push(el('div','Berechtigungsanfrage abgelehnt','tool'))
+      nodes.push(el('div',e.permission==='selected'?'Einmalige Freigabe erteilt':'Berechtigungsanfrage abgelehnt','tool'))
     }else if(e.stopReason){
       flush()
       if(e.stopReason!=='end_turn')nodes.push(el('div',e.stopReason,'tool'))
