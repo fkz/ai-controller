@@ -1,9 +1,11 @@
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import shlex
+import tempfile
 import threading
 import time
 import urllib.request
@@ -361,8 +363,19 @@ def connect(p, access=None, chat_id="main"):
         f"cd {cwd} && exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/usr/local/bin:/usr/bin:/bin /bin/sh -c "
         + shlex.quote(script)
     )
+    ssh_cmd = ssh(p, cmd)
+    tunnel = p.get("mcp_tunnel")
+    if tunnel and isinstance(ssh_cmd, list):
+        remote_port, local_port = tunnel
+        ssh_cmd = [
+            *ssh_cmd[:-2],
+            "-R",
+            f"127.0.0.1:{remote_port}:127.0.0.1:{local_port}",
+            "-oExitOnForwardFailure=no",
+            *ssh_cmd[-2:],
+        ]
     proc = subprocess.Popen(
-        ssh(p, cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        ssh_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     )
     proc.stdin.write(key + "\n")
     return proc
@@ -399,3 +412,183 @@ for parent, dirs, names in entries():
 print(max(0, int(time.time() - latest)))
 '"""
     return int(subprocess.check_output(ssh(p, cmd), timeout=45))
+
+
+SYNC_SECRETS = """
+import base64, json, os, shutil, sys
+from pathlib import Path
+os.umask(0o077)
+root = Path('/home/runner/.secrets')
+root.mkdir(mode=0o700, exist_ok=True)
+os.chmod(root, 0o700)
+items = json.load(sys.stdin)
+keep = set()
+for name, encoded in items.items():
+    if '/' in name or '\\\\' in name or name in ('', '.', '..') or '..' in name:
+        raise ValueError('Invalid secret name')
+    data = base64.b64decode(encoded)
+    tmp = root / ('.tmp-' + name + '-' + str(os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, root / name)
+    os.chmod(root / name, 0o600)
+    keep.add(name)
+for child in root.iterdir():
+    if child.name not in keep:
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+"""
+
+
+def sync_secrets(p, secret_map):
+    """Push granted secrets to /home/runner/.secrets (0600) over SSH stdin."""
+    payload = json.dumps(
+        {name: base64.b64encode(data).decode("ascii") for name, data in secret_map.items()}
+    )
+    cmd = "runuser -u runner -- python3 -I -c " + shlex.quote(SYNC_SECRETS)
+    subprocess.run(
+        ssh(p, cmd),
+        input=payload,
+        text=True,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        timeout=60,
+    )
+
+
+LIST_FILES = """
+import json, os, sys
+limit = int(sys.argv[1])
+files = {}
+truncated = False
+roots = [('workspace', '')]
+if os.path.isdir('worktrees'):
+    roots.append(('worktrees', 'worktrees'))
+for base, prefix in roots:
+    if not os.path.isdir(base):
+        continue
+    for parent, dirs, names in os.walk(base, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d != '.git')
+        rel_dir = os.path.relpath(parent, base)
+        for name in sorted(names):
+            full = os.path.join(parent, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if not os.path.isfile(full) or os.path.islink(full):
+                continue
+            rel = name if rel_dir == '.' else rel_dir + '/' + name
+            key = (prefix + '/' + rel) if prefix else rel
+            if '..' in key.split('/'):
+                continue
+            if len(files) >= limit:
+                truncated = True
+                break
+            files[key] = {'size': st.st_size, 'mtime': st.st_mtime}
+        if truncated:
+            break
+    if truncated:
+        break
+print(json.dumps({'files': files, 'truncated': truncated}))
+"""
+
+
+def list_workspace_files(p, limit=5000):
+    cmd = "cd /home/runner && runuser -u runner -- python3 -I -c " + shlex.quote(LIST_FILES) + " " + str(int(limit))
+    out = subprocess.check_output(ssh(p, cmd), text=True, timeout=60)
+    return json.loads(out)
+
+
+READ_FILE = """
+import json, os, sys
+rel = sys.argv[1]
+limit = int(sys.argv[2])
+parts = rel.split('/')
+if not rel or rel.startswith('/') or any(seg in ('', '.', '..', '.git') for seg in parts):
+    raise SystemExit(2)
+if parts[0] == 'worktrees':
+    base = os.path.realpath('/home/runner/worktrees')
+    target = os.path.realpath(os.path.join('/home/runner', rel))
+else:
+    base = os.path.realpath('/home/runner/workspace')
+    target = os.path.realpath(os.path.join(base, rel))
+if not (target == base or target.startswith(base + os.sep)):
+    raise SystemExit(2)
+if not os.path.isfile(target):
+    raise SystemExit(3)
+size = os.path.getsize(target)
+sys.stdout.buffer.write((json.dumps({'size': size}) + '\\n').encode('utf-8'))
+sys.stdout.buffer.flush()
+remaining = size if limit < 0 else min(size, limit)
+with open(target, 'rb') as handle:
+    while remaining > 0:
+        chunk = handle.read(min(65536, remaining))
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk)
+        remaining -= len(chunk)
+"""
+
+
+def read_workspace_file(p, rel_path, max_bytes=None):
+    limit = -1 if max_bytes is None else int(max_bytes)
+    cmd = (
+        "runuser -u runner -- python3 -I -c "
+        + shlex.quote(READ_FILE)
+        + " "
+        + shlex.quote(rel_path)
+        + " "
+        + str(limit)
+    )
+    proc = subprocess.run(ssh(p, cmd), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
+    if proc.returncode == 3:
+        raise KeyError(rel_path)
+    if proc.returncode != 0:
+        raise ValueError("Invalid file path")
+    header, _, data = proc.stdout.partition(b"\n")
+    meta = json.loads(header.decode("utf-8"))
+    return data, meta["size"]
+
+
+def download_workspace_file(p, rel_path, output):
+    cmd = (
+        "runuser -u runner -- python3 -I -c "
+        + shlex.quote(READ_FILE)
+        + " "
+        + shlex.quote(rel_path)
+        + " -1"
+    )
+    with tempfile.TemporaryFile() as tmp:
+        proc = subprocess.Popen(ssh(p, cmd), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            header = proc.stdout.readline()
+            if not header:
+                code = proc.wait(timeout=10)
+                if code == 3:
+                    raise KeyError(rel_path)
+                raise ValueError("Invalid file path")
+            meta = json.loads(header.decode("utf-8"))
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                tmp.write(chunk)
+            code = proc.wait(timeout=30)
+            if code == 3:
+                raise KeyError(rel_path)
+            if code != 0:
+                raise ValueError("Download failed")
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+        tmp.seek(0)
+        output(tmp, meta["size"])

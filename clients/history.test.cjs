@@ -87,7 +87,7 @@ test('accepted prompts are not restored into the composer after a failed chat re
   let rejectChat, sentBody, currentKey='p/main', reqSeq=0
   const context=require('vm').createContext({
     $,actions:new Map(),drafts:new Map(),restored:new Map(),choices:new Map(),modeChoices:new Map(),
-    files:false,usage:false,lastView:'',error:'',performance:{now:()=>0},crypto:{getRandomValues:a=>a.fill(++reqSeq)},
+    files:false,usage:false,secretsTab:false,lastView:'',error:'',performance:{now:()=>0},crypto:{getRandomValues:a=>a.fill(++reqSeq)},
     setTimeout(){},render(){},refresh(){},updateTurnActions(){},recordTiming(){},renderMessage(){},
     project:()=>({id:'p',name:'Demo'}),chatId:()=>currentKey.split('/')[1],draftKey:()=>currentKey,
     el:(tag,text,cls)=>({tag,text,cls,dataset:{},append(){}}),stamp(){},historyNodes:()=>[],empty:()=>({}),

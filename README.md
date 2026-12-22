@@ -116,6 +116,18 @@ Beide Apps benachrichtigen unter **Einstellungen → Benachrichtigungen**, sobal
 - **Desktop**: Solange die Desktop-App läuft (auch minimiert oder im Hintergrund), zeigt sie native Systembenachrichtigungen. Ist genau der betroffene Chat im fokussierten Fenster bereits geöffnet, wird die Meldung unterdrückt.
 - **Android (UnifiedPush)**: Die App nutzt einen installierten UnifiedPush-Distributor (z. B. ntfy, NextPush oder Sunup) und registriert den HTTPS-Endpunkt über `POST /projects/push` auf dem Controller. Der Controller sendet an den Push-Server ausschließlich ein minimales Wake-up-Signal ohne Projekt- oder Chatnamen; die Android-App lädt die Details anschließend direkt vom Controller (mit generischem Fallback, falls der Controller gerade nicht erreichbar ist). Abgelaufene Endpunkte (HTTP 404/410) entfernt der Controller automatisch.
 
+### Dateien und Dateivorschau
+
+Der Reiter **Dateien** zeigt eine durchsuchbare Ordneransicht mit integrierter Dateivorschau für Text, Code (mit Zeilennummern und Kopierfunktion), Markdown (gerendert oder als Quelltext) sowie Rasterbilder (PNG, JPEG, GIF, WebP). Bei laufender VM liest der Controller den aktuellen Stand direkt über SSH (`GET /projects/{id}/files?live=1`, `GET /projects/{id}/file`, `GET /projects/{id}/download?source=live`); bei gestoppter VM zeigt er die letzte Sicherung von der Storage Box.
+
+### Projekt-Secrets und Agent-Anfragen
+
+Secrets müssen nicht in den Chat geschrieben werden. Unter **Einstellungen → Secrets** sowie im Projekt-Reiter **Secrets** lassen sich Secrets als Text oder Datei (bis 512 KB) direkt auf dem Controller unter `.state/secrets/` (Dateirechte `0600`) speichern und gezielt für einzelne Projekte freigeben. Optional bietet `PROJECT_SECRETS_DIRECTORY` (NixOS: `services.ai-controller.projectSecretsDir`) schreibgeschützte Server-Secrets zur Freigabe an.
+
+- Freigegebene Secrets werden beim VM-Start sowie bei laufender VM sofort über SSH-Standardeingabe nach `/home/runner/.secrets/<name>` (`0600`, außerhalb von `workspace/` und `worktrees/`) synchronisiert. Sie werden weder im Chatverlauf noch in der Storage Box gesichert.
+- Während eines Chat-Auftrags stellt der Controller dem Agenten über einen pro Turn authentifizierten SSH-Reverse-Tunnel einen lokalen HTTP-MCP-Server (`secrets`) mit den Werkzeugen `list_secrets` (Namen und Beschreibungen, niemals Werte) und `request_secret` bereit.
+- Ruft der Agent `request_secret` auf, erscheint im Chat eine interaktive Rückfrage. Erst nach deiner Bestätigung (Freigabe eines vorhandenen Secrets oder sicheres Neuanlegen per Text/Datei direkt im Dialog) überträgt der Controller das Secret nach `/home/runner/.secrets/<name>` und gibt dem Agenten ausschließlich den Dateipfad zurück. Im Chatverlauf wird nur der Secret-Name und die Entscheidung protokolliert.
+
 ## Automatischer Stopp
 
 Der Controller prüft jede Minute auf Inaktivität. Standard sind 30 Minuten ab Abschluss des letzten Starts oder Chat-Turns. Änderungen im Arbeitsverzeichnis einschließlich neuer, geänderter oder gelöschter Dateien verlängern die Frist. Die Prüfung verwendet Dateimetadaten auf der VM. Laufende Chat-Turns sind geschützt. Lesezugriffe der Apps auf den Verlauf verlängern die Frist nicht. Eine ACP-Verbindung ohne Meldungen wird nach 30 Minuten abgebrochen.

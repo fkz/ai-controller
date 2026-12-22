@@ -10,6 +10,7 @@ import fcntl
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import mimetypes
 import os
 import queue
 from pathlib import Path
@@ -18,6 +19,8 @@ from datetime import datetime
 import account
 import agy_login
 import push
+import mcp_secrets
+import secrets_store
 import usage
 import shutil
 import sqlite3
@@ -75,6 +78,23 @@ def read_limits(refresh=False):
         else:
             limits_cache = None
         return payload
+
+
+secret_sync_locks = {}
+secret_prompt_locks = {}
+mcp_server = mcp_secrets.SecretsMcpServer(VERSION)
+
+PREVIEW_TEXT_MAX = 256 * 1024
+PREVIEW_IMAGE_MAX = 2 * 1024 * 1024
+IMAGE_MIMES = {
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/x-icon",
+}
+MARKDOWN_EXTS = {".md", ".markdown", ".mdx"}
 
 
 @contextlib.contextmanager
@@ -251,7 +271,7 @@ def start(p):
         # Creating chats stays responsive during a slow VM boot or restore.
         with writer(p["id"]):
             current = projects()[p["id"]]
-            for field in ("chats", "main_name", "last_activity"):
+            for field in ("chats", "main_name", "last_activity", "secrets"):
                 if field in current:
                     p[field] = current[field]
             save(p, status)
@@ -286,6 +306,8 @@ def start(p):
         phase(p, "setup")
         worker.ready(p, archive)
         checkpoint("running")
+        if p.get("secrets"):
+            sync_project_secrets(p)
 
 
 def stop(p):
@@ -354,6 +376,37 @@ def answer_question(pid, body):
             raise Conflict("Rückfrage nicht mehr aktuell")
         if body.get("action") == "cancel":
             result.update(action="cancel")
+        elif form.get("secretRequest"):
+            values = body.get("content")
+            if body.get("action") != "accept" or not isinstance(values, dict):
+                raise ValueError
+            req = form["secretRequest"]
+            mode = values.get("mode")
+            if mode == "grant_existing":
+                chosen = secrets_store.validate_name(values.get("name", req["name"]))
+                if not secrets_store.exists(chosen):
+                    raise ValueError("Gewähltes Secret existiert nicht.")
+                result.update(action="accept", content={"mode": "grant_existing", "name": chosen})
+            elif mode == "create_and_grant":
+                new_name = secrets_store.validate_name(values.get("name", req["name"]))
+                existing = secrets_store.get_metadata(new_name)
+                if existing and existing["readonly"]:
+                    raise ValueError("Dieses Server-Secret ist schreibgeschützt.")
+                data = secrets_store.decode_payload(
+                    values.get("content"), values.get("encoding", "utf8")
+                )
+                desc = secrets_store.validate_description(values.get("description", ""))
+                result.update(
+                    action="accept",
+                    content={
+                        "mode": "create_and_grant",
+                        "name": new_name,
+                        "data": data,
+                        "description": desc,
+                    },
+                )
+            else:
+                raise ValueError
         else:
             values = body.get("content")
             fields = form["fields"]
@@ -373,6 +426,274 @@ def answer_question(pid, body):
                     raise ValueError
             result.update(action="accept", content=values)
         ready.set()
+
+
+def sync_project_secrets(p):
+    pid = p["id"]
+    with secret_sync_locks.setdefault(pid, threading.Lock()):
+        latest = projects().get(pid)
+        if not latest or latest["status"] != "running":
+            return
+        granted = secrets_store.granted_map(latest.get("secrets", []))
+        worker.sync_secrets(latest, granted)
+
+
+def grant_project_secret(pid, name):
+    name = secrets_store.validate_name(name)
+    if not secrets_store.exists(name):
+        raise KeyError(name)
+    with writer(pid):
+        p = projects()[pid]
+        current = set(p.get("secrets", []))
+        current.add(name)
+        p["secrets"] = sorted(current)
+        save(p, p["status"])
+    if p["status"] == "running":
+        sync_project_secrets(p)
+    return p["secrets"]
+
+
+def revoke_project_secret(pid, name):
+    name = secrets_store.validate_name(name)
+    with writer(pid):
+        p = projects()[pid]
+        current = set(p.get("secrets", []))
+        current.discard(name)
+        p["secrets"] = sorted(current)
+        save(p, p["status"])
+    if p["status"] == "running":
+        sync_project_secrets(p)
+    return p["secrets"]
+
+
+def sync_running_projects_for_secret(name, *, deleted=False):
+    for pid, p in list(projects().items()):
+        if name not in p.get("secrets", []):
+            continue
+        if deleted:
+            with writer(pid):
+                latest = projects().get(pid)
+                if not latest:
+                    continue
+                current = set(latest.get("secrets", []))
+                current.discard(name)
+                latest["secrets"] = sorted(current)
+                save(latest, latest["status"])
+                p = latest
+        if p["status"] == "running":
+            try:
+                sync_project_secrets(p)
+            except Exception as exc:
+                print("Secret sync failed", pid, type(exc).__name__, flush=True)
+
+
+def list_server_secrets_public():
+    all_projects = projects()
+    usage_by_secret = {}
+    for pid, p in all_projects.items():
+        for name in p.get("secrets", []):
+            usage_by_secret.setdefault(name, []).append(
+                {"id": pid, "name": p["name"]}
+            )
+    items = secrets_store.list_metadata()
+    for item in items:
+        item["projects"] = usage_by_secret.get(item["name"], [])
+    return items
+
+
+def mcp_list_secrets(pid):
+    p = projects()[pid]
+    granted_set = set(p.get("secrets", []))
+    items = secrets_store.list_metadata()
+    return {
+        "directory": secrets_store.VM_SECRETS_DIR,
+        "granted": [
+            {
+                "name": item["name"],
+                "description": item["description"],
+                "path": f"{secrets_store.VM_SECRETS_DIR}/{item['name']}",
+                "size": item["size"],
+            }
+            for item in items
+            if item["name"] in granted_set
+        ],
+        "available": [
+            {
+                "name": item["name"],
+                "description": item["description"],
+                "size": item["size"],
+            }
+            for item in items
+            if item["name"] not in granted_set
+        ],
+    }
+
+
+def mcp_request_secret(pid, cid, forms, name, reason):
+    name = secrets_store.validate_name(name)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Begründung fehlt.")
+    reason = " ".join(reason.split())[:500]
+    with secret_prompt_locks.setdefault((pid, cid), threading.Lock()):
+        p = projects()[pid]
+        granted_set = set(p.get("secrets", []))
+        if name in granted_set and secrets_store.exists(name):
+            if p["status"] == "running":
+                sync_project_secrets(p)
+            return {
+                "status": "already_granted",
+                "name": name,
+                "path": f"{secrets_store.VM_SECRETS_DIR}/{name}",
+            }
+        if not forms:
+            event(p, {"secretDecision": "denied", "secretName": name}, cid)
+            return {
+                "status": "denied",
+                "name": name,
+                "reason": "Client unterstützt keine interaktiven Freigaben.",
+            }
+        meta = secrets_store.get_metadata(name)
+        available = [
+            {"name": s["name"], "description": s["description"]}
+            for s in secrets_store.list_metadata()
+            if s["name"] not in granted_set
+        ]
+        form = {
+            "id": uuid.uuid4().hex,
+            "chatId": cid,
+            "secretRequest": {
+                "name": name,
+                "reason": reason,
+                "exists": meta is not None,
+                "description": meta["description"] if meta else "",
+                "readonly": meta["readonly"] if meta else False,
+                "available": available,
+                "targetPath": f"{secrets_store.VM_SECRETS_DIR}/{name}",
+            },
+            "fields": {},
+        }
+        reply = wait_for_answer(pid, cid, form, 1500)
+        if reply.get("action") != "accept":
+            event(p, {"secretDecision": "denied", "secretName": name}, cid)
+            return {"status": "denied", "name": name}
+        choice = reply["content"]
+        if choice["mode"] == "create_and_grant":
+            chosen_name = choice["name"]
+            raw = choice.pop("data")
+            try:
+                secrets_store.set_secret(chosen_name, raw, choice.get("description", ""))
+            finally:
+                del raw
+            grant_project_secret(pid, chosen_name)
+        else:
+            chosen_name = choice["name"]
+            grant_project_secret(pid, chosen_name)
+        event(p, {"secretDecision": "granted", "secretName": chosen_name}, cid)
+        return {
+            "status": "granted",
+            "name": chosen_name,
+            "path": f"{secrets_store.VM_SECRETS_DIR}/{chosen_name}",
+        }
+
+
+def validate_rel_path(rel_path):
+    if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/"):
+        raise ValueError("Ungültiger Dateipfad")
+    parts = rel_path.split("/")
+    if any(seg in ("", ".", "..", ".git") for seg in parts):
+        raise ValueError("Ungültiger Dateipfad")
+    return rel_path
+
+
+def preview_file(p, rel_path, source):
+    validate_rel_path(rel_path)
+    if source == "live":
+        if p["status"] != "running":
+            raise Conflict("VM ist nicht aktiv")
+        data, size = worker.read_workspace_file(p, rel_path, max_bytes=PREVIEW_IMAGE_MAX + 1)
+    else:
+        if not p.get("snapshot"):
+            raise KeyError(rel_path)
+        data, size = storage.read_file(p["snapshot"], rel_path, max_bytes=PREVIEW_IMAGE_MAX + 1)
+    mime = mimetypes.guess_type(rel_path)[0] or "application/octet-stream"
+    if mime in IMAGE_MIMES:
+        if size > PREVIEW_IMAGE_MAX:
+            return {
+                "path": rel_path,
+                "size": size,
+                "mime": mime,
+                "kind": "too_large",
+                "encoding": None,
+                "content": None,
+                "truncated": False,
+            }
+        return {
+            "path": rel_path,
+            "size": size,
+            "mime": mime,
+            "kind": "image",
+            "encoding": "base64",
+            "content": base64.b64encode(data).decode("ascii"),
+            "truncated": False,
+        }
+    sample = data[:8192]
+    if b"\x00" in sample:
+        return {
+            "path": rel_path,
+            "size": size,
+            "mime": mime,
+            "kind": "binary",
+            "encoding": None,
+            "content": None,
+            "truncated": False,
+        }
+    truncated = size > PREVIEW_TEXT_MAX or len(data) > PREVIEW_TEXT_MAX
+    chunk = data[:PREVIEW_TEXT_MAX]
+    try:
+        text = chunk.decode("utf-8")
+    except UnicodeDecodeError:
+        if truncated:
+            # Avoid failing just because the cutoff split a multi-byte UTF-8 sequence.
+            decoded = None
+            for trim in (1, 2, 3):
+                try:
+                    decoded = chunk[:-trim].decode("utf-8")
+                    break
+                except UnicodeDecodeError:
+                    pass
+            if decoded is not None:
+                text = decoded
+            else:
+                return {
+                    "path": rel_path,
+                    "size": size,
+                    "mime": mime,
+                    "kind": "binary",
+                    "encoding": None,
+                    "content": None,
+                    "truncated": False,
+                }
+        else:
+            return {
+                "path": rel_path,
+                "size": size,
+                "mime": mime,
+                "kind": "binary",
+                "encoding": None,
+                "content": None,
+                "truncated": False,
+            }
+    ext = Path(rel_path).suffix.lower()
+    kind = "markdown" if ext in MARKDOWN_EXTS else "text"
+    return {
+        "path": rel_path,
+        "size": size,
+        "mime": mime,
+        "kind": kind,
+        "encoding": "utf8",
+        "content": text,
+        "truncated": truncated,
+    }
 
 
 def ask(pid, cid, params):
@@ -547,14 +868,36 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     answer = []
     discovered = {}
     phase(p, "connect")
-    proc = worker.connect(dict(p, auth=auth, agent=AGENTS[auth]), access, chat_id)
-    del access
-    # Avoid a fixed wall-clock cutoff on active, long-running turns.
     progress = time.monotonic()
     finished = threading.Event()
 
+    def touch_progress():
+        nonlocal progress
+        progress = time.monotonic()
+
+    mcp_token, mcp_remote_port, mcp_local_port = mcp_server.register(
+        pid,
+        chat_id,
+        on_list=lambda: mcp_list_secrets(pid),
+        on_request=lambda name, reason: mcp_request_secret(pid, chat_id, forms, name, reason),
+        touch=touch_progress,
+    )
+    try:
+        proc = worker.connect(
+            dict(p, auth=auth, agent=AGENTS[auth], mcp_tunnel=(mcp_remote_port, mcp_local_port)),
+            access,
+            chat_id,
+        )
+    except Exception:
+        mcp_server.unregister(mcp_token)
+        raise
+    del access
+    # Avoid a fixed wall-clock cutoff on active, long-running turns.
+
     def watchdog():
         while not finished.wait(30):
+            if active.get((pid, chat_id), {}).get("question"):
+                continue
             if time.monotonic() - progress >= 1800:
                 proc.kill()
                 return
@@ -674,10 +1017,22 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
 
     try:
         capabilities = {"elicitation": {"form": {}}} if forms else {}
-        rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
+        init_result = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
         if not subscription:
             rpc(4, "authenticate", {"methodId": auth})
-        params = dict(cwd=worker.directory(chat_id), mcpServers=[])
+        agent_caps = (init_result or {}).get("agentCapabilities") or {}
+        mcp_caps = agent_caps.get("mcpCapabilities") or agent_caps.get("mcp_capabilities") or {}
+        mcp_servers = (
+            [{
+                "type": "http",
+                "name": "secrets",
+                "url": f"http://127.0.0.1:{mcp_remote_port}/mcp",
+                "headers": [{"name": "Authorization", "value": f"Bearer {mcp_token}"}],
+            }]
+            if mcp_caps.get("http")
+            else []
+        )
+        params = dict(cwd=worker.directory(chat_id), mcpServers=mcp_servers)
         phase(p, "session")
         if thread.get("session"):
             session = rpc(2, "session/load", dict(params, sessionId=thread["session"]))
@@ -781,6 +1136,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         return result
     finally:
         finished.set()
+        mcp_server.unregister(mcp_token)
         with contextlib.suppress(BrokenPipeError):
             proc.stdin.close()
         try:
@@ -899,6 +1255,7 @@ def public(p):
         chat_info["readThrough"] = thread.get("readThrough")
     return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater", "archived")} | {
         "chats": chats,
+        "secrets": sorted(p.get("secrets", [])),
         "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
         "agent": p.get("agent", "codex"),
@@ -925,7 +1282,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Log only known endpoint names, never IDs, query strings or bodies.
                 action = parts[-1] if len(parts) in (2, 3) else "projects"
                 if action not in {
-                    "projects", "account", "google", "limits", "models", "history", "usage", "files",
+                    "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "secrets",
                     "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive", "push",
                 }:
                     action = "unknown"
@@ -1012,6 +1369,32 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 return self.reply(400, {"error": "Unknown action"})
+            if parts == ["projects", "secrets"]:
+                if not post:
+                    return self.reply(200, list_server_secrets_public())
+                act = body.get("action", "set")
+                try:
+                    if act == "set":
+                        name = secrets_store.validate_name(body.get("name"))
+                        desc = body.get("description", "")
+                        if "content" in body and body["content"] is not None:
+                            data = secrets_store.decode_payload(
+                                body.get("content"), body.get("encoding", "utf8")
+                            )
+                            item = secrets_store.set_secret(name, data, desc)
+                            del data
+                            sync_running_projects_for_secret(name)
+                        else:
+                            item = secrets_store.update_description(name, desc)
+                        return self.reply(200, item)
+                    if act == "delete":
+                        name = secrets_store.validate_name(body.get("name"))
+                        secrets_store.delete_secret(name)
+                        sync_running_projects_for_secret(name, deleted=True)
+                        return self.reply(200, {"ok": True})
+                    return self.reply(400, {"error": "Unknown action"})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
             if parts == ["projects", "google"]:
                 if not post:
                     return self.reply(200, agy_login.status())
@@ -1056,16 +1439,89 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(404, {"error": "Unknown chat"})
                     return self.reply(200, history(p, cid))
                 if action == "files":
+                    qs = urllib.parse.parse_qs(url.query)
+                    if qs.get("live", [""])[0] == "1":
+                        if p["status"] == "running":
+                            live = worker.list_workspace_files(p)
+                            return self.reply(
+                                200,
+                                {
+                                    "source": "live",
+                                    "files": live["files"],
+                                    "truncated": bool(live.get("truncated")),
+                                    "hasSnapshot": bool(p.get("snapshot")),
+                                },
+                            )
+                        return self.reply(
+                            200,
+                            {
+                                "source": "snapshot",
+                                "files": p.get("snapshot", {}).get("files", {}),
+                                "truncated": False,
+                                "hasSnapshot": bool(p.get("snapshot")),
+                            },
+                        )
                     return self.reply(200, p.get("snapshot", {}).get("files", {}))
+                if action == "file":
+                    qs = urllib.parse.parse_qs(url.query)
+                    name = qs["path"][0]
+                    source = qs.get("source", ["live" if p["status"] == "running" else "snapshot"])[0]
+                    if source not in ("live", "snapshot"):
+                        return self.reply(400, {"error": "Ungültige Quelle"})
+                    try:
+                        return self.reply(200, preview_file(p, name, source))
+                    except ValueError as exc:
+                        return self.reply(400, {"error": str(exc)})
+                if action == "secrets":
+                    return self.reply(
+                        200,
+                        {
+                            "granted": sorted(p.get("secrets", [])),
+                            "available": secrets_store.list_metadata(),
+                            "vmRunning": p["status"] == "running",
+                            "directory": secrets_store.VM_SECRETS_DIR,
+                        },
+                    )
                 if action == "download":
-                    name = urllib.parse.parse_qs(url.query)["path"][0]
+                    qs = urllib.parse.parse_qs(url.query)
+                    name = qs["path"][0]
+                    source = qs.get("source", ["snapshot"])[0]
+                    if source == "live" and p["status"] == "running":
+                        try:
+                            validate_rel_path(name)
+                            return worker.download_workspace_file(p, name, self.file)
+                        except ValueError as exc:
+                            return self.reply(400, {"error": str(exc)})
                     return storage.download(p["snapshot"], name, self.file)
                 return self.reply(404, {})
+            if action == "secrets":
+                act = body.get("action")
+                try:
+                    if act == "grant":
+                        granted = grant_project_secret(pid, body.get("name"))
+                        return self.reply(200, {"granted": granted})
+                    if act == "revoke":
+                        granted = revoke_project_secret(pid, body.get("name"))
+                        return self.reply(200, {"granted": granted})
+                    if act == "create_and_grant":
+                        name = secrets_store.validate_name(body.get("name"))
+                        data = secrets_store.decode_payload(
+                            body.get("content"), body.get("encoding", "utf8")
+                        )
+                        desc = body.get("description", "")
+                        secrets_store.set_secret(name, data, desc)
+                        del data
+                        granted = grant_project_secret(pid, name)
+                        sync_running_projects_for_secret(name)
+                        return self.reply(201, {"granted": granted, "name": name})
+                    return self.reply(400, {"error": "Unknown action"})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
             if action == "answer":
                 try:
                     answer_question(pid, body)
-                except ValueError:
-                    return self.reply(400, {"error": "Antwort unvollständig oder ungültig"})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc) or "Antwort unvollständig oder ungültig"})
                 return self.reply(200, {"ok": True})
             cid = body.get("chatId", "main")
             if not isinstance(cid, str):

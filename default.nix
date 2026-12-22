@@ -23,6 +23,8 @@ let
     cp ${./api.py} "$out/api.py"
     cp ${./worker.py} "$out/worker.py"
     cp ${./storage.py} "$out/storage.py"
+    cp ${./secrets_store.py} "$out/secrets_store.py"
+    cp ${./mcp_secrets.py} "$out/mcp_secrets.py"
   '';
 in {
   options.services.ai-controller = {
@@ -52,6 +54,11 @@ in {
       default = "/var/secrets/storage-key";
       description = "Absolute path to the SSH private key on the server.";
     };
+    projectSecretsDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional directory with read-only server secrets that can be granted to projects.";
+    };
   };
   config.systemd.services.ai-controller = lib.mkIf cfg.enable {
     description = "AI project controller";
@@ -77,8 +84,12 @@ in {
       ProtectSystem = "strict";
       NoNewPrivileges = true;
     };
-    environment.IDLE_MINUTES = toString cfg.idleMinutes;
-    environment.STORAGE_BOX = cfg.storageBox;
-    environment.TMPDIR = "/var/lib/ai-controller";
+    environment = {
+      IDLE_MINUTES = toString cfg.idleMinutes;
+      STORAGE_BOX = cfg.storageBox;
+      TMPDIR = "/var/lib/ai-controller";
+    } // lib.optionalAttrs (cfg.projectSecretsDir != null) {
+      PROJECT_SECRETS_DIRECTORY = cfg.projectSecretsDir;
+    };
   };
 }

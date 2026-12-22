@@ -27,6 +27,7 @@ public class MainActivity extends Activity {
     private String pendingDistributor;
     private String pendingProjectId;
     private String pendingChatId;
+    private ValueCallback<Uri[]> fileChooser;
 
     private void installUpdate(int id, long code) {
         pool.execute(() -> {
@@ -107,6 +108,22 @@ public class MainActivity extends Activity {
         ui.getSettings().setBlockNetworkLoads(true);
         ui.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) {return true;}
+        });
+        ui.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView w, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (fileChooser != null) fileChooser.onReceiveValue(null);
+                fileChooser = cb;
+                try {
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*");
+                    startActivityForResult(pick, 12);
+                    return true;
+                } catch (Exception e) {
+                    fileChooser = null;
+                    return false;
+                }
+            }
         });
         ui.addJavascriptInterface(new Bridge(), "Android");
         Push.setUiListener(() -> runOnUiThread(() -> {
@@ -301,6 +318,13 @@ public class MainActivity extends Activity {
             else finishRequest(permissionRequest,null,"Installation nicht erlaubt");
             return;
         }
+        if (requestCode==12 && fileChooser!=null) {
+            Uri[] picked = (resultCode==RESULT_OK && data!=null && data.getData()!=null)
+                ? new Uri[]{data.getData()} : null;
+            fileChooser.onReceiveValue(picked);
+            fileChooser=null;
+            return;
+        }
         if (requestCode==9 && saving!=null) {
             if (resultCode==RESULT_OK && data!=null && data.getData()!=null) execute(saveId,saving,data.getData());
             else finishRequest(saveId,null,null);
@@ -369,6 +393,7 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         Push.setUiListener(null);
         Push.setForeground(false);
+        if (fileChooser!=null) { fileChooser.onReceiveValue(null); fileChooser=null; }
         prompts.shutdownNow();
         pool.shutdownNow();
         ui.destroy();

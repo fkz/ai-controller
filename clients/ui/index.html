@@ -20,7 +20,7 @@
 </aside>
 <main>
 <header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><button hidden id="editChat" aria-label="Chat umbenennen" title="Chat umbenennen">✎</button><span id="status"></span><button id="toggle" hidden></button></header>
-<section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
+<section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="secretsTab">Secrets</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
 <div id="warning" hidden></div>
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
 <div id="loading" hidden role="status"><progress aria-label="Ansicht wird geladen"></progress><span id="loadingText"></span><time id="loadingElapsed"></time></div>
@@ -53,6 +53,7 @@
 <div id="settingsTabs" role="group" aria-label="Einstellungsbereich" hidden>
 <button type="button" id="connectionTab" aria-pressed="true">Verbindung</button>
 <button type="button" id="accountTab" aria-pressed="false">Konten</button>
+<button type="button" id="secretsSettingsTab" aria-pressed="false">Secrets</button>
 <button type="button" id="notificationsTab" aria-pressed="false">Benachrichtigungen</button>
 <button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
 <button type="button" id="versionsTab" aria-pressed="false">Versionen</button>
@@ -98,6 +99,33 @@
 <p id="pushProblem" role="alert" hidden></p>
 <div class="notify-actions"><button type="button" class="primary" id="pushToggle">Aktivieren</button><button type="button" id="pushTest" hidden>Test senden</button></div>
 </div>
+</section>
+<section id="secretsSettings" hidden>
+<h2>Server-Secrets</h2>
+<p>Zentrale Secrets auf dem Controller. Werte werden nie im Chatverlauf oder in der Storage Box gespeichert und können pro Projekt für <code>/home/runner/.secrets</code> freigegeben werden.</p>
+<div id="secretsSettingsError" class="inline-error" role="alert" hidden></div>
+<div id="serverSecretsList"></div>
+<form id="serverSecretForm" class="secret-form">
+<h3 id="serverSecretHeading">Neues Secret anlegen</h3>
+<label>Name<input id="serverSecretName" required maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" placeholder="github-token oder deploy.env" autocomplete="off"></label>
+<label>Beschreibung (optional)<input id="serverSecretDesc" maxlength="256" placeholder="Wofür dieses Secret gedacht ist (für dich und den Agenten)" autocomplete="off"></label>
+<div class="mode-switch" role="group" aria-label="Eingabeart">
+<button type="button" id="serverSecretModeText" aria-pressed="true">Text / Schlüssel</button>
+<button type="button" id="serverSecretModeFile" aria-pressed="false">Datei hochladen</button>
+</div>
+<div id="serverSecretTextWrap">
+<div class="secret-input-head"><label for="serverSecretValue">Wert</label><button type="button" id="serverSecretReveal" class="ghost-btn">Anzeigen</button></div>
+<textarea id="serverSecretValue" rows="3" class="secret-masked" autocomplete="off" spellcheck="false" placeholder="Geheimen Wert eingeben (wird nicht wieder angezeigt)"></textarea>
+</div>
+<div id="serverSecretFileWrap" hidden>
+<label>Secret-Datei (max. 512 KB)<input id="serverSecretFile" type="file"></label>
+<div id="serverSecretFileInfo" class="muted-note"></div>
+</div>
+<div class="secret-form-actions">
+<button type="button" id="serverSecretCancel" hidden>Abbrechen</button>
+<button type="submit" id="serverSecretSubmit" class="primary">Secret speichern</button>
+</div>
+</form>
 </section>
 <section id="diagnostics" hidden>
 <h2>Antwortzeiten</h2>
