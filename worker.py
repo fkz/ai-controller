@@ -213,7 +213,7 @@ def directory(chat_id):
 
 # Runs as runner, never as root. Serialize Git setup only, not the ACP processes.
 PREPARE = """
-import fcntl, subprocess, sys
+import fcntl, os, signal, subprocess, sys
 from pathlib import Path
 root = Path.cwd()
 source = root / 'workspace'
@@ -227,6 +227,41 @@ branch = 'chat/' + cid
 
 def git(repo, *args, data=None):
     return subprocess.check_output(['git', '-C', repo, *args], input=data).strip().decode()
+
+def git_quiet(repo, *args):
+    return subprocess.run(['git', '-C', repo, *args],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+def base_ref(repo):
+    cur = git_quiet(repo, 'symbolic-ref', '--quiet', '--short', 'HEAD')
+    if cur.returncode != 0:
+        return 'HEAD'
+    name = cur.stdout.strip()
+    remote = git_quiet(repo, 'config', '--get', 'branch.' + name + '.remote')
+    merge = git_quiet(repo, 'config', '--get', 'branch.' + name + '.merge')
+    if remote.returncode == 0 and merge.returncode == 0:
+        r, m = remote.stdout.strip(), merge.stdout.strip()
+        if r and r != '.' and m:
+            env = dict(os.environ, GIT_TERMINAL_PROMPT='0', SSH_ASKPASS_REQUIRE='never')
+            try:
+                proc = subprocess.Popen(
+                    ['git', '-C', repo, 'fetch', '--quiet', '--no-tags', r, m],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+            except OSError:
+                pass
+    up = git_quiet(repo, 'rev-parse', '--verify', '--quiet', '--symbolic-full-name', '@{upstream}')
+    if up.returncode == 0:
+        ref = up.stdout.strip()
+        if subprocess.call(['git', '-C', repo, 'merge-base', '--is-ancestor', 'HEAD', ref],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+            return ref
+    return 'HEAD'
 
 def checkout(repo, path):
     if (path / '.git').exists():
@@ -244,7 +279,7 @@ def checkout(repo, path):
     if git(repo, 'branch', '--list', branch):
         git(repo, 'worktree', 'add', str(path), branch)
     else:
-        git(repo, 'worktree', 'add', '-b', branch, str(path), 'HEAD')
+        git(repo, 'worktree', 'add', '--no-track', '-b', branch, str(path), base_ref(repo))
 
 if not (source / '.git').exists():
     git(source, 'init', '-q')
