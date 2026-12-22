@@ -7,16 +7,23 @@
 <link rel="stylesheet" href="style.css">
 <body>
 <aside>
-  <div class="brand"><b class="logo">›_</b> AI Controller</div>
-  <button id="newProject" class="primary">＋ Neues Projekt</button>
+  <div class="aside-head">
+    <div class="brand"><b class="logo">›_</b><span>AI Controller</span></div>
+    <div class="aside-actions">
+      <button id="newProject" class="primary" type="button" aria-label="Neues Projekt" title="Neues Projekt"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+      <button id="toggleSearch" type="button" aria-label="Chats und Projekte suchen" title="Suchen und filtern" aria-expanded="false" aria-controls="searchPanel"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m15.6 15.6 4.4 4.4"/></svg></button>
+      <button id="limits" type="button" aria-label="Kontingente" title="Kontingente"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path class="quota-slice" d="M12 3.5A8.5 8.5 0 0 1 20.5 12H12Z"/></svg></button>
+      <button id="settings" type="button" aria-label="Einstellungen" title="Einstellungen"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+    </div>
+  </div>
   <div class="views"><button id="byProject">Projekte</button><button id="byStatus">Status</button></div>
-  <input id="chatSearch" type="search" placeholder="Chats und Projekte suchen" aria-label="Chats und Projekte suchen">
-  <label id="archiveFilter"><input type="checkbox" id="showArchived"> Archivierte Chats anzeigen</label>
+  <div id="searchPanel" hidden>
+    <input id="chatSearch" type="search" placeholder="Chats und Projekte suchen" aria-label="Chats und Projekte suchen">
+    <label id="archiveFilter"><input type="checkbox" id="showArchived"> Archivierte Chats anzeigen</label>
+  </div>
   <div id="summary" hidden></div>
   <nav id="list"></nav>
   <button id="updateNotice" hidden></button>
-  <button id="limits">◔ &nbsp; Kontingente</button>
-  <button id="settings">⚙ &nbsp; Einstellungen</button>
 </aside>
 <main>
 <header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><button hidden id="editChat" aria-label="Chat umbenennen" title="Chat umbenennen">✎</button><span id="status"></span><button id="toggle" hidden></button></header>

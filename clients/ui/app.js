@@ -434,8 +434,31 @@ function renderQuestion(p){
 }
 
 let byStatus=false
-$('chatSearch').oninput=renderTree
-$('showArchived').onchange=renderTree
+function syncSearchButton(){
+  const btn=$('toggleSearch')
+  const filtered=!!$('chatSearch').value.trim()||$('showArchived').checked
+  btn.classList?.toggle('filtered',filtered)
+}
+function setSearchOpen(open){
+  $('searchPanel').hidden=!open
+  $('toggleSearch').setAttribute?.('aria-expanded',String(open))
+  syncSearchButton()
+  if(open)$('chatSearch').focus?.()
+}
+$('toggleSearch').onclick=()=>setSearchOpen($('searchPanel').hidden)
+$('chatSearch').oninput=()=>{syncSearchButton();renderTree()}
+$('chatSearch').onkeydown=e=>{
+  if(e.key!=='Escape')return
+  if($('chatSearch').value){
+    $('chatSearch').value=''
+    syncSearchButton()
+    renderTree()
+  }else{
+    setSearchOpen(false)
+    $('toggleSearch').focus?.()
+  }
+}
+$('showArchived').onchange=()=>{syncSearchButton();renderTree()}
 $('archiveChat').onclick=async()=>{
   const chat=selectedChat(), id=current, origin=config
   if(!chat)return
@@ -2054,6 +2077,7 @@ async function connect(credentials){
     expanded.clear()
     $('chatSearch').value=''
     $('showArchived').checked=false
+    if(typeof setSearchOpen==='function')setSearchOpen(false)
     selectedChats.clear()
     choices.clear();modeChoices.clear()
     catalog={}

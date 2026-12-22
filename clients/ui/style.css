@@ -171,6 +171,23 @@ article .worker-file{font: .92em/1.5 monospace;background:#eef1f4;border-radius:
 #replyStatus{display:flex;gap:8px;padding:0 5% 12px;width:min(100%,910px);margin-inline:auto}
 #replyStatus button{flex:1;padding:8px;font-size:14px}
 
+.aside-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.aside-head .brand{margin-bottom:0;gap:10px;min-width:0}
+.aside-head .logo{flex:none}
+.aside-head .brand span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.aside-actions{display:flex;align-items:center;gap:6px;margin-left:auto;flex-shrink:0}
+.aside-actions button{position:relative;display:grid;place-items:center;width:36px;height:36px;padding:0;border-radius:10px;flex:none}
+.aside-actions svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.aside-actions #newProject svg{stroke-width:2.2}
+.aside-actions .quota-slice{fill:currentColor;stroke:none}
+#toggleSearch[aria-expanded=true]{color:var(--accent);background:#e4f4ee;border-color:#8ccbb7}
+#toggleSearch.filtered{color:var(--accent);border-color:#8ccbb7}
+#toggleSearch.filtered::after{content:"";position:absolute;top:5px;right:5px;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+#searchPanel:not([hidden]){display:flex;flex-direction:column;gap:8px}
+@media(min-width:741px){
+  body:not(.overview) .aside-actions{width:100%;margin-left:0}
+  body:not(.overview) .aside-actions button{flex:1}
+}
 #chatSearch{width:100%;margin:0;min-width:0;font-size:14px}
 #archiveFilter,.toggle{display:flex;align-items:center;gap:6px;margin:0;font-size:14px;cursor:pointer}
 #showArchived,.toggle input{margin:0;width:auto}
