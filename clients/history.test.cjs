@@ -127,3 +127,13 @@ test('accepted prompts are not restored into the composer after a failed chat re
   context.show([{event:{role:'user',text:'Zweiter Text',requestId:secondId}}],{id:'p',name:'Demo'})
   assert.equal($('prompt').value,'Nicht angekommen')
 })
+
+test('user messages with images render attachment buttons',()=>{
+  const rows=[{seq:0,time:100,event:{role:'user',text:'Schau mal',images:[{id:'a'.repeat(32),name:'foto.png',mimeType:'image/png',size:42}]}}]
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,1)
+  assert.equal(nodes[0].cls,'you')
+  assert.equal(nodes[0].children[0].cls,'message-images')
+  assert.equal(nodes[0].children[0].children[0].cls,'chat-image')
+  assert.equal(nodes[0].children[0].children[0].children[0].text,'foto.png')
+})

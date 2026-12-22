@@ -99,6 +99,12 @@ Alle ChatGPT-Chats verwenden dieselbe Anmeldung. Codex verwaltet sie im privaten
 
 `POST /projects/account` mit `{"action":"login"}` startet die Geräteanmeldung. `GET /projects/account` liefert den Zustand und während der Anmeldung den Code. Den Code nicht weitergeben oder protokollieren. `POST /projects/account` mit `{"action":"logout"}` meldet das Konto ab.
 
+### Bilder im Chat und Teilen (Android & Desktop)
+
+Beide Apps verwalten Bilder zunächst lokal im privaten App-Bereich, ohne breite Galerie-Berechtigungen anzufordern. Unter Android können ein oder mehrere Bilder aus anderen Apps über das Teilen-Menü direkt an **AI Controller** gesendet werden. Die App speichert die Bilder im App-Bereich und öffnet eine Chat-Auswahl (inklusive **＋ Neuer Chat**), um die Bilder sofort anzuhängen.
+
+Im Chat öffnet **＋** neben dem Eingabefeld die Bilder im App-Bereich zur Mehrfachauswahl (sowie zum Löschen oder Hinzufügen weiterer Bilder über die System-Dateiauswahl; am Desktop zusätzlich per Einfügen oder Drag-and-Drop). Beim Senden überträgt der Client angehängte Bilder per `POST /projects/{id}/images` an den Controller (PNG, JPEG, WebP oder GIF bis 10 MB) und referenziert sie im Feld `images` von `POST /projects/{id}/chat` (sowie `steer` und `queue`). Der Controller übergibt sie als ACP-Bildinhalt an Codex und Antigravity und liefert gespeicherte Bilder über `GET /projects/{id}/images/{imageId}` für den Chatverlauf aus.
+
 ### Antwortzeiten
 
 Beim Öffnen eines Projekts oder Reiters zeigt die App den Ladevorgang und die verstrichene Zeit. Der Chatverlauf wird unabhängig von Projektliste und Kontostatus abgefragt. Unter **Einstellungen → Antwortzeiten** stehen laufende Anfragen sowie die letzten 100 Vorgänge ab einer Sekunde (einschließlich fehlgeschlagener Anfragen und langsamer Darstellung). Die Messwerte verbleiben im lokalen App-Speicher. Sie können dort gelöscht werden. Der Controller schreibt zusätzlich langsame HTTP-Anfragen ab einer Sekunde mit HTTP-Methode, Endpunktname, Status und Dauer in sein Dienstprotokoll. Zugangsdaten, Nachrichten und Projekt-IDs werden in diesen Zeitprotokollen nicht erfasst.

@@ -99,17 +99,18 @@ function transport(input) {
     window.Android.request(seq,JSON.stringify(input))
   })
 }
-async function request(path='',body=null,download='',credentials=config) {
+async function request(path='',body=null,download='',credentials=config,extra=null) {
   const route=path.split('?')[0].split('/').filter(Boolean)
-  const operation=(body?'POST ':'GET ')+({history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',secrets:'Secrets',account:'Kontostatus',models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen'}[route.at(-1)]||'Projekte')
+  const labelKey=route[1]==='images'?'images':route.at(-1)
+  const operation=((body||extra?.uploadImage)?'POST ':'GET ')+({history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',images:'Bilder',secrets:'Secrets',account:'Kontostatus',models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen'}[labelKey]||'Projekte')
   const entry={operation,time:Date.now(),started:performance.now()}
-  if(!download)runningRequests.add(entry)
+  if(!download&&!extra?.binaryDataUrl)runningRequests.add(entry)
   let result='OK'
-  try{return await transport({...credentials,path:'/projects'+path,body,download})}
+  try{return await transport({...credentials,path:'/projects'+path,body,download,...(extra||{})})}
   catch(e){result='Fehler';throw e}
   finally{
     runningRequests.delete(entry)
-    if(!download)recordTiming({operation,time:entry.time,ms:performance.now()-entry.started,result})
+    if(!download&&!extra?.binaryDataUrl)recordTiming({operation,time:entry.time,ms:performance.now()-entry.started,result})
     showDiagnostics()
   }
 }
@@ -464,9 +465,9 @@ function renderTree(){
 }
 
 function updateTurnActions(){
-  const hasText=!!$('prompt').value.trim()
-  $('interrupt').hidden=hasText
-  $('queue').hidden=$('steer').hidden=!hasText
+  const hasInput=!!$('prompt').value.trim()||(typeof currentDraftImages==='function'&&currentDraftImages().length>0)
+  $('interrupt').hidden=hasInput
+  $('queue').hidden=$('steer').hidden=!hasInput
 }
 $('prompt').oninput=updateTurnActions
 
@@ -499,6 +500,8 @@ function render(){
     if($(id).parentNode!==anchor.parentNode)anchor.before($(id))
   }
   renderTree()
+  if(typeof renderShareTarget==='function')renderShareTarget()
+  if(typeof renderAttachments==='function')renderAttachments()
   const inChat=!files&&!usage&&!secretsTab
   renderChatActions(chat,!inChat||!chat||!!progress||actions.has(draftKey()))
   $('editChat').hidden=!chat||!inChat
@@ -613,9 +616,21 @@ function historyNodes(data,feed){
     box.append(el('summary',title))
     return box
   }
-  function message(text,cls,time){
-    const node=el('article',text,cls)
-    renderMessage(node)
+  function message(text,cls,time,images){
+    const node=el('article',text||'',cls)
+    if(text)renderMessage(node)
+    if(images?.length){
+      const strip=el('div','','message-images')
+      for(const img of images){
+        const btn=el('button','','chat-image')
+        btn.type='button'
+        btn.title=img.name||'Bild'
+        btn.append(el('span',img.name||'Bild','chat-image-label'))
+        if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:true})
+        strip.append(btn)
+      }
+      node.append(strip)
+    }
     stamp(node,time)
     nodes.push(node)
   }
@@ -650,7 +665,7 @@ function historyNodes(data,feed){
     }
     if(e.role==='user'){
       flush()
-      message(e.text,'you',time)
+      message(e.text,'you',time,e.images)
       start=time
       first=nodes.length
       answer=undefined
@@ -744,8 +759,9 @@ function show(data,p) {
     const entry=restored.get(key)
     if(entry&&data.some(row=>row.event.requestId===entry.requestId)){
       restored.delete(key)
-      if(drafts.get(key)===entry.text)drafts.delete(key)
-      if($('prompt').value===entry.text){$('prompt').value='';updateTurnActions()}
+      if(entry.text&&drafts.get(key)===entry.text)drafts.delete(key)
+      if(entry.text&&$('prompt').value===entry.text){$('prompt').value='';updateTurnActions()}
+      if(entry.hadImages&&typeof setDraftImages==='function'){setDraftImages(key,[]);renderAttachments();updateTurnActions()}
     }
   }
   const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
@@ -792,9 +808,21 @@ function show(data,p) {
     }
   } else {
     nodes.push(...historyNodes(data,feed))
-    if(task?.prompt&&!data.some(row=>row.event.requestId===task.requestId)){
-      const pending=el('article',task.prompt,'you pending')
-      renderMessage(pending)
+    if((task?.prompt||task?.previewImages?.length)&&!data.some(row=>row.event.requestId===task.requestId)){
+      const pending=el('article',task.prompt||'','you pending')
+      if(task.prompt)renderMessage(pending)
+      if(task.previewImages?.length){
+        const strip=el('div','','message-images')
+        for(const img of task.previewImages){
+          const btn=el('button','','chat-image')
+          btn.type='button'
+          btn.title=img.name||'Bild'
+          btn.append(el('span',img.name||'Bild','chat-image-label'))
+          if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:false})
+          strip.append(btn)
+        }
+        pending.append(strip)
+      }
       stamp(pending,task.started)
       nodes.push(pending)
     }
@@ -1902,6 +1930,9 @@ async function connect(credentials){
     current=null
     drafts.clear()
     restored.clear()
+    if(typeof draftImages!=='undefined')draftImages.clear()
+    if(typeof uploadedImages!=='undefined')uploadedImages.clear()
+    if(typeof remoteImageCache!=='undefined')remoteImageCache.clear()
     expanded.clear()
     $('chatSearch').value=''
     $('showArchived').checked=false
@@ -1911,6 +1942,7 @@ async function connect(credentials){
     models=[]
     select()
     if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{seed:true,current,chatId:current?chatId():null,viewingChat:false,actions})
+    if(typeof checkSharedImages==='function')checkSharedImages()
   }catch(e){$('problem').textContent=e.message}
   finally{$('join').disabled=$('forget').disabled=false;$('join').textContent='Verbinden →'}
 }
@@ -1928,25 +1960,40 @@ $('projectForm').onsubmit=async e=>{
     select(p.id)
   }catch(e){error=e.message;render()}
 }
-async function action(method,body={}){
+async function action(method,body={},localImages=[]){
   const p=project()
   if(!p)return
-  const actionKey=body.prompt?draftKey():p.id
+  const isChat=method==='chat'
+  const actionKey=isChat?draftKey():p.id
   if(actions.has(actionKey))return
   error=''
   const task={started:Date.now()/1000,label:{stop:'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
   const key=draftKey()
-  if(body.prompt){
+  if(isChat){
     body.supportsQuestions=true
     body.chatId=chatId()
     drafts.delete(key)
     restored.delete(key)
+    if(typeof setDraftImages==='function')setDraftImages(key,[])
     body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
-    Object.assign(task,body)
+    Object.assign(task,body,{previewImages:localImages})
     $('prompt').value=''
     const feed=$('feed')
     feed.querySelector('.empty')?.remove()
-    const pending=el('article',body.prompt,'you pending')
+    const pending=el('article',body.prompt||'','you pending')
+    if(body.prompt)renderMessage(pending)
+    if(localImages.length){
+      const strip=el('div','','message-images')
+      for(const img of localImages){
+        const btn=el('button','','chat-image')
+        btn.type='button'
+        btn.title=img.name||'Bild'
+        btn.append(el('span',img.name||'Bild','chat-image-label'))
+        if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:false})
+        strip.append(btn)
+      }
+      pending.append(strip)
+    }
     stamp(pending,task.started)
     feed.append(pending)
     feed.scrollTop=feed.scrollHeight
@@ -1955,33 +2002,46 @@ async function action(method,body={}){
   setTimeout(refresh,350)
   render()
   try{
+    if(isChat&&localImages.length){
+      body.images=await uploadDraftImages(p.id,localImages)
+    }
     await request('/'+p.id+'/'+method,body)
-    if(body.prompt){choices.delete(key);modeChoices.delete(key)}
+    if(isChat){choices.delete(key);modeChoices.delete(key)}
   }
   catch(e){
     const message=e.message.replace(/^Error invoking remote method .*?Error: /,'')
-    if(body.prompt&&!task.accepted){
+    if(isChat&&!task.accepted){
       let saved=false
-      if(key!==draftKey()&&!drafts.get(key)){drafts.set(key,body.prompt);saved=true}
-      if(key===draftKey()&&!$('prompt').value){$('prompt').value=body.prompt;saved=true}
-      if(saved)restored.set(key,{requestId:body.requestId,text:body.prompt})
+      if(body.prompt){
+        if(key!==draftKey()&&!drafts.get(key)){drafts.set(key,body.prompt);saved=true}
+        if(key===draftKey()&&!$('prompt').value){$('prompt').value=body.prompt;saved=true}
+      }
+      if(localImages.length&&typeof setDraftImages==='function'){
+        if(key!==draftKey()&&!draftImages.get(key)?.length){setDraftImages(key,localImages);saved=true}
+        if(key===draftKey()&&!currentDraftImages().length){setDraftImages(key,localImages);saved=true}
+      }
+      if(saved)restored.set(key,{requestId:body.requestId,text:body.prompt||'',hadImages:localImages.length>0})
     }
     if(key===draftKey())error=message
-  }finally{if(body.prompt)limitsLoadedAt=0;actions.delete(actionKey);render();refresh()}
+  }finally{if(isChat)limitsLoadedAt=0;actions.delete(actionKey);render();refresh()}
 }
 $('toggle').onclick=()=>action(project().status==='off'?'start':'stop')
 for(const method of ['steer','queue','interrupt']){
   $(method).onclick=async()=>{
     const key=draftKey(), input=$('prompt'), original=input.value
     const prompt=method==='interrupt'?'':original.trim()
-    if(!prompt&&method!=='interrupt')return input.focus()
+    const attached=method==='interrupt'||typeof currentDraftImages!=='function'?[]:[...currentDraftImages()]
+    if(!prompt&&!attached.length&&method!=='interrupt')return input.focus()
     const button=$(method)
     button.disabled=true
     error=''
     try{
-      await request('/'+current+'/'+method,{chatId:chatId(),prompt})
+      const payload={chatId:chatId(),prompt}
+      if(attached.length)payload.images=await uploadDraftImages(current,attached)
+      await request('/'+current+'/'+method,payload)
       if(prompt&&drafts.get(key)===original)drafts.delete(key)
       if(prompt&&key===draftKey()&&input.value===original)input.value=''
+      if(attached.length&&typeof setDraftImages==='function')setDraftImages(key,[])
     }catch(e){if(key===draftKey())error=e.message}
     finally{button.disabled=false;render();refresh()}
   }
@@ -1990,8 +2050,9 @@ $('composer').onsubmit=async e=>{
   e.preventDefault()
   if(window.cancelDictation && !$('speechBar').hidden)return $($('turnActions').hidden?'sendSpeech':'queueSpeech').click()
   const prompt=$('prompt').value.trim()
-  if(prompt&&!$('turnActions').hidden)return $('queue').click()
-  if(prompt&&!$('send').disabled){
+  const attached=typeof currentDraftImages==='function'?[...currentDraftImages()]:[]
+  if((prompt||attached.length)&&!$('turnActions').hidden)return $('queue').click()
+  if((prompt||attached.length)&&!$('send').disabled){
     const auth=selectedChat()?.auth||project().auth
     if(auth==='google'){
       const key=draftKey()
@@ -2004,7 +2065,7 @@ $('composer').onsubmit=async e=>{
       return
     }
     if(auth==='chatgpt'&&account.state!=='connected')return manageLogin()
-    action('chat',{prompt,permissionMode:$('permissionMode').hidden?undefined:$('permissionMode').value,model:$('model').value||null,effort:$('effort').value||null})
+    action('chat',{prompt,permissionMode:$('permissionMode').hidden?undefined:$('permissionMode').value,model:$('model').value||null,effort:$('effort').value||null},attached)
   }
 }
 $('prompt').onkeydown=e=>{

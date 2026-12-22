@@ -14,6 +14,7 @@ import mimetypes
 import os
 import queue
 from pathlib import Path
+import re
 import secrets
 from datetime import datetime
 import account
@@ -170,6 +171,15 @@ def init():
         CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, body TEXT);
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, project TEXT, ts REAL, body TEXT);
         CREATE INDEX IF NOT EXISTS by_project ON events(project,seq);
+        CREATE TABLE IF NOT EXISTS images(
+            id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            name TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            ts REAL NOT NULL,
+            PRIMARY KEY(project, id)
+        );
     """
     )
 
@@ -213,6 +223,112 @@ def history(p, chat_id=None):
                 (p["id"], chat_id, chat_id),
             )
         ]
+
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_CHAT_IMAGES = 10
+IMAGE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+
+
+def sniff_image(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def image_file(pid, image_id):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", pid) or not re.fullmatch(r"[0-9a-f]{32}", image_id):
+        raise ValueError("Ungültige Bild-ID")
+    return worker.STATE / "images" / pid / image_id
+
+
+def store_image(pid, data, name=None):
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ValueError("Leere Bilddaten")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("Bild zu groß (max. 10 MB)")
+    mime = sniff_image(data)
+    if not mime:
+        raise ValueError("Ungültiges Bildformat (PNG, JPEG, WebP oder GIF erwartet)")
+    clean = ""
+    if isinstance(name, str):
+        clean = "".join(c for c in Path(name.replace("\\", "/")).name if ord(c) >= 32).strip()[:128]
+    if not clean or clean in (".", ".."):
+        clean = "bild." + IMAGE_EXT[mime]
+    image_id = uuid.uuid4().hex
+    dest = image_file(pid, image_id)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(image_id + ".tmp." + secrets.token_hex(4))
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    with db_lock, db:
+        db.execute(
+            "INSERT INTO images(id, project, name, mime, size, ts) VALUES(?,?,?,?,?,?)",
+            (image_id, pid, clean, mime, len(data), time.time()),
+        )
+    return dict(id=image_id, name=clean, mimeType=mime, size=len(data))
+
+
+def get_image(pid, image_id):
+    try:
+        path = image_file(pid, image_id)
+    except ValueError:
+        return None
+    with db_lock:
+        row = db.execute(
+            "SELECT id, name, mime, size FROM images WHERE project=? AND id=?",
+            (pid, image_id),
+        ).fetchone()
+    if not row or not path.is_file():
+        return None
+    return dict(id=row[0], name=row[1], mimeType=row[2], size=row[3]), path
+
+
+def load_images(pid, ids):
+    if ids is None:
+        return []
+    if not isinstance(ids, list) or len(ids) > MAX_CHAT_IMAGES:
+        raise ValueError("Ungültige Bildliste")
+    items = []
+    for image_id in ids:
+        if not isinstance(image_id, str):
+            raise ValueError("Ungültige Bild-ID")
+        found = get_image(pid, image_id)
+        if not found:
+            raise ValueError("Bild nicht gefunden")
+        items.append(found[0])
+    return items
+
+
+def prompt_blocks(pid, text, images):
+    blocks = []
+    if text:
+        blocks.append(dict(type="text", text=text))
+    for img in images:
+        raw = image_file(pid, img["id"]).read_bytes()
+        blocks.append(dict(
+            type="image",
+            mimeType=img["mimeType"],
+            data=base64.b64encode(raw).decode("ascii"),
+        ))
+    return blocks
+
+
+def queue_label(text, images):
+    if not images:
+        return text
+    tag = "1 Bild" if len(images) == 1 else f"{len(images)} Bilder"
+    return f"{text} [{tag}]" if text else f"[{tag}]"
 
 
 class AgentError(Exception):
@@ -833,7 +949,7 @@ def configure_mode(session, session_id, preference, rpc):
     return target
 
 
-def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None, mode="auto"):
+def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None, mode="auto", images=None):
 
     def record(body):
         event(p, body, chat_id)
@@ -1090,40 +1206,49 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         persist()
         turn_id = 3
         text = prompt
+        turn_images = list(images or [])
         user_message = True
-        state.update(controllable=True, queued=[], steering=[])
+        state.update(controllable=True, queued=[], steering=[], _queued_items=[], _steering_items=[])
         while True:
             phase(p, "working")
             if user_message:
-                record(dict(role="user", text=text, model=thread["model"],
-                            effort=thread["sessionEffort"], requestId=request_id))
+                entry = dict(role="user", text=text, model=thread["model"],
+                             effort=thread["sessionEffort"], requestId=request_id)
+                if turn_images:
+                    entry["images"] = turn_images
+                record(entry)
             result = rpc(turn_id, "session/prompt", dict(
-                sessionId=thread["session"], prompt=[dict(type="text", text=text)]))
+                sessionId=thread["session"], prompt=prompt_blocks(pid, text, turn_images)))
             record(result)
             turn_id = max(10, turn_id + 1)
             request_id = None
             user_message = True
+            turn_images = []
             with admission:
                 interrupt = state.pop("interrupt", None)
                 if interrupt == "stop":
                     state["controllable"] = False
                     break
-                if state["steering"]:
-                    text = "\n".join(state["steering"])
+                if state["_steering_items"]:
+                    items = state["_steering_items"]
+                    text = "\n".join(t for t, _ in items if t)
+                    turn_images = [img for _, imgs in items for img in imgs][:MAX_CHAT_IMAGES]
                     state["steering"] = []
+                    state["_steering_items"] = []
                     followups.clear()
                 elif followups and result.get("stopReason") == "end_turn":
                     text = "\n".join(followups)
                     followups.clear()
                     user_message = False
-                elif state["queued"]:
-                    text, *state["queued"] = state["queued"]
+                elif state["_queued_items"]:
+                    (text, turn_images), *state["_queued_items"] = state["_queued_items"]
+                    state["queued"] = state["queued"][1:]
                 else:
                     state["controllable"] = False
                     break
         if answer and result.get("stopReason") == "end_turn":
             try:
-                name = suggest_name(send, incoming, prompt, "".join(answer))
+                name = suggest_name(send, incoming, prompt or "[Bild]", "".join(answer))
             except Exception:
                 name = None  # Keep the completed turn even if title generation fails.
             with writer(pid):
@@ -1228,7 +1353,10 @@ def monitor():
 def public(p):
     pid = p["id"]
     with admission:
-        running = {cid: state.copy() for (project, cid), state in active.items() if project == pid}
+        running = {
+            cid: {k: v for k, v in state.items() if not k.startswith("_")}
+            for (project, cid), state in active.items() if project == pid
+        }
         busy = pid in locks and locks[pid].locked()
     chats = [{"id": "main", "name": p.get("main_name", "Hauptchat"), "progress": running.get("main")}]
     for cid, item in p.get("chats", {}).items():
@@ -1280,9 +1408,12 @@ class Handler(BaseHTTPRequestHandler):
             if elapsed >= 1:
                 parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
                 # Log only known endpoint names, never IDs, query strings or bodies.
-                action = parts[-1] if len(parts) in (2, 3) else "projects"
+                action = (
+                    parts[2] if len(parts) == 4 and parts[2] == "images"
+                    else parts[-1] if len(parts) in (2, 3) else "projects"
+                )
                 if action not in {
-                    "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "secrets",
+                    "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "images", "secrets",
                     "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive", "push",
                 }:
                     action = "unknown"
@@ -1310,6 +1441,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         shutil.copyfileobj(src, self.wfile)
 
+    def image(self, src, mime, size):
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        shutil.copyfileobj(src, self.wfile)
+
     def handle_api(self):
         if not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()
@@ -1319,6 +1459,43 @@ class Handler(BaseHTTPRequestHandler):
             url = urllib.parse.urlsplit(self.path)
             parts = url.path.strip("/").split("/")
             post = self.command == "POST"
+            if post and len(parts) == 3 and parts[0] == "projects" and parts[2] == "images":
+                pid = parts[1]
+                projects()[pid]
+                ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                length = int(self.headers.get("Content-Length", "0"))
+                if ctype.startswith("image/"):
+                    if not 0 < length <= MAX_IMAGE_BYTES:
+                        return self.reply(413 if length > MAX_IMAGE_BYTES else 400, {"error": "Bild zu groß (max. 10 MB)"})
+                    raw = self.rfile.read(length)
+                    raw_name = self.headers.get("X-Image-Name")
+                    name = urllib.parse.unquote(raw_name) if raw_name else None
+                else:
+                    max_json = 14 * 1024 * 1024
+                    if not 0 < length <= max_json:
+                        return self.reply(413 if length > max_json else 400, {"error": "Bild zu groß (max. 10 MB)"})
+                    payload = json.loads(self.rfile.read(length))
+                    if not isinstance(payload, dict) or not isinstance(payload.get("data"), str):
+                        return self.reply(400, {"error": "Ungültige Bilddaten"})
+                    try:
+                        raw = base64.b64decode(payload["data"], validate=True)
+                    except ValueError:
+                        return self.reply(400, {"error": "Ungültige Bilddaten"})
+                    name = payload.get("name")
+                try:
+                    meta = store_image(pid, raw, name)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                return self.reply(201, meta)
+            if not post and len(parts) == 4 and parts[0] == "projects" and parts[2] == "images":
+                _, pid, _, image_id = parts
+                projects()[pid]
+                found = get_image(pid, image_id)
+                if not found:
+                    return self.reply(404, {"error": "Missing image"})
+                meta, path = found
+                with path.open("rb") as src:
+                    return self.image(src, meta["mimeType"], meta["size"])
             body = {}
             if post:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -1527,19 +1704,30 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(cid, str):
                 return self.reply(400, {"error": "Invalid chat"})
             if action in ("steer", "queue", "interrupt"):
-                text = body.get("prompt")
-                if action != "interrupt" and (not isinstance(text, str) or not text.strip()):
+                text = body.get("prompt", "")
+                if not isinstance(text, str):
+                    return self.reply(400, {"error": "Missing prompt"})
+                try:
+                    turn_images = [] if action == "interrupt" else load_images(pid, body.get("images"))
+                except ValueError:
+                    return self.reply(400, {"error": "Ungültiges Bild"})
+                if action != "interrupt" and not text.strip() and not turn_images:
                     return self.reply(400, {"error": "Missing prompt"})
                 with admission:
                     state = active.get((pid, cid), {})
                     if not state.get("controllable") or state.get("interrupt") == "stop":
                         raise Conflict("Kein laufender Auftrag")
                     if action == "interrupt":
-                        state.update(interrupt="stop", queued=[], steering=[])
+                        state.update(interrupt="stop", queued=[], steering=[], _queued_items=[], _steering_items=[])
                     elif action == "steer":
-                        state.update(interrupt="steer", steering=state["steering"] + [text])
+                        state.update(
+                            interrupt="steer",
+                            steering=state["steering"] + [queue_label(text, turn_images)],
+                            _steering_items=state["_steering_items"] + [(text, turn_images)],
+                        )
                     else:
-                        state["queued"] = state["queued"] + [text]
+                        state["queued"] = state["queued"] + [queue_label(text, turn_images)]
+                        state["_queued_items"] = state["_queued_items"] + [(text, turn_images)]
                 return self.reply(200, {"ok": True})
             notify_completed = False
             with operation(pid, action, cid):
@@ -1593,8 +1781,14 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "chat":
                     if cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
-                    prompt = body.get("prompt")
-                    if not isinstance(prompt, str) or not prompt.strip():
+                    prompt = body.get("prompt", "")
+                    if not isinstance(prompt, str):
+                        return self.reply(400, {"error": "Missing prompt"})
+                    try:
+                        turn_images = load_images(pid, body.get("images"))
+                    except ValueError:
+                        return self.reply(400, {"error": "Ungültiges Bild"})
+                    if not prompt.strip() and not turn_images:
                         return self.reply(400, {"error": "Missing prompt"})
                     settings = p if cid == "main" else p["chats"][cid]
                     model = body.get("model", settings.get("model"))
@@ -1618,7 +1812,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
                     completed = None
                     try:
-                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode)
+                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode, turn_images)
                         completed = cid
                     finally:
                         invalidate_limits()

@@ -29,7 +29,7 @@
 <form id="composer" hidden>
 <div id="progress" hidden><span id="step" role="status"></span><time id="elapsed"></time></div>
 <div id="waiting"></div>
-<div id="speechError" role="status"></div><div id="speechBar" hidden><span id="speechStatus" role="status"></span><button type="button" id="discardSpeech" aria-label="Diktat verwerfen">×</button></div><div class="box"><textarea id="prompt" rows="2" placeholder="Aufgabe eingeben …" aria-label="Nachricht"></textarea>
+<div id="speechError" role="status"></div><div id="speechBar" hidden><span id="speechStatus" role="status"></span><button type="button" id="discardSpeech" aria-label="Diktat verwerfen">×</button></div><div id="attachments" hidden aria-label="Angehängte Bilder"></div><div class="box"><button type="button" id="attach" hidden aria-label="Bilder aus dem App-Bereich auswählen" title="Bilder aus dem App-Bereich auswählen">＋</button><textarea id="prompt" rows="2" placeholder="Aufgabe eingeben …" aria-label="Nachricht"></textarea>
 <div id="turnActions" hidden>
 <button type="button" id="interrupt" aria-label="Stop" title="Auftrag stoppen und Warteschlange leeren"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg></button>
 <button type="button" id="steer" aria-label="Steer – sofort umlenken" title="Steer – Antwort unterbrechen und mit dieser Nachricht fortfahren"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 20v-6a6 6 0 0 1 6-6h9m-5-5 5 5-5 5"/></svg></button>
@@ -166,9 +166,34 @@
 <div id="limitsContent" role="status"></div>
 <footer><button id="refreshLimits" type="button">Aktualisieren</button><button id="closeLimits" class="primary" type="button">Schließen</button></footer>
 </dialog>
+<dialog id="imagePicker" aria-labelledby="imagePickerTitle">
+<h1 id="imagePickerTitle">Bilder im App-Bereich</h1>
+<p id="imagePickerHint">Wähle Bilder aus dem App-Bereich für diesen Chat aus oder füge neue Bilder hinzu.</p>
+<div id="imagePickerError" role="alert"></div>
+<div id="imageGrid" class="image-grid"></div>
+<footer class="image-picker-footer">
+<button type="button" id="pickDeviceImages">Bild hinzufügen</button>
+<button type="button" id="closeImagePicker">Abbrechen</button>
+<button type="button" class="primary" id="applyImagePicker">Übernehmen</button>
+</footer>
+</dialog>
+<dialog id="shareTarget" aria-labelledby="shareTargetTitle">
+<h1 id="shareTargetTitle">Chat auswählen</h1>
+<p id="shareTargetHint"></p>
+<div id="sharePreview" class="share-preview"></div>
+<div id="shareError" role="alert"></div>
+<input id="shareSearch" type="search" placeholder="Chats und Projekte suchen" aria-label="Chats und Projekte suchen">
+<div id="shareList" class="share-list"></div>
+<footer><button type="button" id="keepSharedInApp">Nur im App-Bereich behalten</button></footer>
+</dialog>
+<dialog id="imagePreview" aria-label="Bildvorschau">
+<div class="image-preview-head"><span id="imagePreviewName"></span><button type="button" id="closeImagePreview" aria-label="Schließen">×</button></div>
+<img id="imagePreviewImg" alt="">
+</dialog>
 <script src="markdown-it.min.js"></script>
 <script src="markdown.js"></script>
 <script src="dictation.js"></script>
 <script src="notifications.js"></script>
 <script src="app.js"></script>
+<script src="images.js"></script>
 </body></html>

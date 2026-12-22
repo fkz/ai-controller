@@ -1143,3 +1143,193 @@ class LimitsTests(unittest.TestCase):
             # Errors are not cached; next call retries.
             self.call("/limits")
             self.assertEqual(agy_run.call_count, 2)
+
+
+class ImageTests(unittest.TestCase):
+    PNG = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for key, value in dict(
+            STATE=Path(tmp.name), SSH_KEY=Path(tmp.name) / "worker"
+        ).items():
+            self.enterContext(patch.object(worker, key, value))
+        self.enterContext(patch.object(storage, "BOX", "test@host"))
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        server = api.ThreadingHTTPServer(("127.0.0.1", 0), api.Handler)
+        self.url = "http://127.0.0.1:%s/projects" % server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def raw_call(self, path="", data=None, headers=None, code=200):
+        hdrs = {"Authorization": "Bearer " + api.token}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(self.url + path, data, headers=hdrs)
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as e:
+            resp = e
+        with resp:
+            body = resp.read()
+            self.assertEqual(resp.code, code, body)
+            return resp.headers, body
+
+    def json_call(self, path="", body=None, code=200):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else None
+        _, raw = self.raw_call(path, data, headers, code)
+        return json.loads(raw)
+
+    def test_upload_download_and_chat_blocks(self):
+        import base64
+
+        p1 = self.json_call("", {"name": "demo"}, 201)["id"]
+        p2 = self.json_call("", {"name": "other"}, 201)["id"]
+
+        # Binary upload
+        _, raw = self.raw_call(
+            f"/{p1}/images",
+            self.PNG,
+            {"Content-Type": "image/png", "X-Image-Name": "screen%201.png"},
+            201,
+        )
+        img1 = json.loads(raw)
+        self.assertEqual(img1["name"], "screen 1.png")
+        self.assertEqual(img1["mimeType"], "image/png")
+        self.assertEqual(img1["size"], len(self.PNG))
+
+        # JSON base64 upload
+        img2 = self.json_call(
+            f"/{p1}/images",
+            {"name": "../foto.jpg", "data": base64.b64encode(self.JPEG).decode()},
+            201,
+        )
+        self.assertEqual(img2["name"], "foto.jpg")
+        self.assertEqual(img2["mimeType"], "image/jpeg")
+
+        # Reject non-image bytes
+        self.raw_call(f"/{p1}/images", b"not an image at all", {"Content-Type": "image/png"}, 400)
+
+        # Download & project isolation
+        headers, downloaded = self.raw_call(f"/{p1}/images/{img1['id']}")
+        self.assertEqual(downloaded, self.PNG)
+        self.assertEqual(headers["Content-Type"], "image/png")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.raw_call(f"/{p2}/images/{img1['id']}", code=404)
+        self.raw_call(f"/{p1}/images/../../etc/passwd", code=404)
+
+        # Empty prompt without images rejected, cross-project image rejected
+        self.json_call(f"/{p1}/chat", {"prompt": "  "}, 400)
+        self.json_call(f"/{p2}/chat", {"prompt": "hi", "images": [img1["id"]]}, 400)
+
+        # Send text + image and image-only prompts
+        proc1 = adapter("s1", "ok1")
+        proc2 = adapter("s1", "ok2")
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(worker, "connect", side_effect=[proc1, proc2]):
+            self.json_call(f"/{p1}/chat", {"prompt": "Was ist das?", "images": [img1["id"]]})
+            self.json_call(f"/{p1}/chat", {"prompt": "", "images": [img2["id"]]})
+
+        calls1 = [json.loads(line) for line in proc1.stdin.getvalue().splitlines()]
+        prompt1 = next(c["params"]["prompt"] for c in calls1 if c.get("method") == "session/prompt")
+        self.assertEqual(prompt1[0], {"type": "text", "text": "Was ist das?"})
+        self.assertEqual(prompt1[1]["type"], "image")
+        self.assertEqual(prompt1[1]["mimeType"], "image/png")
+        self.assertEqual(base64.b64decode(prompt1[1]["data"]), self.PNG)
+
+        calls2 = [json.loads(line) for line in proc2.stdin.getvalue().splitlines()]
+        prompt2 = next(c["params"]["prompt"] for c in calls2 if c.get("method") == "session/prompt")
+        self.assertEqual(len(prompt2), 1)
+        self.assertEqual(prompt2[0]["type"], "image")
+        self.assertEqual(prompt2[0]["mimeType"], "image/jpeg")
+        self.assertEqual(base64.b64decode(prompt2[0]["data"]), self.JPEG)
+
+        hist = self.json_call(f"/{p1}/history")
+        users = [row["event"] for row in hist if row["event"].get("role") == "user"]
+        self.assertEqual(len(users), 2)
+        self.assertEqual(users[0]["images"][0]["id"], img1["id"])
+        self.assertNotIn("data", users[0]["images"][0])
+        self.assertEqual(users[1]["text"], "")
+        self.assertEqual(users[1]["images"][0]["id"], img2["id"])
+
+    def test_queue_with_image(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        pid = self.json_call("", {"name": "q"}, 201)["id"]
+        _, raw = self.raw_call(f"/{pid}/images", self.PNG, {"Content-Type": "image/png"}, 201)
+        img_id = json.loads(raw)["id"]
+
+        r_in, w_in = io.StringIO(), None
+        prompt_seen = threading.Event()
+        release = threading.Event()
+
+        class FakeProc:
+            def __init__(self):
+                self.lines = []
+                self.stdin = self
+                self._queue = []
+                self._r = iter(self._gen())
+
+            def write(self, data):
+                self.lines.append(data)
+                msg = json.loads(data)
+                if msg.get("method") == "session/prompt" and msg.get("id") == 3:
+                    prompt_seen.set()
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+            def wait(self, timeout=None):
+                pass
+
+            def kill(self):
+                pass
+
+            def _gen(self):
+                yield json.dumps({"id": 1, "result": {"protocolVersion": 1}}) + "\n"
+                yield json.dumps({"id": 2, "result": {"sessionId": "s"}}) + "\n"
+                release.wait(5)
+                yield json.dumps({"id": 3, "result": {"stopReason": "end_turn"}}) + "\n"
+                yield json.dumps({"id": 10, "result": {"stopReason": "end_turn"}}) + "\n"
+
+            @property
+            def stdout(self):
+                return self
+
+            def __iter__(self):
+                return self._r
+
+        proc = FakeProc()
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(worker, "connect", return_value=proc):
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(self.json_call, f"/{pid}/chat", {"prompt": "first"})
+                self.assertTrue(prompt_seen.wait(5))
+                self.json_call(f"/{pid}/queue", {"prompt": "", "images": [img_id]})
+                proj = self.json_call("")[0]
+                self.assertEqual(proj["progress"]["queued"], ["[1 Bild]"])
+                self.assertNotIn("_queued_items", proj["progress"])
+                release.set()
+                fut.result(timeout=5)
+
+        prompts = [
+            json.loads(line)["params"]["prompt"]
+            for line in proc.lines
+            if json.loads(line).get("method") == "session/prompt"
+        ]
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[1][0]["type"], "image")
+        self.assertEqual(prompts[1][0]["mimeType"], "image/png")
