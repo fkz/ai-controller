@@ -35,8 +35,13 @@ function request({url,token,body,path:route,download}){
         res.setEncoding('utf8')
         for await(const part of res)text+=part
         if(res.statusCode===401)throw Error('Controller-Token ungültig')
-        if(res.statusCode>=300)throw Error('HTTP '+res.statusCode+' '+(JSON.parse(text).error||''))
-        return JSON.parse(text)
+        const status='HTTP '+res.statusCode
+        if(!text.trim())throw Error(status+' – Leere Antwort vom Controller')
+        let result
+        try{result=JSON.parse(text)}
+        catch{throw Error(status+' – Ungültige JSON-Antwort vom Controller')}
+        if(res.statusCode>=300)throw Error(result?.error?status+' '+result.error:status)
+        return result
       }
       consume().then(resolve,reject)
     })
