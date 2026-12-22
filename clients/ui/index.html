@@ -27,13 +27,13 @@
 <form id="composer" hidden>
 <div id="progress" hidden><span id="step" role="status"></span><time id="elapsed"></time></div>
 <div id="waiting"></div>
-<div id="speechError" role="alert"></div><div class="box"><textarea id="prompt" rows="2" placeholder="Aufgabe eingeben …" aria-label="Nachricht"></textarea>
+<div id="speechError" role="status"></div><div id="speechBar" hidden><span id="speechStatus" role="status"></span><button type="button" id="discardSpeech" aria-label="Diktat verwerfen">×</button></div><div class="box"><textarea id="prompt" rows="2" placeholder="Aufgabe eingeben …" aria-label="Nachricht"></textarea>
 <div id="turnActions" hidden>
 <button type="button" id="interrupt" aria-label="Stop" title="Auftrag stoppen und Warteschlange leeren"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg></button>
 <button type="button" id="steer" aria-label="Steer – sofort umlenken" title="Steer – Antwort unterbrechen und mit dieser Nachricht fortfahren"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 20v-6a6 6 0 0 1 6-6h9m-5-5 5 5-5 5"/></svg></button>
 <button type="button" class="primary" id="queue" aria-label="Queue – Nachricht einreihen" title="Queue – Nachricht einreihen (Enter)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h15M3 10h10M3 15h6m8-3v9m-4.5-4.5h9"/></svg></button>
 </div>
-<button hidden type="button" id="dictate" aria-label="Spracheingabe" title="Spracheingabe"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M9 22h6"/></svg></button>
+<button hidden type="button" id="stopSpeech" aria-label="Aufnahme stoppen und Text übernehmen">■</button><button hidden class="primary" type="button" id="sendSpeech" aria-label="Transkribieren und senden">↑</button><button hidden type="button" id="dictate" aria-label="Spracheingabe" title="Spracheingabe"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M9 22h6"/></svg></button>
 <button class="primary" id="send" aria-label="Senden">↑</button></div><div class="options"><select id="model" aria-label="Modell"></select><select id="effort" aria-label="Denkstufe" title="Denkstufe"></select><select id="permissionMode" hidden aria-label="Freigaben für diesen Chat" title="Freigaben für diesen Chat"><option value="auto">Auto</option><option value="accept-edits">Änderungen erlauben</option><option value="default">Nachfragen</option></select><div id="hint"></div></div></form>
 </main>
 <dialog id="connection" aria-labelledby="settingsTitle">
@@ -108,5 +108,6 @@
 </form></dialog>
 <script src="markdown-it.min.js"></script>
 <script src="markdown.js"></script>
+<script src="dictation.js"></script>
 <script src="app.js"></script>
 </body></html>

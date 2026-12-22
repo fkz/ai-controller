@@ -56,7 +56,10 @@ app.whenReady().then(()=>{
       preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false}})
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())
-  win.webContents.session.setPermissionRequestHandler((wc,permission,done)=>done(false))
+  win.webContents.session.setPermissionRequestHandler((wc,permission,done,details)=>{
+    done(wc===win.webContents && permission==='media' && details.isMainFrame!==false && wc.getURL().startsWith('file:') &&
+      details.mediaTypes?.length===1 && details.mediaTypes[0]==='audio')
+  })
   ipcMain.handle('controller',(e,input)=>{
     if(e.senderFrame!==win.webContents.mainFrame)throw Error('Unbekannter Absender')
     if(input.vault)return credentials(input)

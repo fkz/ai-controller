@@ -737,3 +737,25 @@ class WorkerKey(unittest.TestCase):
                 keys[0]["public_key"] = "ssh-ed25519 wrong"
                 with self.assertRaises(ValueError):
                     worker.create(dict(id="test", instance="third"))
+
+class DictationTests(unittest.TestCase):
+    @patch("api.http.client.HTTPSConnection")
+    @patch("account.access")
+    def test_chatgpt_dictation(self, access, https):
+        access.return_value = json.dumps({"tokens": {"access_token": "test", "account_id": "id"}})
+        response = https.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"text":"Hallo"}'
+        self.assertEqual(api.transcribe("AAA="), {"text": "Hallo"})
+        method, route, payload, headers = https.return_value.request.call_args.args
+        self.assertEqual((method, route), ("POST", "/backend-api/transcribe"))
+        self.assertIn(b"RIFF", payload)
+        self.assertEqual(headers["Authorization"], "Bearer test")
+        response.status = 403
+        with self.assertRaises(api.AgentError):
+            api.transcribe("AAA=")
+
+    def test_invalid_audio(self):
+        for value in (None, "", "!!!", "AA=="):
+            with self.assertRaises(ValueError):
+                api.transcribe(value)

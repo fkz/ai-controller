@@ -101,7 +101,10 @@ public class MainActivity extends Activity {
     }
 
     private void recordSpeech() {
-        scrib=new Scrib(this,(text,error)->{
+        int id=speechRequest;
+        scrib=new Scrib(this,(state,words)->ui.evaluateJavascript(
+            "window.speechProgress("+id+","+JSONObject.quote(state)+","+JSONObject.quote(words)+")",null),
+            (text,error)->{
             finishRequest(speechRequest,text==null ? null : JSONObject.quote(text),error);
             speechRequest=0;
             scrib=null;
@@ -119,7 +122,17 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 try {
                     JSONObject msg = new JSONObject(json);
-                    if (msg.optBoolean("dictate")) {
+                    if (msg.has("stopSpeech")) {
+                        if (scrib==null && msg.optBoolean("cancel") && speechRequest==msg.getInt("stopSpeech")) {
+                            finishRequest(speechRequest,null,null);
+                            speechRequest=0;
+                        }
+                        if (scrib!=null && speechRequest==msg.getInt("stopSpeech")) {
+                            if (msg.optBoolean("cancel")) scrib.finish(null,null);
+                            else scrib.stop();
+                        }
+                        finishRequest(id,null,null);
+                    } else if (msg.optBoolean("dictate")) {
                         if (speechRequest!=0) throw new IOException("Diktat läuft bereits");
                         speechRequest=id;
                         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==0) recordSpeech();

@@ -1,5 +1,9 @@
 """Single-controller service. Run from a persistent, private working directory."""
 
+import base64
+import http.client
+import io
+import wave
 import contextlib
 import fcntl
 import hmac
@@ -153,6 +157,44 @@ def history(p, chat_id=None):
 
 class AgentError(Exception):
     """Only locally generated diagnostics, never raw agent messages."""
+
+
+def transcribe(audio):
+    """Codex ChatGPT dictation. Keep credentials and temporary WAV data on the controller."""
+    if not isinstance(audio, str):
+        raise ValueError()
+    pcm = base64.b64decode(audio, validate=True)
+    if not pcm or len(pcm) % 2 or len(pcm) > 640000:
+        raise ValueError()
+    wav = io.BytesIO()
+    with wave.open(wav, "wb") as output:
+        output.setparams((1, 2, 16000, 0, "NONE", ""))
+        output.writeframes(pcm)
+    tokens = json.loads(account.access())["tokens"]
+    boundary = secrets.token_hex(24)
+    payload = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+        'Content-Type: audio/wav\r\n\r\n'
+    ).encode() + wav.getvalue() + f"\r\n--{boundary}--\r\n".encode()
+    conn = http.client.HTTPSConnection("chatgpt.com", timeout=60)
+    try:
+        conn.request("POST", "/backend-api/transcribe", payload, {
+            "Content-Type": "multipart/form-data; boundary=" + boundary,
+            "Authorization": "Bearer " + tokens["access_token"],
+            "ChatGPT-Account-Id": tokens["account_id"],
+            "User-Agent": "AI-Controller/" + VERSION,
+        })
+        response = conn.getresponse()
+        if response.status != 200:
+            raise AgentError(f"ChatGPT-Diktat nicht verfügbar (HTTP {response.status}).")
+        text = json.loads(response.read(1048576)).get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise AgentError("Keine Sprache erkannt.")
+        return {"text": text.strip()}
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        raise AgentError("ChatGPT-Diktat fehlgeschlagen.") from None
+    finally:
+        conn.close()
 
 
 class Conflict(Exception):
@@ -876,6 +918,12 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.loads(self.rfile.read(length))
                     if not isinstance(body, dict):
                         return self.reply(400, {})
+            if post and parts == ["projects", "transcribe"]:
+                try:
+                    result = transcribe(body.get("audio"))
+                except ValueError:
+                    return self.reply(400, {"error": "Ungültige Audiodaten"})
+                return self.reply(200, result)
             if not post and parts == ["projects", "model-options"]:
                 return self.reply(200, account.models(details=True))
             if not post and parts == ["projects", "models"]:

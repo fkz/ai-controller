@@ -153,3 +153,10 @@ article .worker-file{font: .92em/1.5 monospace;background:#101217;border-radius:
 #waiting:not(:empty){margin-bottom:8px}
 #waiting{white-space:pre-wrap;overflow-wrap:anywhere;max-height:12vh;overflow:auto;font-size:13px}#interrupt{color:#e86565}
 #dictate{width:42px;height:42px;padding:0;border-radius:13px}#dictate svg{vertical-align:middle}
+#speechBar:not([hidden]){display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+#speechStatus{font-size:14px;font-variant-numeric:tabular-nums}
+#speechStatus::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff6767;margin-right:8px}
+#discardSpeech{font-size:20px;padding:4px 12px}
+#stopSpeech,#sendSpeech{width:42px;height:42px;padding:0;border-radius:13px;font-size:22px}
+#stopSpeech{color:#ff7373}
+#composer.recording :is(#dictate,#turnActions,#send){display:none}

@@ -215,6 +215,7 @@ $('chatForm').onsubmit=async e=>{
   finally{$('addChat').disabled=false}
 }
 function select(id,cid) {
+  window.cancelDictation?.()
   if(current) drafts.set(draftKey(),$('prompt').value)
   current=id
   if(id)expanded.add(id)
@@ -980,6 +981,7 @@ for(const method of ['steer','queue','interrupt']){
 }
 $('composer').onsubmit=async e=>{
   e.preventDefault()
+  if(window.cancelDictation && !$('speechBar').hidden)return $('sendSpeech').click()
   const prompt=$('prompt').value.trim()
   if(prompt&&!$('turnActions').hidden)return $('queue').click()
   if(prompt&&!$('send').disabled){
@@ -1032,23 +1034,97 @@ $('feed').addEventListener('click',async event=>{
   catch(e){error=e.message;render()}
 })
 
-if(window.Android){
-  const mic=$('dictate'), field=$('prompt')
+if(window.Android || window.desktop){
+  const mic=$('dictate'), field=$('prompt'), bar=$('speechBar'), status=$('speechStatus')
+  const stop=$('stopSpeech'), send=$('sendSpeech')
+  let active
   mic.hidden=false
+  if(window.desktop)mic.title='Diktat · Audio wird nach Stopp oder Senden über den Controller an OpenAI übertragen'
+  function reset(){
+    clearInterval(active.timer)
+    active=null
+    field.readOnly=false
+    bar.hidden=stop.hidden=send.hidden=true
+    $('composer').classList.remove('recording')
+  }
+  function insert(d,words){
+    if(d.key!==draftKey() || field.value!==d.preview || !words)return false
+    const left=/\S$/.test(d.before.slice(0,d.start))?' ':''
+    const right=/^[\p{L}\p{N}]/u.test(d.before.slice(d.end))?' ':''
+    field.value=d.before
+    field.setRangeText(left+words+right,d.start,d.end,'end')
+    d.preview=field.value
+    field.dispatchEvent(new Event('input',{bubbles:true}))
+    return true
+  }
+  window.speechProgress=(id,mode,text)=>{
+    const d=active
+    if(!d || d.id!==id)return
+    if(d.key!==draftKey())return window.cancelDictation()
+    if(mode==='text')return insert(d,text.trim())
+    d.ready=true
+    stop.disabled=send.disabled=false
+    const started=Date.now()
+    const tick=()=>{
+      const seconds=Math.floor((Date.now()-started)/1000)
+      status.textContent=(mode==='live'?'Live-Diktat':d.desktop?'Aufnahme · OpenAI':'Aufnahme')+' · '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
+    }
+    tick()
+    d.timer=setInterval(tick,1000)
+  }
+  window.cancelDictation=$('discardSpeech').onclick=()=>{
+    const d=active
+    if(!d)return
+    if(d.key===draftKey() && field.value===d.preview)field.value=d.before
+    reset()
+    if(d.desktop)return d.desktop.stop(true)
+    transport({stopSpeech:d.id,cancel:true}).catch(()=>{})
+  }
+  stop.onclick=send.onclick=event=>{
+    const d=active
+    if(!d?.ready || d.stopping)return
+    d.stopping=true
+    d.send=event.currentTarget===send
+    clearInterval(d.timer)
+    stop.disabled=send.disabled=true
+    status.textContent=d.send?'Transkribiere und sende …':'Transkribiere …'
+    if(d.desktop)return d.desktop.stop()
+    transport({stopSpeech:d.id}).catch(e=>{ $('speechError').textContent=e.message })
+  }
   mic.onclick=async()=>{
-    const key=draftKey(), before=field.value
-    const start=field.selectionStart, end=field.selectionEnd
-    mic.disabled=true
+    if(active)return
+    const d=active={key:draftKey(),before:field.value,preview:field.value,start:field.selectionStart,end:field.selectionEnd}
+    field.readOnly=stop.disabled=send.disabled=true
+    bar.hidden=stop.hidden=send.hidden=false
+    $('composer').classList.add('recording')
     $('speechError').textContent=''
+    status.textContent=window.desktop?'Mikrofon startet …':'Scrib startet …'
+    let submit=false
     try{
-      const words=(await transport({dictate:true}))?.trim()
-      if(!words || key!==draftKey() || field.value!==before)return
-      const left=/\S$/.test(before.slice(0,start))?' ':''
-      const right=/^[\p{L}\p{N}]/u.test(before.slice(end))?' ':''
-      field.setRangeText(left+words+right,start,end,'end')
-      field.dispatchEvent(new Event('input',{bubbles:true}))
-      field.focus()
-    }catch(error){$('speechError').textContent=error.message}
-    finally{mic.disabled=false}
+      if(window.desktop){
+        d.id=Symbol()
+        d.desktop=desktopDictation(()=>window.speechProgress(d.id,'file',''),audio=>{
+          if(active!==d || d.key!==draftKey())throw Error('Diktat abgebrochen.')
+          clearInterval(d.timer)
+          stop.disabled=send.disabled=true
+          status.textContent=d.send?'OpenAI transkribiert und sendet …':'OpenAI transkribiert …'
+          return request('/transcribe',{audio})
+        })
+      }
+      const result=d.desktop?d.desktop.result:transport({dictate:true})
+      if(!d.desktop)d.id=seq
+      const words=(await result)?.trim()
+      if(active!==d)return
+      if(!words && d.key===draftKey() && field.value===d.preview)field.value=d.before
+      submit=insert(d,words) && d.send
+    }catch(error){
+      if(active===d)$('speechError').textContent=error.message
+    }finally{
+      if(active===d)reset()
+    }
+    if(submit){
+      if($('send').disabled && $('turnActions').hidden)$('speechError').textContent='Senden gerade nicht möglich. Der Text bleibt im Entwurf.'
+      else $('composer').requestSubmit()
+    }
   }
 }
