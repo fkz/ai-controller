@@ -336,8 +336,7 @@ async function importBrowserFiles(fileList){
       const item=await transport({images:'import',name:file.name||'bild.png',data:btoa(binary)})
       if(item?.id)added.push(item)
     }catch(err){
-      error=err.message
-      render()
+      if(typeof recordError==='function')recordError({operation:'Bild importieren',error:err,detail:file.name?'Datei: '+file.name:''})
     }
   }
   if(added.length){

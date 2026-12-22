@@ -546,7 +546,26 @@ public class MainActivity extends Activity {
                     }
                 }
                 int status=conn.getResponseCode();
-                if (status<200 || status>=300) throw new IOException(status==401?"Controller-Token ungültig":"HTTP "+status);
+                if (status<200 || status>=300) {
+                    String detail=null;
+                    try (InputStream err=conn.getErrorStream()) {
+                        if (err!=null) {
+                            ByteArrayOutputStream out=new ByteArrayOutputStream();
+                            byte[] buf=new byte[4096];
+                            int count;
+                            while ((count=err.read(buf))!=-1 && out.size()<8192) out.write(buf,0,count);
+                            String body=out.toString("UTF-8").trim();
+                            if (!body.isEmpty()) {
+                                try { detail=new JSONObject(body).optString("error",""); } catch (Exception ignored) {}
+                                if (detail==null || detail.isEmpty()) {
+                                    String flat=body.replaceAll("\\s+"," ");
+                                    detail=flat.length()>200?flat.substring(0,200)+"…":flat;
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                    throw new IOException(status==401?"Controller-Token ungültig":detail!=null&&!detail.isEmpty()?"HTTP "+status+" "+detail:"HTTP "+status);
+                }
                 if (msg.optBoolean("binaryDataUrl")) {
                     String contentType = conn.getContentType();
                     if (contentType == null) contentType = "";

@@ -98,9 +98,15 @@ nav .children .waiting{color:#9a5b00}
 #connection section h2{font-size:17px}
 #accountStatus{font-weight:600;color:var(--accent);margin-bottom:8px}
 #accountProblem{color:#b91c1c}
-#timings{max-height:45vh;overflow:auto;margin-bottom:12px}
+#timings,#errorList{max-height:45vh;overflow:auto;margin-bottom:12px}
 .timing{display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:10px 0;border-bottom:1px solid var(--stroke)}
 .timing b{font-variant-numeric:tabular-nums;color:var(--accent)}.timing time{grid-column:1/-1}
+.error-entry{display:grid;grid-template-columns:1fr auto;gap:4px 12px;padding:10px 0;border-bottom:1px solid var(--stroke);overflow-wrap:anywhere}
+.error-entry b{font-variant-numeric:tabular-nums;color:#b91c1c;white-space:nowrap}
+.error-entry p{grid-column:1/-1;margin:0;color:#182026;font-size:14px}
+.error-entry .error-meta{grid-column:1/-1;display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--mute)}
+.error-entry code{font:12px/1.45 monospace;color:var(--mute);background:#eef1f4;padding:4px 7px;border-radius:6px;display:block;overflow-wrap:anywhere}
+.error-entry time{grid-column:1/-1}
 
 #menu{display:block}
 .overview main{display:none}

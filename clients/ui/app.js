@@ -61,12 +61,108 @@ function renderModels(p,busy){
   level.disabled=busy||!levels.length
 }
 let account={state:'disconnected'}
-let seq = 0, config, projects = [], current, files = false, usage=false, secretsTab=false, lastView = '', error = '', notifier = null
+let seq = 0, config, projects = [], current, files = false, usage=false, secretsTab=false, lastView = '', notifier = null
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
 const slowLimit=1000, runningRequests=new Set()
-let timings=[]
+const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
+const routeNames={
+  history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
+  images:'Bilder',secrets:'Secrets',account:'Kontostatus',google:'Google-Konto',
+  models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',
+  chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
+  archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken',
+  steer:'Steer',queue:'Queue',interrupt:'Auftrag stoppen',transcribe:'Transkribieren'
+}
+let timings=[], errorLogs=[]
 try{timings=JSON.parse(localStorage.getItem('slowRequests')||'[]').slice(0,100)}catch{}
+try{errorLogs=JSON.parse(localStorage.getItem('errorLog')||'[]').slice(0,errorLimit)}catch{}
 const duration=ms=>ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(1)+' s'
+function cleanError(e){
+  const text=String(e?.message??e??'').trim()
+  return text
+    .replace(/^Error invoking remote method [^:]+:\s*(?:[A-Za-z0-9_$.]*Error:\s*)?/,'')
+    .replace(/^java\.io\.IOException:\s*/,'')
+    ||'Unbekannter Fehler'
+}
+function extractStatus(message){
+  const match=/\bHTTP (\d{3})\b/.exec(message)
+  if(match)return Number(match[1])
+  if(message.includes('Controller-Token ungültig'))return 401
+  return null
+}
+function updateErrorTab(){
+  const tab=$('errorsTab')
+  if(tab)tab.textContent=errorLogs.length?'Fehler ('+errorLogs.length+')':'Fehler'
+}
+function recordError({operation='Fehler',error:err,message,method='',url='',ms=null,context='',detail='',time=Date.now()}={}){
+  if(err&&typeof err==='object'){
+    if(loggedErrors.has(err))return
+    loggedErrors.add(err)
+  }
+  const text=message||cleanError(err)
+  const status=extractStatus(text)
+  const item={
+    operation,message:text,time,count:1,
+    ...(status?{status}:{}),
+    ...(method?{method}:{}),
+    ...(url?{url}:{}),
+    ...(Number.isFinite(ms)?{ms:Math.round(ms)}:{}),
+    ...(context?{context}:{}),
+    ...(detail?{detail}:{})
+  }
+  const sameIndex=errorLogs.findIndex((existing,i)=>
+    i<5&&time-existing.time<=errorGroupWindow&&
+    existing.operation===item.operation&&
+    (existing.method||'')===(item.method||'')&&
+    (existing.url||'')===(item.url||'')&&
+    (existing.status||null)===(item.status||null)&&
+    existing.message===item.message&&
+    (existing.context||'')===(item.context||'')&&
+    (existing.detail||'')===(item.detail||'')
+  )
+  if(sameIndex>=0){
+    const [existing]=errorLogs.splice(sameIndex,1)
+    existing.firstTime=existing.firstTime||existing.time
+    existing.time=time
+    existing.count=(existing.count||1)+1
+    if(item.ms!=null)existing.ms=item.ms
+    errorLogs.unshift(existing)
+  }else{
+    errorLogs.unshift(item)
+    errorLogs=errorLogs.slice(0,errorLimit)
+  }
+  try{localStorage.setItem('errorLog',JSON.stringify(errorLogs))}catch{}
+  console.error('Fehler',item.operation,item.message,item.url||'')
+  updateErrorTab()
+  showErrors()
+}
+function showErrors(){
+  if(!$('connection')?.open||$('errors')?.hidden)return
+  $('errorList').replaceChildren(...errorLogs.map(r=>{
+    const row=el('div','','error-entry')
+    row.append(el('strong',r.operation||'Fehler'),el('b',r.status?'HTTP '+r.status:'Fehler'),el('p',r.message||''))
+    const meta=el('div','','error-meta')
+    if(r.url)meta.append(el('code',(r.method?r.method+' ':'')+r.url))
+    const parts=[]
+    if(r.context)parts.push(r.context)
+    if(Number.isFinite(r.ms))parts.push('Dauer: '+duration(r.ms))
+    if(r.detail)parts.push(r.detail)
+    if(parts.length)meta.append(el('span',parts.join(' · ')))
+    if(r.url||parts.length)row.append(meta)
+    const at=new Date(r.time)
+    let when=at.toLocaleString('de-DE')
+    if(r.count>1){
+      const first=new Date(r.firstTime||r.time)
+      const since=first.toDateString()===at.toDateString()?first.toLocaleTimeString('de-DE'):first.toLocaleString('de-DE')
+      when+=' · '+r.count+'× (seit '+since+')'
+    }
+    const stampNode=el('time',when)
+    stampNode.dateTime=at.toISOString()
+    row.append(stampNode)
+    return row
+  }))
+  $('noErrors').hidden=errorLogs.length>0
+}
 function recordTiming(entry){
   if(entry.ms<slowLimit)return
   timings.unshift(entry)
@@ -86,28 +182,55 @@ function showDiagnostics(){
   $('noTimings').hidden=rows.length>0
 }
 $('clearTimings').onclick=()=>{timings=[];try{localStorage.removeItem('slowRequests')}catch{};showDiagnostics()}
+$('clearErrors').onclick=()=>{errorLogs=[];try{localStorage.removeItem('errorLog')}catch{};updateErrorTab();showErrors()}
+updateErrorTab()
+window.addEventListener?.('error',e=>recordError({operation:'App-Fehler',error:e.error||e.message,detail:e.filename?e.filename+':'+e.lineno+':'+e.colno:''}))
+window.addEventListener?.('unhandledrejection',e=>recordError({operation:'Unbehandelter Fehler',error:e.reason}))
 setInterval(()=>{updateLoading();showDiagnostics()},250)
 window.receive = (id, result, failure) => {
   const callback = pending.get(id)
   pending.delete(id)
-  if (callback) failure ? callback.reject(new Error(failure)) : callback.resolve(result)
+  if (callback) failure ? callback.reject(new Error(cleanError(failure))) : callback.resolve(result)
 }
 function transport(input) {
-  if (window.desktop) return window.desktop.request(input)
+  if (window.desktop) return window.desktop.request(input).catch(e=>{throw new Error(cleanError(e))})
   return new Promise((resolve,reject) => {
     pending.set(++seq,{resolve,reject})
     window.Android.request(seq,JSON.stringify(input))
   })
 }
+function requestContext(route,queryString,body){
+  if(route.length<2)return ''
+  const proj=projects.find(p=>p.id===route[0])
+  if(!proj)return ''
+  const cid=body?.chatId||new URLSearchParams(queryString).get('chatId')
+  const endpoint=route.at(-1)
+  const chat=cid?proj.chats?.find(c=>c.id===cid):
+    ['history','chat','steer','queue','interrupt','answer','archive','read','later'].includes(endpoint)?proj.chats?.find(c=>c.id==='main'):null
+  return chat?'Projekt: '+proj.name+' · Chat: '+chat.name:'Projekt: '+proj.name
+}
 async function request(path='',body=null,download='',credentials=config,extra=null) {
-  const route=path.split('?')[0].split('/').filter(Boolean)
+  const [cleanPath,queryString='']=path.split('?')
+  const route=cleanPath.split('/').filter(Boolean)
   const labelKey=route[1]==='images'?'images':route.at(-1)
-  const operation=((body||extra?.uploadImage)?'POST ':'GET ')+({history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',images:'Bilder',secrets:'Secrets',account:'Kontostatus',models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen'}[labelKey]||'Projekte')
+  const method=(body||extra?.uploadImage)?'POST':'GET'
+  const operation=method+' '+(routeNames[labelKey]||(body&&!route.length?'Projekt anlegen':'Projekte'))
+  const fullPath='/projects'+path
+  const url=(credentials?.url||'')+fullPath
   const entry={operation,time:Date.now(),started:performance.now()}
   if(!download&&!extra?.binaryDataUrl)runningRequests.add(entry)
   let result='OK'
-  try{return await transport({...credentials,path:'/projects'+path,body,download,...(extra||{})})}
-  catch(e){result='Fehler';throw e}
+  try{return await transport({...credentials,path:fullPath,body,download,...(extra||{})})}
+  catch(e){
+    result='Fehler'
+    recordError({
+      operation,error:e,method,url,
+      ms:(download||extra?.binaryDataUrl)?null:performance.now()-entry.started,
+      context:requestContext(route,queryString,body),
+      detail:download?'Datei: '+download:''
+    })
+    throw e
+  }
   finally{
     runningRequests.delete(entry)
     if(!download&&!extra?.binaryDataUrl)recordTiming({operation,time:entry.time,ms:performance.now()-entry.started,result})
@@ -133,7 +256,7 @@ if(window.Android){
         $('updateStatus').textContent=title+' verfügbar. Android fragt beim ersten Mal nach der Installation aus dieser Quelle.'
         $('installUpdate').hidden=$('updateNotice').hidden=false
       }else $('updateStatus').textContent='Die App ist aktuell.'
-    }catch(e){$('updateStatus').textContent=e.message}
+    }catch(e){$('updateStatus').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Update-Prüfung',error:e})}
     finally{$('checkUpdate').disabled=false}
   }
   $('installUpdate').onclick=async()=>{
@@ -142,7 +265,7 @@ if(window.Android){
     try{
       await transport({installUpdate:available})
       $('updateStatus').textContent='Bestätige die Installation in Android.'
-    }catch(e){$('updateStatus').textContent=e.message}
+    }catch(e){$('updateStatus').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Update installieren',error:e})}
     finally{$('checkUpdate').disabled=$('installUpdate').disabled=false}
   }
   $('checkUpdate').onclick=checkUpdate
@@ -222,7 +345,6 @@ function select(id,cid) {
   if(id)expanded.add(id)
   if(cid)selectedChats.set(id,cid)
   $('prompt').value=drafts.get(draftKey())||''
-  error=''
   files=false
   usage=false
   secretsTab=false
@@ -326,7 +448,7 @@ $('archiveChat').onclick=async()=>{
     if(target)target.archived=archived
     if(archived&&current===id&&chatId()===chat.id)select()
     else render()
-  }catch(e){error=e.message;render()}
+  }catch{render()}
   finally{$('archiveChat').disabled=false;refreshList()}
 }
 $('markRead').onclick=()=>setReplyStatus('read')
@@ -339,8 +461,7 @@ async function setReplyStatus(action){
   $('markRead').disabled=$('saveLater').disabled=true
   try{
     await request('/'+current+'/'+action,body)
-    error=''
-  }catch(e){error=e.message;render()}
+  }catch{render()}
   finally{
     await refreshList()
     $('markRead').disabled=$('saveLater').disabled=false
@@ -512,17 +633,13 @@ function render(){
   renderQuestion(p)
   $('composer').hidden=!p||!inChat||!$('questionForm').hidden
   $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
-  $('warning').textContent=error||(p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':'')
+  $('warning').textContent=p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':account.state==='error'?'ChatGPT-Anmeldung prüfen und erneut verbinden.':''
   $('warning').hidden=!$('warning').textContent
   $('account').textContent=account.state==='connected'?'ChatGPT abmelden':account.state==='pending'?'Anmeldung läuft …':account.state==='checking'?'Kontostatus wird geprüft …':'ChatGPT anmelden'
   $('account').disabled=account.state==='pending'||account.state==='checking'||!!accountRequest?.manual
   $('accountStatus').textContent=({connected:'Angemeldet',pending:'Anmeldung läuft …',checking:'Kontostatus wird geprüft …',error:'Anmeldung fehlgeschlagen',disconnected:'Nicht angemeldet'})[account.state]||''
   $('login').hidden=!account.code
   $('code').textContent=account.code||''
-  if(account.state==='error'&&!error){
-    $('warning').textContent='ChatGPT-Anmeldung prüfen und erneut verbinden.'
-    $('warning').hidden=false
-  }
   if(!p){
     $('feed').replaceChildren(empty('Dein erstes Projekt','Lege ein Projekt an, um mit dem Agenten zu arbeiten.',true))
     return
@@ -863,7 +980,7 @@ async function refreshList(){
       if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!usage),actions})
       render()
     }
-  }catch(e){if(config===origin){error=e.message;render()}}
+  }catch{}
   finally{if(listRequest===task)listRequest=null}
 }
 async function refreshAccount(){
@@ -877,7 +994,7 @@ async function refreshAccount(){
     account=info
     $('serverVersion').textContent=account.serverVersion||'unbekannt'
     render()
-  }catch(e){if(config===origin&&accountRequest===task){if(account.state==='checking')account={state:'error'};error=e.message;render()}}
+  }catch{if(config===origin&&accountRequest===task&&account.state==='checking'){account={state:'error'};render()}}
   finally{if(accountRequest===task)accountRequest=null}
 }
 async function refreshView(){
@@ -894,7 +1011,7 @@ async function refreshView(){
       loadedView=key
       viewFailed=false
     }
-  }catch(e){if(config===origin&&viewRequests===requests&&viewKey()===key){viewFailed=true;error=e.message;render()}}
+  }catch{if(config===origin&&viewRequests===requests&&viewKey()===key){viewFailed=true;render()}}
   finally{requests.delete(key);updateLoading()}
 }
 function refresh(){
@@ -1068,7 +1185,6 @@ async function manageLogin(){
   const task={manual:true}
   accountRequest=task
   $('account').disabled=true
-  error=''
   $('accountProblem').hidden=true
   try{
     const info=await request('/account',{action:logout?'logout':'login'})
@@ -1077,7 +1193,7 @@ async function manageLogin(){
       account=info
       if(!logout&&info.state==='pending')$('connection').close()
     }
-  }catch(e){if(config===origin){error=e.message;$('accountProblem').textContent=e.message;$('accountProblem').hidden=false}}
+  }catch(e){if(config===origin){$('accountProblem').textContent=e.message;$('accountProblem').hidden=false}}
   finally{if(accountRequest===task)accountRequest=null;render()}
 }
 $('account').onclick=manageLogin
@@ -1160,7 +1276,7 @@ async function downloadProjectFile(p,path,source,button){
   try{
     const qs='path='+encodeURIComponent(path)+(source==='live'?'&source=live':'')
     await request('/'+p.id+'/download?'+qs,null,path.split('/').pop())
-  }catch(e){error=e.message;render()}
+  }catch{}
   finally{if(button)button.disabled=false}
 }
 async function openFilePreview(p,path,source){
@@ -1420,7 +1536,7 @@ function renderProjectSecretsView(data,p,feed){
           await request('/'+p.id+'/secrets',{action:'revoke',name})
           lastView=''
           refresh()
-        }catch(e){error=e.message;render();revoke.disabled=false}
+        }catch{revoke.disabled=false}
       }
       acts.append(revoke)
       row.append(col,acts)
@@ -1453,7 +1569,7 @@ function renderProjectSecretsView(data,p,feed){
           await request('/'+p.id+'/secrets',{action:'grant',name:item.name})
           lastView=''
           refresh()
-        }catch(e){error=e.message;render();grant.disabled=false}
+        }catch{grant.disabled=false}
       }
       row.append(col,el('div','','secret-actions'))
       row.lastChild.append(grant)
@@ -1819,7 +1935,7 @@ function selectSettings(section){
   $('settingsTabs').hidden=!wideSettings.matches&&!!section
   $('settingsBack').hidden=wideSettings.matches||!section
   $('settingsDetail').hidden=!section
-  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['secretsSettingsTab','secretsSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['versionsTab','versions']]){
+  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['secretsSettingsTab','secretsSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
     const active=panel===section
     $(tab).setAttribute('aria-pressed',String(active))
     $(panel).hidden=!active
@@ -1827,6 +1943,7 @@ function selectSettings(section){
   $('join').hidden=section!=='connect'
   $('connection').scrollTop=0
   showDiagnostics()
+  showErrors()
 }
 function openSettings(section){
   if(!config)return
@@ -1878,6 +1995,7 @@ $('accountTab').onclick=()=>{selectSettings('accountSettings');googleAccount()}
 $('secretsSettingsTab').onclick=()=>{selectSettings('secretsSettings');loadServerSecrets()}
 $('notificationsTab').onclick=()=>{selectSettings('notificationsSettings');if(typeof notifier!=='undefined'&&notifier)notifier.refreshSettings()}
 $('diagnosticsTab').onclick=()=>selectSettings('diagnostics')
+$('errorsTab').onclick=()=>selectSettings('errors')
 $('cancel').onclick=()=>$('connection').close()
 let saved
 function updateTokenField(){
@@ -1891,7 +2009,7 @@ $('forget').onclick=async()=>{
     if(typeof notifier!=='undefined'&&notifier)notifier.reset()
     await transport({vault:'forget'})
     location.reload()
-  }catch(e){$('problem').textContent=e.message}
+  }catch(e){$('problem').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Verbindung löschen',error:e})}
 }
 $('connect').onsubmit=e=>{
   e.preventDefault()
@@ -1943,7 +2061,7 @@ async function connect(credentials){
     select()
     if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{seed:true,current,chatId:current?chatId():null,viewingChat:false,actions})
     if(typeof checkSharedImages==='function')checkSharedImages()
-  }catch(e){$('problem').textContent=e.message}
+  }catch(e){$('problem').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Verbinden',error:e,url:credentials?.url})}
   finally{$('join').disabled=$('forget').disabled=false;$('join').textContent='Verbinden →'}
 }
 $('newProject').onclick=()=>{$('create').showModal();$('name').focus()}
@@ -1958,7 +2076,7 @@ $('projectForm').onsubmit=async e=>{
     $('name').value=''
     projects.push(p)
     select(p.id)
-  }catch(e){error=e.message;render()}
+  }catch{}
 }
 async function action(method,body={},localImages=[]){
   const p=project()
@@ -1966,7 +2084,6 @@ async function action(method,body={},localImages=[]){
   const isChat=method==='chat'
   const actionKey=isChat?draftKey():p.id
   if(actions.has(actionKey))return
-  error=''
   const task={started:Date.now()/1000,label:{stop:'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
   const key=draftKey()
   if(isChat){
@@ -2008,8 +2125,7 @@ async function action(method,body={},localImages=[]){
     await request('/'+p.id+'/'+method,body)
     if(isChat){choices.delete(key);modeChoices.delete(key)}
   }
-  catch(e){
-    const message=e.message.replace(/^Error invoking remote method .*?Error: /,'')
+  catch{
     if(isChat&&!task.accepted){
       let saved=false
       if(body.prompt){
@@ -2022,7 +2138,6 @@ async function action(method,body={},localImages=[]){
       }
       if(saved)restored.set(key,{requestId:body.requestId,text:body.prompt||'',hadImages:localImages.length>0})
     }
-    if(key===draftKey())error=message
   }finally{if(isChat)limitsLoadedAt=0;actions.delete(actionKey);render();refresh()}
 }
 $('toggle').onclick=()=>action(project().status==='off'?'start':'stop')
@@ -2034,7 +2149,6 @@ for(const method of ['steer','queue','interrupt']){
     if(!prompt&&!attached.length&&method!=='interrupt')return input.focus()
     const button=$(method)
     button.disabled=true
-    error=''
     try{
       const payload={chatId:chatId(),prompt}
       if(attached.length)payload.images=await uploadDraftImages(current,attached)
@@ -2042,7 +2156,7 @@ for(const method of ['steer','queue','interrupt']){
       if(prompt&&drafts.get(key)===original)drafts.delete(key)
       if(prompt&&key===draftKey()&&input.value===original)input.value=''
       if(attached.length&&typeof setDraftImages==='function')setDraftImages(key,[])
-    }catch(e){if(key===draftKey())error=e.message}
+    }catch{}
     finally{button.disabled=false;render();refresh()}
   }
 }
@@ -2081,9 +2195,10 @@ async function restore(){
       updateTokenField()
       await connect(saved)
     }
-  }catch{
+  }catch(e){
     $('forget').hidden=false
     $('problem').textContent='Gespeicherte Anmeldung konnte nicht geladen werden.'
+    if(typeof recordError==='function')recordError({operation:'Gespeicherte Anmeldung laden',error:e})
   }
   if(!config)$('connection').showModal()
 }
@@ -2123,7 +2238,7 @@ $('feed').addEventListener('click',async event=>{
   if(!link)return
   event.preventDefault()
   try{await transport({external:link.href})}
-  catch(e){error=e.message;render()}
+  catch(e){recordError({operation:'Link öffnen',error:e,url:link.href})}
 })
 
 $('serverSecretModeText').onclick=()=>{
@@ -2263,7 +2378,10 @@ if(window.Android || window.desktop){
     setDisabled(true)
     status.textContent=statusLabel(d.action,false)
     if(d.desktop)return d.desktop.stop()
-    transport({stopSpeech:d.id}).catch(e=>{ $('speechError').textContent=e.message })
+    transport({stopSpeech:d.id}).catch(e=>{
+      $('speechError').textContent=e.message
+      if(typeof recordError==='function')recordError({operation:'Spracheingabe',error:e})
+    })
   }
   mic.onclick=async()=>{
     if(active)return
@@ -2294,6 +2412,7 @@ if(window.Android || window.desktop){
       if(insert(d,words))action=d.action
     }catch(error){
       if(active===d)$('speechError').textContent=error.message
+      if(typeof recordError==='function')recordError({operation:'Spracheingabe',error})
     }finally{
       if(active===d)reset()
     }

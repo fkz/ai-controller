@@ -56,6 +56,7 @@
 <button type="button" id="secretsSettingsTab" aria-pressed="false">Secrets</button>
 <button type="button" id="notificationsTab" aria-pressed="false">Benachrichtigungen</button>
 <button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
+<button type="button" id="errorsTab" aria-pressed="false">Fehler</button>
 <button type="button" id="versionsTab" aria-pressed="false">Versionen</button>
 </div>
 <div id="settingsDetail">
@@ -132,6 +133,12 @@
 <p>Laufende Anfragen und die letzten 100 Vorgänge ab einer Sekunde. Die Messung erfolgt in dieser App und umfasst Übertragung und Verarbeitung bis zur Antwort.</p>
 <div id="timings"></div><p id="noTimings">Noch keine langsamen Anfragen aufgezeichnet.</p>
 <button id="clearTimings">Verlauf löschen</button>
+</section>
+<section id="errors" hidden>
+<h2>Fehler</h2>
+<p>Die letzten 100 aufgetretenen Fehler mit Zeitpunkt und Details wie Zieladresse, HTTP-Status und Dauer. Einträge verbleiben lokal in dieser App.</p>
+<div id="errorList"></div><p id="noErrors">Noch keine Fehler aufgezeichnet.</p>
+<button type="button" id="clearErrors">Verlauf löschen</button>
 </section>
 <section id="versions" hidden>
 <h2>Versionen</h2>
