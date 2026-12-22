@@ -253,6 +253,27 @@ class Lifecycle(unittest.TestCase):
         report = self.call("/" + p["id"] + "/usage")
         self.assertEqual([x["usage"]["totalTokens"] for x in report["prompts"]], [12, 7])
 
+    def test_antigravity_thought_level(self):
+        path = "/" + self.call("", {"name": "thinking", "auth": "google"}, 201)["id"]
+        for effort in (None, "high"):
+            proc = adapter("test", "done")
+            rows = list(map(json.loads, proc.stdout))
+            level = dict(id="thought_level", currentValue="low",
+                         options=[dict(value="low"), dict(value="high")])
+            rows[3]["result"]["configOptions"] = [
+                dict(id="model", currentValue="gemini", options=[dict(value="gemini")]), level]
+            if effort:
+                rows.insert(4, dict(id=6, result=dict(configOptions=[dict(level, currentValue=effort)])))
+            proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
+            with patch.object(api, "start"), patch.object(agy_login, "access", return_value="token"), \
+                    patch.object(worker, "connect", return_value=proc):
+                self.call(path + "/chat", dict(prompt="task", effort=effort))
+            state = self.call()[0]
+            self.assertEqual(state["efforts"]["gemini"], ["low", "high"])
+            self.assertEqual(state["sessionEffort"], effort or "low")
+        calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
+        self.assertEqual(calls[-2]["params"], dict(sessionId="test", configId="thought_level", value="high"))
+
     def test_antigravity_modes(self):
         path = "/" + self.call("", {"name": "modes", "auth": "google"}, 201)["id"]
         self.call(path + "/chat", dict(prompt="task", permissionMode="bypass"), 400)

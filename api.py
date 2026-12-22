@@ -623,8 +623,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             ):
                 raise Conflict("Modellwechsel fehlgeschlagen")
         actual_model = selected or option.get("currentValue")
+        effort_id = "thought_level" if AGENTS[auth] == "antigravity" else "reasoning_effort"
         level = next((o for o in session.get("configOptions", [])
-                      if o["id"] == "reasoning_effort"), {})
+                      if o["id"] == effort_id), {})
         levels = [item["value"] for item in level.get("options", [])]
         if actual_model:
             discovered[actual_model] = levels
@@ -634,9 +635,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         if effort and effort != level.get("currentValue"):
             changed = rpc(
                 6, "session/set_config_option",
-                dict(sessionId=thread["session"], configId="reasoning_effort", value=effort),
+                dict(sessionId=thread["session"], configId=effort_id, value=effort),
             )
-            if not any(o["id"] == "reasoning_effort" and o["currentValue"] == effort
+            if not any(o["id"] == effort_id and o["currentValue"] == effort
                        for o in changed["configOptions"]):
                 raise Conflict("Denkstufe konnte nicht eingestellt werden")
         thread["model"] = actual_model

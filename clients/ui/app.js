@@ -34,7 +34,7 @@ $('model').onchange=()=>{
   renderModels({...project(),...selectedChat()},false)
 }
 $('effort').onchange=()=>choices.set(draftKey(),{model:$('model').value,effort:$('effort').value})
-const effortNames={none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch'}
+const effortNames={none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch',extra:'Extra',max:'Maximal'}
 function renderModels(p,busy){
   const available=p.models?.length?p.models:p.agent==='antigravity'?[]:models
   const menu=$('model')
@@ -47,7 +47,7 @@ function renderModels(p,busy){
   menu.value=available.includes(value)?value:''
   menu.disabled=busy||!available.length
   const level=$('effort')
-  const levels=p.efforts?.[menu.value]??catalog[menu.value]??[]
+  const levels=p.efforts?.[menu.value]??(p.agent==='antigravity'?[]:catalog[menu.value]??[])
   const active=menu.value===p.model?p.sessionEffort:null
   const label=active?'Denken: Sitzung ('+(effortNames[active]||active)+')':'Denken: Sitzung'
   const key=JSON.stringify([menu.value,levels,label])
