@@ -53,3 +53,31 @@ test('historyNodes renders secret grant and denial audit events safely',()=>{
   assert.equal(nodes[0].text,'Secret „github-token“ freigegeben (/home/runner/.secrets/github-token)')
   assert.equal(nodes[1].text,'Secret-Anfrage für „prod-key“ abgelehnt')
 })
+
+test('historyNodes renders script run and denial audit events cleanly',()=>{
+  const el=(tag,text,cls='')=>({tag,text,cls,dataset:{},children:[],append(...xs){this.children.push(...xs)}})
+  const ctx=vm.createContext({el,renderMessage(){},setInterval(){},document:{querySelectorAll:()=>[]}})
+  vm.runInContext(part('function messageTime','function show(data'),ctx)
+  const nodes=ctx.historyNodes([
+    {seq:1,time:100,event:{scriptDecision:'denied',scriptName:'deploy-prod'}},
+    {seq:2,time:101,event:{scriptRun:{name:'deploy-prod',target:'controller',exitCode:0,timedOut:false,durationMs:1460}}},
+    {seq:3,time:102,event:{scriptRun:{name:'build-worker',target:'worker',exitCode:null,timedOut:true,durationMs:5000}}},
+  ],{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,3)
+  assert.equal(nodes[0].text,'Skript-Ausführung für „deploy-prod“ abgelehnt')
+  assert.equal(nodes[1].text,'Skript „deploy-prod“ (Controller) · Exit 0 · 1,5 s')
+  assert.equal(nodes[2].text,'Skript „build-worker“ (Worker-VM) · Zeitüberschreitung · 5,0 s')
+})
+
+test('scriptSecretEnvName and parseScriptArgs format env vars and split quoted args',()=>{
+  const ctx=vm.createContext({})
+  vm.runInContext(part('function scriptSecretEnvName','function renderSecretCheckboxes'),ctx)
+  assert.equal(ctx.scriptSecretEnvName('deploy-token'),'AI_SECRET_DEPLOY_TOKEN')
+  assert.equal(ctx.scriptSecretEnvName('prod.env'),'AI_SECRET_PROD_ENV')
+  assert.equal(ctx.scriptSecretEnvName('123key'),'AI_SECRET_S_123KEY')
+  assert.deepEqual(Array.from(ctx.parseScriptArgs('')),[])
+  assert.deepEqual(
+    Array.from(ctx.parseScriptArgs('staging --tag "v1.2.3 beta" \'no $expand\'')),
+    ['staging','--tag','v1.2.3 beta','no $expand']
+  )
+})

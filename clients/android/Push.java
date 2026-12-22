@@ -584,6 +584,26 @@ final class Push {
             return body;
         }
 
+        JSONObject scriptReq = question.optJSONObject("scriptRequest");
+        if (scriptReq != null) {
+            String name = scriptReq.optString("name", "").trim();
+            String why = cleanLines(scriptReq.optString("reason", ""), 2);
+            String body = !name.isEmpty()
+                ? "Skript „" + name + "“ ausführen" + (!why.isEmpty() ? ": " + truncateText(why, 200) : "")
+                : "Skript-Freigabe erforderlich";
+            if (!qid.isEmpty()) {
+                try {
+                    JSONObject content = new JSONObject();
+                    content.put("autoApprove", false);
+                    actionsOut.add(new NotifyAction("Ausführen", "answer",
+                        buildAnswerPayload(qid, cid, "accept", content)));
+                    actionsOut.add(new NotifyAction("Ablehnen", "answer",
+                        buildAnswerPayload(qid, cid, "cancel", new JSONObject())));
+                } catch (Exception ignored) {}
+            }
+            return body;
+        }
+
         if (question.optBoolean("permission", false)) {
             JSONObject fields = question.optJSONObject("fields");
             JSONObject permField = fields != null ? fields.optJSONObject("permission") : null;

@@ -586,6 +586,193 @@ def sync_secrets(p, secret_map):
     )
 
 
+RUN_ISOLATED_SCRIPT = """
+import base64, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+os.umask(0o077)
+payload = json.load(sys.stdin)
+name = payload['name']
+content = payload['content'].replace('\\r\\n', '\\n')
+args = payload.get('args') or []
+secrets_b64 = payload.get('secrets') or {}
+cwd = payload.get('cwd') or '/home/runner/workspace'
+if not os.path.isdir(cwd):
+    cwd = '/home/runner/workspace'
+if not os.path.isdir(cwd):
+    cwd = '/'
+timeout = max(5, min(3600, int(payload.get('timeout', 300))))
+max_bytes = 256 * 1024
+
+base = Path('/run/ai-scripts')
+try:
+    base.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(base, 0o700)
+except OSError:
+    base = Path('/tmp/ai-scripts')
+    base.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(base, 0o700)
+
+run_dir = Path(tempfile.mkdtemp(prefix='run-', dir=str(base)))
+os.chmod(run_dir, 0o700)
+
+def env_name(sname):
+    tok = re.sub(r'[^A-Za-z0-9]+', '_', sname).strip('_').upper()
+    if not tok or tok[0].isdigit():
+        tok = 'S_' + tok
+    return 'AI_SECRET_' + tok
+
+def env_val(raw):
+    if len(raw) > 64 * 1024 or b'\\x00' in raw:
+        return None
+    try:
+        txt = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    stripped = txt[:-1] if txt.endswith('\\n') else txt
+    if stripped.endswith('\\r'):
+        stripped = stripped[:-1]
+    if '\\n' not in stripped and '\\r' not in stripped:
+        return stripped
+    return txt
+
+def read_bounded(stream, limit, chunks, overflow):
+    total = 0
+    while True:
+        chunk = stream.read(8192)
+        if not chunk:
+            break
+        rem = limit - total
+        if rem > 0:
+            chunks.append(chunk[:rem])
+            total += min(len(chunk), rem)
+        if len(chunk) > rem:
+            overflow[0] = True
+
+started = time.monotonic()
+try:
+    sec_dir = run_dir / 'secrets'
+    home_dir = run_dir / 'home'
+    tmp_dir = run_dir / 'tmp'
+    for sub in (sec_dir, home_dir, tmp_dir):
+        sub.mkdir(mode=0o700)
+        os.chmod(sub, 0o700)
+    env = {
+        'PATH': '/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+        'HOME': str(home_dir),
+        'TMPDIR': str(tmp_dir),
+        'LANG': os.environ.get('LANG', 'C.UTF-8'),
+        'AI_SECRETS_DIR': str(sec_dir),
+        'AI_WORKSPACE_DIR': cwd,
+        'AI_PROJECT_ID': str(payload.get('projectId', '')),
+        'AI_PROJECT_NAME': str(payload.get('projectName', '')),
+        'AI_CHAT_ID': str(payload.get('chatId', 'main')),
+        'AI_SCRIPT_NAME': name,
+        'AI_TARGET': 'worker',
+        'GIT_CONFIG_COUNT': '1',
+        'GIT_CONFIG_KEY_0': 'safe.directory',
+        'GIT_CONFIG_VALUE_0': '*',
+    }
+    for key in ('SSL_CERT_FILE', 'NIX_SSL_CERT_FILE', 'TZ'):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    for sname, encoded in secrets_b64.items():
+        if '/' in sname or '\\\\' in sname or sname in ('', '.', '..') or '..' in sname:
+            raise ValueError('Invalid secret name')
+        raw = base64.b64decode(encoded)
+        dest = sec_dir / sname
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(raw)
+        os.chmod(dest, 0o600)
+        val = env_val(raw)
+        if val is not None:
+            env[env_name(sname)] = val
+    script_path = run_dir / 'script'
+    fd = os.open(script_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+    with os.fdopen(fd, 'w', encoding='utf-8') as out:
+        out.write(content)
+    os.chmod(script_path, 0o700)
+    cmd = [str(script_path), *args] if content.startswith('#!') else ['/bin/sh', str(script_path), *args]
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    out_chunks, err_chunks = [], []
+    out_over, err_over = [False], [False]
+    t_out = threading.Thread(target=read_bounded, args=(proc.stdout, max_bytes, out_chunks, out_over), daemon=True)
+    t_err = threading.Thread(target=read_bounded, args=(proc.stderr, max_bytes, err_chunks, err_over), daemon=True)
+    t_out.start()
+    t_err.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+    finally:
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+    duration_ms = int((time.monotonic() - started) * 1000)
+    result = {
+        'exitCode': None if timed_out else proc.returncode,
+        'timedOut': timed_out,
+        'durationMs': duration_ms,
+        'stdout': b''.join(out_chunks).decode('utf-8', errors='replace'),
+        'stderr': b''.join(err_chunks).decode('utf-8', errors='replace'),
+        'truncated': bool(out_over[0] or err_over[0]),
+    }
+    sys.stdout.write(json.dumps(result, ensure_ascii=False))
+finally:
+    shutil.rmtree(run_dir, ignore_errors=True)
+"""
+
+
+def run_isolated_script(p, script, secret_map, args=(), *, chat_id="main"):
+    """Run a controller-defined script on the worker VM isolated from runner."""
+    timeout = int(script.get("timeout", 300))
+    payload = json.dumps(
+        {
+            "name": script["name"],
+            "content": script["content"],
+            "args": list(args),
+            "secrets": {
+                k: base64.b64encode(v).decode("ascii")
+                for k, v in (secret_map or {}).items()
+            },
+            "cwd": directory(chat_id),
+            "projectId": p.get("id", ""),
+            "projectName": p.get("name", ""),
+            "chatId": chat_id,
+            "timeout": timeout,
+        },
+        ensure_ascii=False,
+    )
+    cmd = "python3 -I -c " + shlex.quote(RUN_ISOLATED_SCRIPT)
+    proc = subprocess.run(
+        ssh(p, cmd),
+        input=payload,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout + 30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("Worker script execution failed")
+    return json.loads(proc.stdout)
+
+
 LIST_FILES = """
 import json, os, sys
 limit = int(sys.argv[1])

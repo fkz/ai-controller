@@ -330,6 +330,28 @@ nav{min-height:110px}
 #questionForm .secret-form-fields input[type="text"],#questionForm .secret-form-fields input[type="file"],#questionForm .secret-form-fields select{width:100%;margin-top:6px}
 #questionForm .secret-form-fields label{display:block;background:none;padding:0;margin:10px 0}
 #questionForm .secret-input-head label{margin:0}
+#questionForm .script-auto-check{display:flex;align-items:center;gap:8px;margin:10px 0;padding:8px 10px;background:var(--bg);border:1px solid var(--stroke);border-radius:9px;font-size:13px}
+#questionForm .script-auto-check input{width:auto;margin:0}
+.script-form-row{display:grid;grid-template-columns:1fr 120px;gap:10px;align-items:end}
+@media (max-width: 540px){.script-form-row{grid-template-columns:1fr}}
+.script-secrets-block{margin:12px 0}
+.script-secrets-picker{display:flex;flex-direction:column;gap:6px;padding:10px 12px;background:var(--bg);border:1px solid var(--stroke);border-radius:9px;max-height:180px;overflow:auto}
+.script-secret-opt{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0;font-size:13px;cursor:pointer}
+.script-secret-opt input{width:auto;margin:0}
+.script-secret-opt code{background:#eef1f4;padding:1px 5px;border-radius:4px;font:12px/1.35 monospace;color:var(--accent)}
+.script-code{font:13px/1.45 monospace;white-space:pre;overflow-x:auto}
+.script-checkbox-inline{display:flex;align-items:center;gap:8px;margin:10px 0;font-size:13px;cursor:pointer}
+.script-checkbox-inline input{width:auto;margin:0}
+.secret-pill.target{background:#e8eefc;color:#1d4ed8}
+.secret-pill.auto{background:#fef3c7;color:#92400e}
+.script-run-panel{flex-basis:100%;margin-top:8px;padding:12px;background:var(--bg);border:1px solid var(--stroke);border-radius:9px;display:flex;flex-direction:column;gap:8px}
+.script-run-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.script-run-controls input{flex:1 1 200px;min-width:0}
+.script-run-controls select{flex:0 1 200px}
+.script-output{margin:4px 0 0;padding:10px 12px;background:#111827;color:#e5e7eb;border-radius:8px;font:12px/1.45 monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto}
+.script-output-meta{display:flex;flex-wrap:wrap;gap:8px 12px;font-size:12px;color:var(--mute);align-items:center}
+.script-output-meta .ok{color:var(--accent);font-weight:600}
+.script-output-meta .err{color:#b91c1c;font-weight:600}
 
 #attach{width:42px;height:42px;padding:0;border-radius:13px;font-size:24px;line-height:1;flex:none}
 #composer.recording #attach{display:none}

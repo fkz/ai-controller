@@ -37,6 +37,7 @@ let
     cp ${./worker.py} "$out/worker.py"
     cp ${./storage.py} "$out/storage.py"
     cp ${./secrets_store.py} "$out/secrets_store.py"
+    cp ${./scripts_store.py} "$out/scripts_store.py"
     cp ${./mcp_secrets.py} "$out/mcp_secrets.py"
   '';
 in {
@@ -79,8 +80,35 @@ in {
               };
             });
           };
+          scripts = lib.mkOption {
+            default = {};
+            description = "Enabled controller scripts for this project, keyed by script name.";
+            type = attrsOf (submodule {
+              options = {
+                autoApprove = lib.mkOption { type = bool; default = false; };
+              };
+            });
+          };
         };
       })));
+    };
+    scripts = lib.mkOption {
+      default = {};
+      description = "Read-only controller-managed scripts keyed by name. Bound secrets are injected isolated from the worker agent.";
+      type = with lib.types; attrsOf (submodule {
+        options = {
+          description = lib.mkOption { type = str; default = ""; };
+          target = lib.mkOption { type = enum [ "controller" "worker" ]; default = "controller"; };
+          content = lib.mkOption { type = lines; };
+          secrets = lib.mkOption { type = listOf str; default = []; };
+          timeout = lib.mkOption { type = ints.positive; default = 300; };
+        };
+      });
+    };
+    scriptPackages = lib.mkOption {
+      default = [];
+      type = lib.types.listOf lib.types.package;
+      description = "Additional packages exposed in PATH for controller-side scripts.";
     };
     storageBox = lib.mkOption {
       type = lib.types.str;
@@ -122,7 +150,7 @@ in {
     wantedBy = [ "multi-user.target" ];
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
-    path = [ pkgs.openssh pkgs.codex agy ];
+    path = [ pkgs.openssh pkgs.codex agy ] ++ cfg.scriptPackages;
     serviceConfig = {
       DynamicUser = true;
       StateDirectory = "ai-controller";
@@ -149,6 +177,8 @@ in {
       TMPDIR = "/var/lib/ai-controller";
     } // lib.optionalAttrs (cfg.projectSecretsDir != null) {
       PROJECT_SECRETS_DIRECTORY = cfg.projectSecretsDir;
+    } // lib.optionalAttrs (cfg.scripts != {}) {
+      AI_SCRIPTS = toString (pkgs.writeText "scripts.json" (builtins.toJSON cfg.scripts));
     };
   };
 }

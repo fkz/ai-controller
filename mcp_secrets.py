@@ -46,6 +46,48 @@ TOOLS = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "list_scripts",
+        "description": (
+            "List controller-managed scripts enabled for this project (such as deploy scripts). "
+            "Scripts run with their own isolated secrets that are never exposed to the workspace "
+            "or agent. Never returns script source code or secret values."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "run_script",
+        "description": (
+            "Execute a controller-managed script enabled for this project without gaining access "
+            "to the secrets or tokens it uses. Depending on project settings, the user may be "
+            "prompted to approve the run. Returns exitCode, durationMs, stdout, and stderr with "
+            "any bound secret values redacted."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Name of an enabled script from list_scripts (e.g. deploy).",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Short explanation of why this script should run now.",
+                },
+                "args": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional positional arguments passed to the script.",
+                },
+            },
+            "required": ["name", "reason"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -177,7 +219,17 @@ class SecretsMcpServer:
             server.shutdown()
             server.server_close()
 
-    def register(self, pid, cid, on_list, on_request, touch):
+    def register(
+        self,
+        pid,
+        cid,
+        on_list,
+        on_request,
+        touch,
+        *,
+        on_list_scripts=None,
+        on_run_script=None,
+    ):
         local_port = self.ensure_started()
         token = pysecrets.token_urlsafe(32)
         with self._lock:
@@ -196,6 +248,8 @@ class SecretsMcpServer:
                 "cid": cid,
                 "on_list": on_list,
                 "on_request": on_request,
+                "on_list_scripts": on_list_scripts,
+                "on_run_script": on_run_script,
                 "touch": touch,
                 "remote_port": remote_port,
                 "session_id": pysecrets.token_hex(16),
@@ -264,6 +318,19 @@ class SecretsMcpServer:
                     reason = arguments.get("reason")
                     payload = session["on_request"](secret_name, reason)
                     return self._tool_ok(req_id, payload), None
+                if tool_name == "list_scripts":
+                    handler = session.get("on_list_scripts")
+                    payload = handler() if handler else {"scripts": []}
+                    return self._tool_ok(req_id, payload), None
+                if tool_name == "run_script":
+                    handler = session.get("on_run_script")
+                    if not handler:
+                        return self._tool_error(req_id, "Skript-Ausführung nicht verfügbar."), None
+                    script_name = arguments.get("name")
+                    reason = arguments.get("reason")
+                    args = arguments.get("args")
+                    payload = handler(script_name, reason, args)
+                    return self._tool_ok(req_id, payload), None
                 return (
                     {
                         "jsonrpc": "2.0",
@@ -275,7 +342,7 @@ class SecretsMcpServer:
             except ValueError as exc:
                 return self._tool_error(req_id, str(exc)), None
             except Exception as exc:
-                return self._tool_error(req_id, f"Secret operation failed: {type(exc).__name__}"), None
+                return self._tool_error(req_id, f"Operation failed: {type(exc).__name__}"), None
             finally:
                 session["touch"]()
         return (

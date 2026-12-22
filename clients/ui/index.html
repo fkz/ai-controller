@@ -27,7 +27,7 @@
 </aside>
 <main>
 <header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><button hidden id="editChat" aria-label="Chat umbenennen" title="Chat umbenennen">✎</button><span id="status"></span><button id="toggle" hidden></button></header>
-<section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="secretsTab">Secrets</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
+<section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="secretsTab">Secrets</button><button id="scriptsTab">Skripte</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
 <div id="warning" hidden></div>
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
 <div id="loading" hidden role="status"><progress aria-label="Ansicht wird geladen"></progress><span id="loadingText"></span><time id="loadingElapsed"></time></div>
@@ -62,6 +62,7 @@
 <button type="button" id="connectionTab" aria-pressed="true">Verbindung</button>
 <button type="button" id="accountTab" aria-pressed="false">Konten</button>
 <button type="button" id="secretsSettingsTab" aria-pressed="false">Secrets</button>
+<button type="button" id="scriptsSettingsTab" aria-pressed="false">Skripte</button>
 <button type="button" id="notificationsTab" aria-pressed="false">Benachrichtigungen</button>
 <button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
 <button type="button" id="errorsTab" aria-pressed="false">Fehler</button>
@@ -133,6 +134,30 @@
 <div class="secret-form-actions">
 <button type="button" id="serverSecretCancel" hidden>Abbrechen</button>
 <button type="submit" id="serverSecretSubmit" class="primary">Secret speichern</button>
+</div>
+</form>
+</section>
+<section id="scriptsSettings" hidden>
+<h2>Server-Skripte</h2>
+<p>Zentrale Skripte auf dem Controller (z. B. Deploy-Skripte). Gebundene Secrets werden nur dem Skriptlauf über <code>$AI_SECRETS_DIR/&lt;name&gt;</code> und <code>$AI_SECRET_*</code> isoliert bereitgestellt – nie dem Agenten oder <code>/home/runner/.secrets</code>.</p>
+<div id="scriptsSettingsError" class="inline-error" role="alert" hidden></div>
+<div id="serverScriptsList"></div>
+<form id="serverScriptForm" class="secret-form">
+<h3 id="serverScriptHeading">Neues Skript anlegen</h3>
+<label>Name<input id="serverScriptName" required maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" placeholder="deploy-prod" autocomplete="off"></label>
+<label>Beschreibung (optional)<input id="serverScriptDesc" maxlength="256" placeholder="Wofür dieses Skript gedacht ist (für dich und den Agenten)" autocomplete="off"></label>
+<div class="script-form-row">
+<label>Ausführungsort<select id="serverScriptTarget"><option value="controller">Controller (höchste Isolation – Tokens verlassen Controller nie)</option><option value="worker">Worker-VM (isoliert von runner, Zugriff auf Workspace)</option></select></label>
+<label>Timeout (Sek.)<input id="serverScriptTimeout" type="number" min="5" max="3600" value="300"></label>
+</div>
+<div class="script-secrets-block">
+<div class="secret-input-head"><label>Gebundene Secrets (isoliert nur für dieses Skript)</label></div>
+<div id="serverScriptSecrets" class="script-secrets-picker"></div>
+</div>
+<label>Skript-Inhalt<textarea id="serverScriptContent" rows="7" class="script-code" autocomplete="off" spellcheck="false" required placeholder="#!/bin/sh&#10;set -eu&#10;# Zugriff auf Secrets z. B. über $AI_SECRET_DEPLOY_TOKEN oder $AI_SECRETS_DIR/deploy-token"></textarea></label>
+<div class="secret-form-actions">
+<button type="button" id="serverScriptCancel" hidden>Abbrechen</button>
+<button type="submit" id="serverScriptSubmit" class="primary">Skript speichern</button>
 </div>
 </form>
 </section>

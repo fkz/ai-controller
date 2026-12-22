@@ -23,6 +23,7 @@ import account
 import agy_login
 import push
 import mcp_secrets
+import scripts_store
 import secrets_store
 import usage
 import shutil
@@ -187,6 +188,7 @@ def read_limits(refresh=False):
 
 secret_sync_locks = {}
 secret_prompt_locks = {}
+script_prompt_locks = {}
 mcp_server = mcp_secrets.SecretsMcpServer(VERSION)
 
 PREVIEW_TEXT_MAX = 256 * 1024
@@ -318,6 +320,12 @@ def configure_projects(specs):
         # Legacy storage keeps the main chat's login on the project row.
         p = existing.get(pid, dict(id=pid, auth="chatgpt", agent="codex"))
         p["name"] = spec["name"]
+        if isinstance(spec.get("scripts"), dict):
+            enabled = dict(p.get("scripts") or {})
+            for sname, sopt in spec["scripts"].items():
+                if isinstance(sopt, dict):
+                    enabled[sname] = {"autoApprove": bool(sopt.get("autoApprove", False))}
+            p["scripts"] = enabled
         save(p, p.get("status", "off"))
 
 
@@ -391,6 +399,8 @@ def _is_ui_event(e):
         or e.get("permissionGranted")
         or e.get("permission")
         or e.get("secretDecision")
+        or e.get("scriptDecision")
+        or e.get("scriptRun")
         or e.get("stopReason")
     )
 
@@ -507,6 +517,8 @@ def latest_reply_preview(p, chat_id):
             or e.get("permission")
             or e.get("permissionGranted")
             or e.get("secretDecision")
+            or e.get("scriptDecision")
+            or e.get("scriptRun")
         ):
             if final_chunks:
                 boundary = True
@@ -679,7 +691,7 @@ def start(p):
         # Creating chats stays responsive during a slow VM boot or restore.
         with writer(p["id"]):
             current = projects()[p["id"]]
-            for field in ("chats", "main_name", "last_activity", "secrets", "suggestion"):
+            for field in ("chats", "main_name", "last_activity", "secrets", "scripts", "suggestion"):
                 if field in current:
                     p[field] = current[field]
             save(p, status)
@@ -824,6 +836,16 @@ def answer_question(pid, body):
                 )
             else:
                 raise ValueError
+        elif form.get("scriptRequest"):
+            values = body.get("content")
+            if body.get("action") != "accept":
+                raise ValueError
+            if values is not None and not isinstance(values, dict):
+                raise ValueError
+            result.update(
+                action="accept",
+                content={"autoApprove": bool((values or {}).get("autoApprove"))},
+            )
         else:
             values = body.get("content")
             fields = form["fields"]
@@ -1011,6 +1033,213 @@ def mcp_request_secret(pid, cid, forms, name, reason):
             "name": chosen_name,
             "path": f"{secrets_store.VM_SECRETS_DIR}/{chosen_name}",
         }
+
+
+def enable_project_script(pid, name, auto_approve=False):
+    name = scripts_store.validate_name(name)
+    if not scripts_store.exists(name):
+        raise KeyError(name)
+    with writer(pid):
+        p = projects()[pid]
+        enabled = dict(p.get("scripts") or {})
+        enabled[name] = {"autoApprove": bool(auto_approve)}
+        p["scripts"] = enabled
+        save(p, p["status"])
+    return [
+        {"name": k, "autoApprove": bool(v.get("autoApprove"))}
+        for k, v in sorted(p["scripts"].items())
+    ]
+
+
+def disable_project_script(pid, name):
+    name = scripts_store.validate_name(name)
+    with writer(pid):
+        p = projects()[pid]
+        enabled = dict(p.get("scripts") or {})
+        enabled.pop(name, None)
+        p["scripts"] = enabled
+        save(p, p["status"])
+    return [
+        {"name": k, "autoApprove": bool(v.get("autoApprove"))}
+        for k, v in sorted(p["scripts"].items())
+    ]
+
+
+def cleanup_deleted_script(name):
+    for pid, p in list(projects().items()):
+        if name not in (p.get("scripts") or {}):
+            continue
+        with writer(pid):
+            latest = projects().get(pid)
+            if not latest:
+                continue
+            enabled = dict(latest.get("scripts") or {})
+            if name in enabled:
+                enabled.pop(name, None)
+                latest["scripts"] = enabled
+                save(latest, latest["status"])
+
+
+def list_server_scripts_public():
+    all_projects = projects()
+    usage_by_script = {}
+    for pid, p in all_projects.items():
+        for name, cfg in (p.get("scripts") or {}).items():
+            usage_by_script.setdefault(name, []).append(
+                {
+                    "id": pid,
+                    "name": p["name"],
+                    "autoApprove": bool((cfg or {}).get("autoApprove")),
+                }
+            )
+    items = scripts_store.list_metadata(include_content=True)
+    for item in items:
+        item["projects"] = usage_by_script.get(item["name"], [])
+    return items
+
+
+def execute_project_script(p, name, args=(), chat_id="main"):
+    name = scripts_store.validate_name(name)
+    clean_args = scripts_store.validate_args(list(args) if args is not None else [])
+    if chat_id != "main" and chat_id not in (p.get("chats") or {}):
+        raise ValueError("Unbekannter Chat.")
+    script = scripts_store.get_script(name)
+    if not script:
+        raise KeyError(name)
+    secret_map = scripts_store.resolve_bound_secrets(script["secrets"])
+    try:
+        if script["target"] == "controller":
+            return scripts_store.run_on_controller(
+                script,
+                secret_map,
+                clean_args,
+                project_id=p["id"],
+                project_name=p["name"],
+                chat_id=chat_id,
+                vm_running=p["status"] == "running",
+            )
+        if p["status"] != "running":
+            raise Conflict("VM ist nicht aktiv. Starte zuerst das Projekt.")
+        raw = worker.run_isolated_script(
+            p, script, secret_map, clean_args, chat_id=chat_id
+        )
+        stdout, stderr, cut = scripts_store.finalize_output(
+            raw.get("stdout", ""), raw.get("stderr", ""), secret_map
+        )
+        return {
+            "name": script["name"],
+            "target": "worker",
+            "exitCode": raw.get("exitCode"),
+            "timedOut": bool(raw.get("timedOut")),
+            "durationMs": int(raw.get("durationMs", 0)),
+            "stdout": stdout,
+            "stderr": stderr,
+            "truncated": bool(cut or raw.get("truncated")),
+        }
+    finally:
+        secret_map.clear()
+
+
+def mcp_list_scripts(pid):
+    p = projects()[pid]
+    enabled = p.get("scripts") or {}
+    items = []
+    for meta in scripts_store.list_metadata(include_content=False):
+        if meta["name"] not in enabled:
+            continue
+        cfg = enabled.get(meta["name"]) or {}
+        items.append(
+            {
+                "name": meta["name"],
+                "description": meta["description"],
+                "target": meta["target"],
+                "requiresApproval": not bool(cfg.get("autoApprove")),
+                "timeout": meta["timeout"],
+            }
+        )
+    return {"scripts": items}
+
+
+def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
+    name = scripts_store.validate_name(name)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Begründung fehlt.")
+    reason = " ".join(reason.split())[:500]
+    clean_args = scripts_store.validate_args(args)
+    with script_prompt_locks.setdefault((pid, cid), threading.Lock()):
+        p = projects()[pid]
+        enabled = p.get("scripts") or {}
+        if name not in enabled:
+            raise ValueError(
+                f"Skript „{name}“ ist für dieses Projekt nicht aktiviert."
+            )
+        script = scripts_store.get_script(name)
+        if not script:
+            raise ValueError(
+                f"Skript „{name}“ existiert nicht mehr auf dem Controller."
+            )
+        auto_approve = bool((enabled.get(name) or {}).get("autoApprove"))
+        if not auto_approve:
+            if not forms:
+                event(p, {"scriptDecision": "denied", "scriptName": name}, cid)
+                return {
+                    "status": "denied",
+                    "name": name,
+                    "reason": "Client unterstützt keine interaktiven Freigaben.",
+                }
+            form = {
+                "id": uuid.uuid4().hex,
+                "chatId": cid,
+                "scriptRequest": {
+                    "name": name,
+                    "description": script["description"],
+                    "reason": reason,
+                    "args": clean_args,
+                    "target": script["target"],
+                    "secrets": list(script["secrets"]),
+                    "timeout": script["timeout"],
+                    "chatId": cid,
+                },
+                "fields": {},
+            }
+            reply = wait_for_answer(pid, cid, form, 1500)
+            if reply.get("action") != "accept":
+                event(p, {"scriptDecision": "denied", "scriptName": name}, cid)
+                return {"status": "denied", "name": name}
+            if (reply.get("content") or {}).get("autoApprove"):
+                enable_project_script(pid, name, auto_approve=True)
+        stop_beat = threading.Event()
+        if touch:
+            def _beat():
+                while not stop_beat.wait(20):
+                    touch()
+            threading.Thread(target=_beat, daemon=True).start()
+        try:
+            latest = projects()[pid]
+            res = execute_project_script(latest, name, args=clean_args, chat_id=cid)
+        except Conflict as exc:
+            raise ValueError(str(exc)) from None
+        finally:
+            stop_beat.set()
+            if touch:
+                touch()
+        event(
+            p,
+            {
+                "scriptRun": {
+                    "name": name,
+                    "target": res["target"],
+                    "args": clean_args,
+                    "exitCode": res["exitCode"],
+                    "timedOut": res["timedOut"],
+                    "durationMs": res["durationMs"],
+                    "approved": "auto" if auto_approve else "user",
+                }
+            },
+            cid,
+        )
+        ok = (not res["timedOut"]) and res["exitCode"] == 0
+        return {"status": "completed" if ok else "failed", **res}
 
 
 def validate_rel_path(rel_path):
@@ -1424,6 +1653,10 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         on_list=lambda: mcp_list_secrets(pid),
         on_request=lambda name, reason: mcp_request_secret(pid, chat_id, forms, name, reason),
         touch=touch_progress,
+        on_list_scripts=lambda: mcp_list_scripts(pid),
+        on_run_script=lambda name, reason, args: mcp_run_script(
+            pid, chat_id, forms, name, reason, args, touch=touch_progress
+        ),
     )
     try:
         proc = worker.connect(
@@ -1870,6 +2103,7 @@ def public(p, catalog_cache=None, all_projects=None):
         "models": chats[0]["models"],
         "efforts": chats[0]["efforts"],
         "secrets": sorted(p.get("secrets", [])),
+        "scripts": sorted((p.get("scripts") or {}).keys()),
         "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
         "agent": p.get("agent", "codex"),
@@ -1899,7 +2133,7 @@ class Handler(BaseHTTPRequestHandler):
                     else parts[-1] if len(parts) in (2, 3) else "projects"
                 )
                 if action not in {
-                    "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "images", "secrets",
+                    "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "images", "secrets", "scripts",
                     "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive", "push",
                 }:
                     action = "unknown"
@@ -2081,6 +2315,29 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": "Unknown action"})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
+            if parts == ["projects", "scripts"]:
+                if not post:
+                    return self.reply(200, list_server_scripts_public())
+                act = body.get("action", "set")
+                try:
+                    if act == "set":
+                        item = scripts_store.set_script(
+                            body.get("name"),
+                            body.get("content"),
+                            description=body.get("description", ""),
+                            target=body.get("target", "controller"),
+                            secrets=body.get("secrets", []),
+                            timeout=body.get("timeout", scripts_store.DEFAULT_TIMEOUT),
+                        )
+                        return self.reply(200, item)
+                    if act == "delete":
+                        name = scripts_store.validate_name(body.get("name"))
+                        scripts_store.delete_script(name)
+                        cleanup_deleted_script(name)
+                        return self.reply(200, {"ok": True})
+                    return self.reply(400, {"error": "Unknown action"})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
             if parts == ["projects", "google"]:
                 if not post:
                     return self.reply(200, agy_login.status())
@@ -2184,6 +2441,25 @@ class Handler(BaseHTTPRequestHandler):
                             "directory": secrets_store.VM_SECRETS_DIR,
                         },
                     )
+                if action == "scripts":
+                    enabled = [
+                        {"name": k, "autoApprove": bool((v or {}).get("autoApprove"))}
+                        for k, v in sorted((p.get("scripts") or {}).items())
+                    ]
+                    chats_list = [{"id": "main", "name": p.get("main_name", "Hauptchat")}] + [
+                        {"id": cid, "name": item["name"]}
+                        for cid, item in (p.get("chats") or {}).items()
+                    ]
+                    return self.reply(
+                        200,
+                        {
+                            "enabled": enabled,
+                            "available": scripts_store.list_metadata(include_content=True),
+                            "serverSecrets": secrets_store.list_metadata(),
+                            "vmRunning": p["status"] == "running",
+                            "chats": chats_list,
+                        },
+                    )
                 if action == "download":
                     qs = urllib.parse.parse_qs(url.query)
                     name = qs["path"][0]
@@ -2216,6 +2492,46 @@ class Handler(BaseHTTPRequestHandler):
                         granted = grant_project_secret(pid, name)
                         sync_running_projects_for_secret(name)
                         return self.reply(201, {"granted": granted, "name": name})
+                    return self.reply(400, {"error": "Unknown action"})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+            if action == "scripts":
+                act = body.get("action")
+                try:
+                    if act == "enable":
+                        enabled = enable_project_script(
+                            pid, body.get("name"), auto_approve=bool(body.get("autoApprove"))
+                        )
+                        return self.reply(200, {"enabled": enabled})
+                    if act == "disable":
+                        enabled = disable_project_script(pid, body.get("name"))
+                        return self.reply(200, {"enabled": enabled})
+                    if act == "create_and_enable":
+                        item = scripts_store.set_script(
+                            body.get("name"),
+                            body.get("content"),
+                            description=body.get("description", ""),
+                            target=body.get("target", "controller"),
+                            secrets=body.get("secrets", []),
+                            timeout=body.get("timeout", scripts_store.DEFAULT_TIMEOUT),
+                        )
+                        enabled = enable_project_script(
+                            pid, item["name"], auto_approve=bool(body.get("autoApprove"))
+                        )
+                        return self.reply(201, {"enabled": enabled, "name": item["name"]})
+                    if act == "run":
+                        name = scripts_store.validate_name(body.get("name"))
+                        if name not in (p.get("scripts") or {}):
+                            return self.reply(403, {"error": "Skript ist für dieses Projekt nicht aktiviert."})
+                        run_cid = body.get("chatId", "main")
+                        if not isinstance(run_cid, str):
+                            return self.reply(400, {"error": "Ungültiger Chat."})
+                        res = execute_project_script(
+                            p, name, args=body.get("args", []), chat_id=run_cid
+                        )
+                        with writer(pid):
+                            touch(pid)
+                        return self.reply(200, res)
                     return self.reply(400, {"error": "Unknown action"})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})

@@ -250,6 +250,16 @@ test('rich notifications include unread previews, question choices, permission a
             secretRequest:{name:'gh-token',reason:'Für Release-Upload',exists:true}
           }
         }
+      },
+      {
+        id:'scr',name:'Release',
+        progress:{
+          step:'working',
+          question:{
+            id:'sc-1',chatId:'scr',
+            scriptRequest:{name:'deploy-prod',reason:'Version 2.0 ausrollen',target:'controller'}
+          }
+        }
       }
     ]
   }]
@@ -284,6 +294,13 @@ test('rich notifications include unread previews, question choices, permission a
   assert.equal(sec.reason,'Secret „gh-token“ angefragt: Für Release-Upload')
   assert.deepEqual(plain(sec.actions).map(a=>[a.label,a.action,a.content]),[
     ['Freigeben','accept',{mode:'grant_existing',name:'gh-token'}],
+    ['Ablehnen','cancel',{}]
+  ])
+
+  const scr=map.get('p1/scr')
+  assert.equal(scr.reason,'Skript „deploy-prod“ ausführen: Version 2.0 ausrollen')
+  assert.deepEqual(plain(scr.actions).map(a=>[a.label,a.action,a.content]),[
+    ['Ausführen','accept',{autoApprove:false}],
     ['Ablehnen','cancel',{}]
   ])
 

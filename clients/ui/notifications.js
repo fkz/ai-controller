@@ -62,6 +62,34 @@ function describeQuestionNotification(question) {
     return { body, actions }
   }
 
+  if (question.scriptRequest && typeof question.scriptRequest === 'object') {
+    const req = question.scriptRequest
+    const name = String(req.name || '').trim()
+    const why = _cleanNotificationLines(req.reason || '', 2)
+    const body = name
+      ? 'Skript „' + name + '“ ausführen' + (why ? ': ' + _truncateText(why, 200) : '')
+      : 'Skript-Freigabe erforderlich'
+    if (qid) {
+      actions.push({
+        id: 'run',
+        label: 'Ausführen',
+        type: 'answer',
+        questionId: qid,
+        action: 'accept',
+        content: { autoApprove: false }
+      })
+      actions.push({
+        id: 'cancel',
+        label: 'Ablehnen',
+        type: 'answer',
+        questionId: qid,
+        action: 'cancel',
+        content: {}
+      })
+    }
+    return { body, actions }
+  }
+
   if (question.permission) {
     const field = question.fields?.permission
     const summary = (typeof question.permissionSummary === 'string' && question.permissionSummary.trim())

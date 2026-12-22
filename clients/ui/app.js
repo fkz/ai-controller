@@ -107,13 +107,13 @@ function renderModels(p,busy){
   level.disabled=busy||!levels.length
 }
 let account={state:'disconnected'}
-let seq = 0, config, projects = [], current, files = false, usage=false, secretsTab=false, lastView = '', notifier = null, historyCache = null
+let seq = 0, config, projects = [], current, files = false, usage=false, secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
 const slowLimit=1000, runningRequests=new Set()
 const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
 const routeNames={
   history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
-  images:'Bilder',secrets:'Secrets',account:'Kontostatus',google:'Google-Konto',
+  images:'Bilder',secrets:'Secrets',scripts:'Skripte',account:'Kontostatus',google:'Google-Konto',
   models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',
   chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
   archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken',
@@ -394,6 +394,7 @@ function select(id,cid) {
   files=false
   usage=false
   secretsTab=false
+  scriptsTab=false
   resetFileBrowser()
   resetView()
   $('login').hidden=true
@@ -410,7 +411,7 @@ function select(id,cid) {
 }
 function renderQuestion(p){
   const form=$('questionForm'), q=selectedChat()?.progress?.question
-  form.hidden=!q||q.chatId!==chatId()||files||usage||secretsTab
+  form.hidden=!q||q.chatId!==chatId()||files||usage||secretsTab||scriptsTab
   if(!q){
     form.replaceChildren()
     delete form.dataset.id
@@ -421,6 +422,10 @@ function renderQuestion(p){
   const agent=selectedChat()?.agent==='antigravity'?'Antigravity':'Codex'
   if(q.secretRequest){
     renderSecretQuestion(form,p,q,agent)
+    return
+  }
+  if(q.scriptRequest){
+    renderScriptQuestion(form,p,q,agent)
     return
   }
   form.replaceChildren(el('strong',q.permission?agent+' bittet um Freigabe':'Rückfrage von '+agent))
@@ -739,7 +744,7 @@ function render(){
   renderTree()
   if(typeof renderShareTarget==='function')renderShareTarget()
   if(typeof renderAttachments==='function')renderAttachments()
-  const inChat=!files&&!usage&&!secretsTab
+  const inChat=!files&&!usage&&!secretsTab&&!scriptsTab
   renderChatActions(chat,!inChat||!chat||!!progress||actions.has(draftKey()))
   $('editChat').hidden=!chat||!inChat
   $('title').textContent=p&&inChat&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
@@ -766,6 +771,7 @@ function render(){
   $('chatTab').classList.toggle('selected',inChat)
   $('filesTab').classList.toggle('selected',files)
   $('secretsTab').classList.toggle('selected',secretsTab)
+  $('scriptsTab').classList.toggle('selected',scriptsTab)
   const task=actions.get(draftKey())||actions.get(current)
   const busy=!!(progress||task||(p.exclusive??p.busy))
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
@@ -936,6 +942,18 @@ function historyNodes(data,feed){
         ?'Secret „'+name+'“ freigegeben (/home/runner/.secrets/'+name+')'
         :'Secret-Anfrage für „'+name+'“ abgelehnt'
       nodes.push(el('div',label,'tool'))
+    }else if(e.scriptDecision){
+      flush()
+      const name=e.scriptName||''
+      nodes.push(el('div','Skript-Ausführung für „'+name+'“ abgelehnt','tool'))
+    }else if(e.scriptRun){
+      flush()
+      const r=e.scriptRun
+      const sec=Number.isFinite(r.durationMs)?(r.durationMs/1000).toFixed(1).replace('.',',')+' s':''
+      const where=r.target==='worker'?'Worker-VM':'Controller'
+      const outcome=r.timedOut?'Zeitüberschreitung':r.exitCode===0?'Exit 0':'Exit '+r.exitCode
+      const label='Skript „'+(r.name||'')+'“ ('+where+') · '+outcome+(sec?' · '+sec:'')
+      nodes.push(el('div',label,'tool'))
     }else if(e.stopReason){
       previousTool=null
       flush()
@@ -987,7 +1005,7 @@ function historyNodes(data,feed){
 function show(data,p) {
   const started=performance.now()
   const key=draftKey(), task=actions.get(key)
-  const isHistory=!files&&!usage&&!secretsTab&&Array.isArray(data)
+  const isHistory=!files&&!usage&&!secretsTab&&!scriptsTab&&Array.isArray(data)
   if(!lastView)show._ref=null
   if(isHistory){
     if(task?.requestId&&data.some(row=>row.event.requestId===task.requestId))task.accepted=true
@@ -1003,7 +1021,7 @@ function show(data,p) {
   const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
   const signature=isHistory
     ?null
-    :JSON.stringify([key,files,usage,secretsTab,data,task?.requestId,limitsSnap])
+    :JSON.stringify([key,files,usage,secretsTab,scriptsTab,data,task?.requestId,limitsSnap])
   if(!isHistory&&signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
@@ -1024,6 +1042,12 @@ function show(data,p) {
   }
   if(secretsTab){
     renderProjectSecretsView(data,p,feed)
+    if(scroll)feed.scrollTop=0
+    recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
+    return
+  }
+  if(scriptsTab){
+    renderProjectScriptsView(data,p,feed)
     if(scroll)feed.scrollTop=0
     recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
     return
@@ -1078,7 +1102,7 @@ function show(data,p) {
   if(scroll)feed.scrollTop=usage?0:feed.scrollHeight
   recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
 }
-const tabName=()=>usage?'usage':files?'files':secretsTab?'secrets':'history'
+const tabName=()=>usage?'usage':files?'files':secretsTab?'secrets':scriptsTab?'scripts':'history'
 const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1':tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
 function resetView(){
   lastView=''
@@ -1094,7 +1118,7 @@ function updateLoading(){
   $('loading').hidden=!loading
   $('feed').setAttribute('aria-busy',String(loading))
   if(loading){
-    $('loadingText').textContent=({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien',secrets:'Secrets'})[tabName()]+' wird geladen …'
+    $('loadingText').textContent=({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien',secrets:'Secrets',scripts:'Skripte'})[tabName()]+' wird geladen …'
     $('loadingElapsed').textContent=task?duration(performance.now()-task.started):''
   }
 }
@@ -1172,7 +1196,7 @@ async function refreshList(){
     const list=await request()
     if(config===origin&&listRequest===task){
       projects=list
-      if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!usage&&!secretsTab),actions})
+      if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!usage&&!secretsTab&&!scriptsTab),actions})
       schedulePrefetches(projects)
       syncAntigravityModels(projects)
       render()
@@ -1430,9 +1454,9 @@ $('account').onclick=manageLogin
 $('verify').onclick=()=>transport({login:true})
 function selectTab(tab){
   if(tab===tabName())return
-  usage=tab==='usage';files=tab==='files';secretsTab=tab==='secrets'
+  usage=tab==='usage';files=tab==='files';secretsTab=tab==='secrets';scriptsTab=tab==='scripts'
   if(files)resetFileBrowser()
-  if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(current,current?chatId():null,Boolean(current&&!files&&!usage&&!secretsTab))
+  if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(current,current?chatId():null,Boolean(current&&!files&&!usage&&!secretsTab&&!scriptsTab))
   resetView();render();refreshView()
   if(usage)loadLimits(false)
 }
@@ -1440,6 +1464,7 @@ $('usageTab').onclick=()=>selectTab('usage')
 $('chatTab').onclick=()=>selectTab('history')
 $('filesTab').onclick=()=>selectTab('files')
 $('secretsTab').onclick=()=>selectTab('secrets')
+$('scriptsTab').onclick=()=>selectTab('scripts')
 
 function formatBytes(bytes){
   if(!Number.isFinite(bytes))return '–'
@@ -2062,6 +2087,402 @@ function renderSecretQuestion(form,p,q,agent){
   form.onsubmit=e=>{e.preventDefault();respond('accept')}
 }
 
+function scriptSecretEnvName(name){
+  let tok=String(name||'').replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'').toUpperCase()
+  if(!tok||/^\d/.test(tok))tok='S_'+tok
+  return 'AI_SECRET_'+tok
+}
+
+function parseScriptArgs(raw){
+  const text=String(raw||'').trim()
+  if(!text)return []
+  const args=[]
+  let cur='', quote=null, esc=false
+  for(const ch of text){
+    if(esc){cur+=ch;esc=false;continue}
+    if(ch==='\\'&&quote!=="'"){esc=true;continue}
+    if(quote){
+      if(ch===quote)quote=null
+      else cur+=ch
+    }else if(ch==='"'||ch==="'"){
+      quote=ch
+    }else if(/\s/.test(ch)){
+      if(cur){args.push(cur);cur=''}
+    }else{
+      cur+=ch
+    }
+  }
+  if(esc)cur+='\\'
+  if(cur)args.push(cur)
+  return args
+}
+
+function renderSecretCheckboxes(container,secretsList,selectedSet){
+  if(!secretsList||!secretsList.length){
+    container.replaceChildren(el('span','Noch keine Server-Secrets angelegt (Einstellungen → Secrets).','muted-note'))
+    return
+  }
+  const boxes=[]
+  for(const sec of secretsList){
+    const label=el('label','','script-secret-opt')
+    const cb=el('input','')
+    cb.type='checkbox'
+    cb.value=sec.name
+    cb.checked=selectedSet.has(sec.name)
+    label.append(cb,el('strong',sec.name),el('code','$'+scriptSecretEnvName(sec.name)))
+    if(sec.description)label.append(el('span',sec.description,'muted-note'))
+    boxes.push(label)
+  }
+  container.replaceChildren(...boxes)
+}
+
+function checkedSecretNames(container){
+  return Array.from(container.querySelectorAll('input[type="checkbox"]:checked')).map(cb=>cb.value)
+}
+
+function renderProjectScriptsView(data,p,feed){
+  const wrap=el('div','','secrets-view')
+  const enabledList=data.enabled||[]
+  const enabledMap=new Map(enabledList.map(item=>[item.name,item]))
+  const available=data.available||[]
+  const byName=new Map(available.map(item=>[item.name,item]))
+  const serverSecs=data.serverSecrets||[]
+  const chats=data.chats||[{id:'main',name:'Hauptchat'}]
+
+  const banner=el('div','','secrets-banner')
+  const info=el('p','')
+  info.append('Aktivierte Skripte können vom Agenten oder hier manuell ausgeführt werden. Gebundene Secrets landen isoliert nur im Skriptlauf (',el('code','$AI_SECRETS_DIR/<name>'),' / ',el('code','$AI_SECRET_*'),') – nie im Workspace oder für den Agenten sichtbar. Ausgaben werden automatisch redigiert.')
+  const pill=el('span',data.vmRunning?'VM aktiv · Controller & Worker-VM verfügbar':'VM aus · Controller-Skripte verfügbar','source-badge'+(data.vmRunning?' live':''))
+  banner.append(info,pill)
+  wrap.append(banner)
+
+  const enabledSec=el('section','','secrets-section')
+  enabledSec.append(el('h3','Für dieses Projekt aktiviert ('+enabledList.length+')'))
+  if(!enabledList.length){
+    enabledSec.append(el('p','Noch keine Skripte für dieses Projekt aktiviert.','muted-note'))
+  }else{
+    for(const entry of enabledList){
+      const item=byName.get(entry.name)
+      const row=el('div','','secret-row')
+      const col=el('div','','secret-info')
+      const title=el('div','','secret-title')
+      title.append(el('strong',entry.name))
+      if(item){
+        title.append(el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'))
+        title.append(el('span',entry.autoApprove?'Ohne Rückfrage':'Mit Rückfrage','secret-pill'+(entry.autoApprove?' auto':' granted')))
+        if(item.readonly)title.append(el('span','Server','secret-pill'))
+      }
+      col.append(title)
+      if(item?.description)col.append(el('div',item.description,'secret-desc'))
+      const meta=el('div','','secret-meta')
+      if(item){
+        meta.append(el('span','Timeout: '+item.timeout+' s'))
+        if(item.secrets?.length){
+          meta.append(el('span','Secrets: '))
+          for(const sn of item.secrets)meta.append(el('code',sn))
+        }else{
+          meta.append(el('span','Keine gebundenen Secrets'))
+        }
+      }else{
+        meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
+      }
+      col.append(meta)
+
+      const acts=el('div','','secret-actions')
+      const runPanel=el('div','','script-run-panel')
+      runPanel.hidden=true
+
+      if(item){
+        const runToggle=el('button','Ausführen','primary')
+        runToggle.type='button'
+        runToggle.onclick=()=>{runPanel.hidden=!runPanel.hidden}
+        acts.append(runToggle)
+
+        const autoBtn=el('button',entry.autoApprove?'Rückfrage aktivieren':'Ohne Rückfrage')
+        autoBtn.type='button'
+        autoBtn.onclick=async()=>{
+          autoBtn.disabled=true
+          try{
+            await request('/'+p.id+'/scripts',{action:'enable',name:entry.name,autoApprove:!entry.autoApprove})
+            lastView=''
+            refresh()
+          }catch{autoBtn.disabled=false}
+        }
+        acts.append(autoBtn)
+      }
+
+      const disable=el('button','Deaktivieren','danger-btn')
+      disable.type='button'
+      disable.onclick=async()=>{
+        disable.disabled=true
+        try{
+          await request('/'+p.id+'/scripts',{action:'disable',name:entry.name})
+          lastView=''
+          refresh()
+        }catch{disable.disabled=false}
+      }
+      acts.append(disable)
+
+      if(item){
+        const controls=el('div','','script-run-controls')
+        const argInput=el('input','')
+        argInput.type='text'
+        argInput.placeholder='Optionale Argumente (z. B. staging --dry-run)'
+        argInput.autocomplete='off'
+        controls.append(argInput)
+        let chatSel=null
+        if(item.target==='worker'&&chats.length>1){
+          chatSel=el('select','')
+          for(const c of chats)chatSel.append(new Option('Workspace: '+c.name,c.id))
+          chatSel.value=chatId()
+          controls.append(chatSel)
+        }
+        const goBtn=el('button','Jetzt ausführen','primary')
+        goBtn.type='button'
+        if(item.target==='worker'&&!data.vmRunning){
+          goBtn.disabled=true
+          goBtn.title='Projekt-VM muss aktiv sein'
+        }
+        controls.append(goBtn)
+        const outArea=el('div','')
+        runPanel.append(controls,outArea)
+        goBtn.onclick=async()=>{
+          goBtn.disabled=true
+          outArea.replaceChildren(el('div','Skript läuft …','muted-note'))
+          try{
+            const res=await request('/'+p.id+'/scripts',{
+              action:'run',
+              name:entry.name,
+              args:parseScriptArgs(argInput.value),
+              chatId:chatSel?chatSel.value:chatId()
+            })
+            const metaLine=el('div','','script-output-meta')
+            const ok=!res.timedOut&&res.exitCode===0
+            metaLine.append(
+              el('span',res.timedOut?'Zeitüberschreitung':'Exit '+res.exitCode,ok?'ok':'err'),
+              el('span',(res.durationMs/1000).toFixed(2).replace('.',',')+' s')
+            )
+            if(res.truncated)metaLine.append(el('span','Ausgabe gekürzt'))
+            const parts=[]
+            if(res.stdout)parts.push(res.stdout)
+            if(res.stderr)parts.push('[stderr]\n'+res.stderr)
+            const pre=el('pre',parts.length?parts.join('\n'):'(keine Ausgabe)','script-output')
+            outArea.replaceChildren(metaLine,pre)
+          }catch(err){
+            const errEl=el('div',err.message,'inline-error')
+            outArea.replaceChildren(errEl)
+          }finally{goBtn.disabled=item.target==='worker'&&!data.vmRunning}
+        }
+      }
+
+      row.append(col,acts,runPanel)
+      enabledSec.append(row)
+    }
+  }
+  wrap.append(enabledSec)
+
+  const unused=available.filter(item=>!enabledMap.has(item.name))
+  const availSec=el('section','','secrets-section')
+  availSec.append(el('h3','Weitere Server-Skripte ('+unused.length+')'))
+  if(!unused.length){
+    availSec.append(el('p',available.length?'Alle Server-Skripte sind bereits für dieses Projekt aktiviert.':'Noch keine zentralen Server-Skripte hinterlegt.','muted-note'))
+  }else{
+    for(const item of unused){
+      const row=el('div','','secret-row')
+      const col=el('div','','secret-info')
+      const title=el('div','','secret-title')
+      title.append(el('strong',item.name),el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'))
+      if(item.readonly)title.append(el('span','Server','secret-pill'))
+      col.append(title)
+      if(item.description)col.append(el('div',item.description,'secret-desc'))
+      const meta=el('div','','secret-meta')
+      meta.append(el('span','Timeout: '+item.timeout+' s'))
+      if(item.secrets?.length)meta.append(el('span','Secrets: '+item.secrets.join(', ')))
+      col.append(meta)
+      const enable=el('button','Aktivieren','primary')
+      enable.type='button'
+      enable.onclick=async()=>{
+        enable.disabled=true
+        try{
+          await request('/'+p.id+'/scripts',{action:'enable',name:item.name,autoApprove:false})
+          lastView=''
+          refresh()
+        }catch{enable.disabled=false}
+      }
+      const acts=el('div','','secret-actions')
+      acts.append(enable)
+      row.append(col,acts)
+      availSec.append(row)
+    }
+  }
+  const manageBtn=el('button','Server-Skripte in den Einstellungen verwalten')
+  manageBtn.type='button'
+  manageBtn.onclick=()=>{openSettings('scriptsSettings');loadServerScripts()}
+  availSec.append(manageBtn)
+  wrap.append(availSec)
+
+  const form=el('form','','secret-form')
+  form.append(el('h3','Neues Skript anlegen & für dieses Projekt aktivieren'))
+  const errBox=el('div','','inline-error')
+  errBox.setAttribute('role','alert')
+  errBox.hidden=true
+
+  const nameLabel=el('label','Name')
+  const nameInput=el('input','')
+  nameInput.required=true
+  nameInput.maxLength=128
+  nameInput.pattern='[A-Za-z0-9][A-Za-z0-9._-]*'
+  nameInput.placeholder='deploy-prod'
+  nameInput.autocomplete='off'
+  nameLabel.append(nameInput)
+
+  const descLabel=el('label','Beschreibung (optional)')
+  const descInput=el('input','')
+  descInput.maxLength=256
+  descInput.placeholder='Kurzbeschreibung (für dich und den Agenten)'
+  descInput.autocomplete='off'
+  descLabel.append(descInput)
+
+  const rowGrid=el('div','','script-form-row')
+  const tgtLabel=el('label','Ausführungsort')
+  const tgtSelect=el('select','')
+  tgtSelect.append(
+    new Option('Controller (Tokens verlassen Controller nie)','controller'),
+    new Option('Worker-VM (isoliert von runner, Zugriff auf Workspace)','worker')
+  )
+  tgtLabel.append(tgtSelect)
+  const toLabel=el('label','Timeout (Sek.)')
+  const toInput=el('input','')
+  toInput.type='number'
+  toInput.min=5
+  toInput.max=3600
+  toInput.value=300
+  toLabel.append(toInput)
+  rowGrid.append(tgtLabel,toLabel)
+
+  const secBlock=el('div','','script-secrets-block')
+  const secHead=el('div','','secret-input-head')
+  secHead.append(el('label','Gebundene Secrets (nur für dieses Skript, nicht für den Agenten)'))
+  const secPicker=el('div','','script-secrets-picker')
+  renderSecretCheckboxes(secPicker,serverSecs,new Set())
+  secBlock.append(secHead,secPicker)
+
+  const codeLabel=el('label','Skript-Inhalt')
+  const codeArea=el('textarea','','script-code')
+  codeArea.rows=6
+  codeArea.required=true
+  codeArea.autocomplete='off'
+  codeArea.spellcheck=false
+  codeArea.placeholder='#!/bin/sh\nset -eu\n# Secrets verfügbar über $AI_SECRET_<NAME> und $AI_SECRETS_DIR/<name>'
+  codeLabel.append(codeArea)
+
+  const autoLabel=el('label','','script-checkbox-inline')
+  const autoCheck=el('input','')
+  autoCheck.type='checkbox'
+  autoLabel.append(autoCheck,el('span','Agent darf dieses Skript ohne Rückfrage ausführen'))
+
+  const actionsDiv=el('div','','secret-form-actions')
+  const submit=el('button','Speichern & aktivieren','primary')
+  actionsDiv.append(submit)
+
+  form.append(errBox,nameLabel,descLabel,rowGrid,secBlock,codeLabel,autoLabel,actionsDiv)
+  form.onsubmit=async e=>{
+    e.preventDefault()
+    errBox.hidden=true
+    submit.disabled=true
+    try{
+      const name=nameInput.value.trim()
+      const description=descInput.value.trim()
+      const target=tgtSelect.value
+      const timeout=Number(toInput.value)||300
+      const content=codeArea.value
+      if(!content.trim())throw Error('Bitte Skript-Inhalt eingeben.')
+      const secrets=checkedSecretNames(secPicker)
+      await request('/'+p.id+'/scripts',{
+        action:'create_and_enable',
+        name,
+        description,
+        target,
+        timeout,
+        content,
+        secrets,
+        autoApprove:autoCheck.checked
+      })
+      nameInput.value=''
+      descInput.value=''
+      codeArea.value=''
+      autoCheck.checked=false
+      lastView=''
+      refresh()
+    }catch(err){
+      errBox.textContent=err.message
+      errBox.hidden=false
+      submit.disabled=false
+    }
+  }
+  wrap.append(form)
+  feed.replaceChildren(wrap)
+}
+
+function renderScriptQuestion(form,p,q,agent){
+  const req=q.scriptRequest
+  form.replaceChildren(el('strong',agent+' möchte ein Skript ausführen'))
+  const card=el('div','','secret-request-card')
+  const row1=el('p','')
+  row1.append('Skript: ',el('code',req.name),' ',el('span',req.target==='worker'?'Worker-VM (isoliert)':'Controller','secret-pill target'))
+  card.append(row1)
+  if(req.description)card.append(el('p','Beschreibung: '+req.description))
+  card.append(el('p','Begründung: '+req.reason))
+  if(req.args?.length){
+    const argsRow=el('p','')
+    argsRow.append('Argumente: ',el('code',req.args.join(' ')))
+    card.append(argsRow)
+  }
+  if(req.secrets?.length){
+    const secRow=el('p','')
+    secRow.append('Isolierte Secrets: ')
+    for(const s of req.secrets){
+      secRow.append(el('code',s),' ')
+    }
+    card.append(secRow)
+  }
+  card.append(el('small','Die gebundenen Secrets sind nur innerhalb dieses Skriptlaufs verfügbar und nie für den Agenten lesbar. Ausgaben werden vor der Rückgabe redigiert.'))
+  form.append(card)
+
+  const autoWrap=el('label','','script-auto-check')
+  const autoCb=el('input','')
+  autoCb.type='checkbox'
+  autoWrap.append(autoCb,el('span','Künftig für dieses Projekt ohne Rückfrage erlauben'))
+  form.append(autoWrap)
+
+  const cancel=el('button','Ablehnen')
+  cancel.type='button'
+  const submit=el('button','Ausführen','primary')
+  const warning=el('div','','questionError')
+  warning.setAttribute('role','alert')
+  form.append(warning,cancel,submit)
+
+  async function respond(action){
+    if(submit.disabled)return
+    warning.textContent=''
+    cancel.disabled=submit.disabled=true
+    try{
+      await request('/'+p.id+'/answer',{
+        id:q.id,
+        chatId:q.chatId,
+        action,
+        content:action==='accept'?{autoApprove:autoCb.checked}:{}
+      })
+      refresh()
+    }catch(e){
+      warning.textContent=e.message
+      cancel.disabled=submit.disabled=false
+    }
+  }
+  cancel.onclick=()=>respond('cancel')
+  form.onsubmit=e=>{e.preventDefault();respond('accept')}
+}
+
 let serverSecrets=[], editingServerSecret=null, serverSecretFileMode=false
 function resetServerSecretForm(){
   editingServerSecret=null
@@ -2150,6 +2571,100 @@ async function loadServerSecrets(){
     }
   }
 }
+
+let serverScripts=[], editingServerScript=null
+function resetServerScriptForm(){
+  editingServerScript=null
+  $('serverScriptHeading').textContent='Neues Skript anlegen'
+  $('serverScriptName').value=''
+  $('serverScriptName').readOnly=false
+  $('serverScriptDesc').value=''
+  $('serverScriptTarget').value='controller'
+  $('serverScriptTimeout').value='300'
+  $('serverScriptContent').value=''
+  renderSecretCheckboxes($('serverScriptSecrets'),serverSecrets,new Set())
+  $('serverScriptCancel').hidden=true
+  $('serverScriptSubmit').textContent='Skript speichern'
+}
+function renderServerScripts(){
+  const list=$('serverScriptsList')
+  if(!serverScripts.length){
+    list.replaceChildren(el('p','Noch keine Server-Skripte angelegt.','muted-note'))
+    return
+  }
+  list.replaceChildren(...serverScripts.map(item=>{
+    const row=el('div','','secret-row')
+    const col=el('div','','secret-info')
+    const title=el('div','','secret-title')
+    title.append(el('strong',item.name),el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'))
+    if(item.readonly)title.append(el('span','Server','secret-pill'))
+    col.append(title)
+    if(item.description)col.append(el('div',item.description,'secret-desc'))
+    const used=(item.projects||[]).map(pr=>pr.name).join(', ')
+    const secText=item.secrets?.length?'Secrets: '+item.secrets.join(', '):'Keine Secrets'
+    const meta=el('div',secText+' · Timeout '+item.timeout+' s'+(used?' · Aktiv für: '+used:' · Noch keinem Projekt zugeordnet'),'secret-meta')
+    col.append(meta)
+    const acts=el('div','','secret-actions')
+    if(!item.readonly){
+      const edit=el('button','Bearbeiten')
+      edit.type='button'
+      edit.onclick=()=>{
+        editingServerScript=item.name
+        $('serverScriptHeading').textContent='Skript „'+item.name+'“ bearbeiten'
+        $('serverScriptName').value=item.name
+        $('serverScriptName').readOnly=true
+        $('serverScriptDesc').value=item.description||''
+        $('serverScriptTarget').value=item.target||'controller'
+        $('serverScriptTimeout').value=String(item.timeout||300)
+        $('serverScriptContent').value=item.content||''
+        renderSecretCheckboxes($('serverScriptSecrets'),serverSecrets,new Set(item.secrets||[]))
+        $('serverScriptCancel').hidden=false
+        $('serverScriptSubmit').textContent='Änderungen speichern'
+        $('serverScriptDesc').focus()
+      }
+      const del=el('button','Löschen','danger-btn')
+      del.type='button'
+      del.onclick=async()=>{
+        if(!confirm('Skript „'+item.name+'“ wirklich vom Controller löschen und allen Projekten entziehen?'))return
+        del.disabled=true
+        $('scriptsSettingsError').hidden=true
+        try{
+          await request('/scripts',{action:'delete',name:item.name})
+          if(editingServerScript===item.name)resetServerScriptForm()
+          await loadServerScripts()
+          lastView=''
+          refresh()
+        }catch(e){
+          $('scriptsSettingsError').textContent=e.message
+          $('scriptsSettingsError').hidden=false
+          del.disabled=false
+        }
+      }
+      acts.append(edit,del)
+    }
+    row.append(col,acts)
+    return row
+  }))
+}
+async function loadServerScripts(){
+  const origin=config
+  $('scriptsSettingsError').hidden=true
+  try{
+    const [scriptsList, secretsList]=await Promise.all([request('/scripts'),request('/secrets')])
+    if(config!==origin)return
+    serverScripts=Array.isArray(scriptsList)?scriptsList:[]
+    serverSecrets=Array.isArray(secretsList)?secretsList:[]
+    renderServerScripts()
+    if(!editingServerScript){
+      renderSecretCheckboxes($('serverScriptSecrets'),serverSecrets,new Set(checkedSecretNames($('serverScriptSecrets'))))
+    }
+  }catch(e){
+    if(config===origin){
+      $('scriptsSettingsError').textContent=e.message
+      $('scriptsSettingsError').hidden=false
+    }
+  }
+}
 const wideSettings=matchMedia('(min-width: 760px)')
 let settingsSection
 $('connection').oncancel=e=>{
@@ -2165,7 +2680,7 @@ function selectSettings(section){
   $('settingsTabs').hidden=!wideSettings.matches&&!!section
   $('settingsBack').hidden=wideSettings.matches||!section
   $('settingsDetail').hidden=!section
-  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['secretsSettingsTab','secretsSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
+  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['secretsSettingsTab','secretsSettings'],['scriptsSettingsTab','scriptsSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
     const active=panel===section
     $(tab).setAttribute('aria-pressed',String(active))
     $(panel).hidden=!active
@@ -2225,6 +2740,7 @@ $('googleAccount').onclick=()=>{
 $('googleForm').onsubmit=e=>{e.preventDefault();googleAccount('confirm')}
 $('accountTab').onclick=()=>{selectSettings('accountSettings');googleAccount()}
 $('secretsSettingsTab').onclick=()=>{selectSettings('secretsSettings');loadServerSecrets()}
+$('scriptsSettingsTab').onclick=()=>{selectSettings('scriptsSettings');loadServerScripts()}
 $('notificationsTab').onclick=()=>{selectSettings('notificationsSettings');if(typeof notifier!=='undefined'&&notifier)notifier.refreshSettings()}
 $('diagnosticsTab').onclick=()=>selectSettings('diagnostics')
 $('errorsTab').onclick=()=>selectSettings('errors')
@@ -2478,7 +2994,7 @@ window.pushStatusChanged=()=>{
 window.desktop?.onOpenChat?.(target=>window.openChat(target?.projectId,target?.chatId))
 window.desktop?.onNotificationAction?.(payload=>notifier?.handleNotificationAction(payload))
 window.addEventListener('focus',()=>{
-  if(current&&!files&&!usage&&!secretsTab)notifier?.activeChanged(current,chatId(),true)
+  if(current&&!files&&!usage&&!secretsTab&&!scriptsTab)notifier?.activeChanged(current,chatId(),true)
 })
 
 $('feed').addEventListener('click',async event=>{
@@ -2550,6 +3066,30 @@ $('serverSecretForm').onsubmit=async e=>{
     $('secretsSettingsError').textContent=err.message
     $('secretsSettingsError').hidden=false
   }finally{$('serverSecretSubmit').disabled=false}
+}
+
+$('serverScriptCancel').onclick=resetServerScriptForm
+$('serverScriptForm').onsubmit=async e=>{
+  e.preventDefault()
+  $('scriptsSettingsError').hidden=true
+  $('serverScriptSubmit').disabled=true
+  try{
+    const name=$('serverScriptName').value.trim()
+    const description=$('serverScriptDesc').value.trim()
+    const target=$('serverScriptTarget').value
+    const timeout=Number($('serverScriptTimeout').value)||300
+    const content=$('serverScriptContent').value
+    const secrets=checkedSecretNames($('serverScriptSecrets'))
+    if(!content.trim())throw Error('Bitte Skript-Inhalt eingeben.')
+    await request('/scripts',{action:'set',name,description,target,timeout,content,secrets})
+    resetServerScriptForm()
+    await loadServerScripts()
+    lastView=''
+    refresh()
+  }catch(err){
+    $('scriptsSettingsError').textContent=err.message
+    $('scriptsSettingsError').hidden=false
+  }finally{$('serverScriptSubmit').disabled=false}
 }
 
 if(window.Android || window.desktop){
