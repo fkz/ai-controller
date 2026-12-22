@@ -337,8 +337,12 @@ function chatButton({p,c,rank,label}){
   const button=el('button','',selected?'active':'')
   if(selected)button.setAttribute('aria-current','true')
   button.append(el('span',byStatus?p.name+' · '+c.name:c.name))
-  button.append(el('time',c.agent==='antigravity'?'Antigravity':'Codex'))
-  stamp(button,c.lastReplyAt)
+  const meta=el('span',c.agent==='antigravity'?'Antigravity':'Codex','meta')
+  if(Number.isFinite(c.lastReplyAt)){
+    meta.append(' · ')
+    stamp(meta,c.lastReplyAt)
+  }
+  button.append(meta)
   if(label)button.append(el('time',label,rank===0?'waiting':''))
   button.onclick=()=>select(p.id,c.id)
   return button
@@ -349,7 +353,7 @@ function renderTree(){
   const groups=ordered.map(p=>(p.chats||[{id:'main',name:'Hauptchat'}])
     .map(c=>chatRow(p,c)).sort(compareChats))
   const signature=JSON.stringify([byStatus,current,chatId(),[...expanded],[...actions.keys()],
-    ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>[c.id,c.name,c.lastReplyAt,label])])])
+    ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>[c.id,c.name,c.agent,c.lastReplyAt,label])])])
   if(list.dataset.signature===signature)return
   list.dataset.signature=signature
   $('byProject').setAttribute('aria-pressed',String(!byStatus))

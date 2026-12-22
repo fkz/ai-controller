@@ -33,3 +33,39 @@ test('latest replies first within each priority, empty chats last',()=>{
     .map(([rank,lastReplyAt])=>({rank,c:{lastReplyAt}}))
   assert.deepEqual(rows.sort(compare).map(row=>row.c.lastReplyAt),[5,2,9,8,10,6,null])
 })
+
+test('chatButton puts agent name and reply time in one muted meta line',()=>{
+  const el=(tag,text,cls='')=>({
+    tag,text,cls,dataset:{},children:[],attrs:{},
+    append(...items){this.children.push(...items)},
+    setAttribute(k,v){this.attrs[k]=v}
+  })
+  const context={
+    current:'one',chatId:()=>'main',byStatus:false,el,select(){},
+    stamp(node,time){
+      const label=el('time','t:'+time)
+      label.dataset.seconds=time
+      node.append(label)
+    }
+  }
+  const chatButton=vm.runInNewContext(
+    source.slice(source.indexOf('function chatButton'),source.indexOf('function renderTree'))+
+    'chatButton',context)
+
+  const withTime=chatButton({p:{id:'one',name:'Proj'},c:{id:'main',name:'Hauptchat',agent:'antigravity',lastReplyAt:123},rank:0,label:'Ungelesen'})
+  assert.equal(withTime.children.length,3)
+  const meta=withTime.children[1]
+  assert.equal(meta.cls,'meta')
+  assert.equal(meta.text,'Antigravity')
+  assert.equal(meta.children[0],' · ')
+  assert.equal(meta.children[1].tag,'time')
+  assert.equal(meta.children[1].dataset.seconds,123)
+  assert.equal(withTime.children[2].text,'Ungelesen')
+  assert.equal(withTime.children[2].cls,'waiting')
+
+  const withoutTime=chatButton({p:{id:'one',name:'Proj'},c:{id:'other',name:'Neu',agent:'codex',lastReplyAt:null},rank:2,label:''})
+  assert.equal(withoutTime.children.length,2)
+  assert.equal(withoutTime.children[1].cls,'meta')
+  assert.equal(withoutTime.children[1].text,'Codex')
+  assert.deepEqual(withoutTime.children[1].children,[])
+})
