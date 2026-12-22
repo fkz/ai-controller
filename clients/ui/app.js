@@ -322,6 +322,9 @@ function chatRow(p,c){
   const label=progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:''
   return {p,c,rank,label}
 }
+function compareChats(a,b){
+  return a.rank-b.rank || (b.c.lastReplyAt??0)-(a.c.lastReplyAt??0)
+}
 function latestReply(project){
   return (project.chats||[]).reduce((latest,c)=>Math.max(latest,c.lastReplyAt||0),0)
 }
@@ -340,7 +343,7 @@ function renderTree(){
   const list=$('list'), summary=$('summary')
   const ordered=byStatus?projects:[...projects].sort((a,b)=>latestReply(b)-latestReply(a))
   const groups=ordered.map(p=>(p.chats||[{id:'main',name:'Hauptchat'}])
-    .map(c=>chatRow(p,c)).sort((a,b)=>a.rank-b.rank))
+    .map(c=>chatRow(p,c)).sort(compareChats))
   const signature=JSON.stringify([byStatus,current,chatId(),[...expanded],[...actions.keys()],
     ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>[c.id,c.name,c.lastReplyAt,label])])])
   if(list.dataset.signature===signature)return
@@ -350,7 +353,7 @@ function renderTree(){
   summary.hidden=!byStatus
   summary.replaceChildren()
   if(byStatus){
-    const rows=groups.flat()
+    const rows=groups.flat().sort(compareChats)
     const sections=['Aufmerksamkeit','Aktiv','Weitere'].map((title,rank)=>{
       const matches=rows.filter(row=>row.rank===rank)
       const counts=new Map()
@@ -385,13 +388,20 @@ function renderTree(){
       else expanded.add(item.id)
       renderTree()
     }
-    group.append(b)
+    const header=el('div','','project-row')
+    const plus=el('button','＋','add')
+    plus.title='Neuer Chat in „'+item.name+'“'
+    plus.setAttribute('aria-label',plus.title)
+    plus.disabled=!!(item.exclusive||actions.has(item.id))
+    plus.onclick=()=>newChat(item.id)
+    header.append(b,plus)
+    group.append(header)
     if(!open)return group
     const children=el('div','','children')
     children.append(...rows.map(chatButton))
     const add=el('button','＋ Neuer Chat','add')
-    add.disabled=!!(item.exclusive||actions.has(item.id))
-    add.onclick=()=>newChat(item.id)
+    add.disabled=plus.disabled
+    add.onclick=plus.onclick
     children.append(add)
     group.append(children)
     return group

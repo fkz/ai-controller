@@ -25,3 +25,11 @@ test('questions and unread results lead active and idle chats',()=>{
   assert.equal(chatRow({id:'two'},c).rank,0)
   assert.equal(chatRow(p,{...c,completedAt:2}).rank,0)
 })
+
+test('latest replies first within each priority, empty chats last',()=>{
+  const compare=vm.runInNewContext(
+    source.slice(source.indexOf('function compareChats'),source.indexOf('function latestReply'))+'compareChats')
+  const rows=[[2,null],[1,8],[0,2],[2,10],[0,5],[1,9],[2,6]]
+    .map(([rank,lastReplyAt])=>({rank,c:{lastReplyAt}}))
+  assert.deepEqual(rows.sort(compare).map(row=>row.c.lastReplyAt),[5,2,9,8,10,6,null])
+})
