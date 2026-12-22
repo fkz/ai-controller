@@ -1581,3 +1581,136 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(len(prompts), 2)
         self.assertEqual(prompts[1][0]["type"], "image")
         self.assertEqual(prompts[1][0]["mimeType"], "image/png")
+
+
+class SuggestionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for key, value in dict(
+            STATE=Path(tmp.name), SSH_KEY=Path(tmp.name) / "worker"
+        ).items():
+            self.enterContext(patch.object(worker, key, value))
+        self.enterContext(patch.object(storage, "BOX", "test@host"))
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        server = api.ThreadingHTTPServer(("127.0.0.1", 0), api.Handler)
+        self.url = "http://127.0.0.1:%s/projects" % server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def call(self, path="", body=None, code=200):
+        req = urllib.request.Request(
+            self.url + path,
+            json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": "Bearer " + api.token},
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as e:
+            resp = e
+        with resp:
+            obj = json.load(resp)
+            self.assertEqual(resp.code, code, obj)
+            return obj
+
+    def test_parse_turn_meta_and_clip_answer(self):
+        self.assertEqual(
+            api.parse_turn_meta('```json\n{"suggestion": "Ja, bitte testen."}\n```'),
+            (None, "Ja, bitte testen."),
+        )
+        self.assertEqual(
+            api.parse_turn_meta('{"title": "Tests", "suggestion": "Starte die Suite."}', want_name=True),
+            ("Tests", "Starte die Suite."),
+        )
+        self.assertEqual(
+            api.parse_turn_meta("Frankreichs Hauptstadt", want_name=True),
+            ("Frankreichs Hauptstadt", None),
+        )
+        self.assertEqual(api.parse_turn_meta('{"suggestion": null}'), (None, None))
+        self.assertEqual(api.parse_turn_meta("Kein Vorschlag"), (None, None))
+        long_text = "START-" + ("x" * 5000) + "-END_PROPOSAL"
+        clipped = api.clip_answer(long_text, limit=300)
+        self.assertTrue(clipped.startswith("START-"))
+        self.assertTrue(clipped.endswith("-END_PROPOSAL"))
+
+    def test_next_prompt_suggestion_lifecycle(self):
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = "/" + pid
+
+        def chunk(session, text):
+            return dict(
+                method="session/update",
+                params=dict(
+                    sessionId=session,
+                    update=dict(
+                        sessionUpdate="agent_message_chunk",
+                        content=dict(type="text", text=text),
+                    ),
+                ),
+            )
+
+        def make_proc(session_id, reply_text, meta_text, *, with_effort=False):
+            proc = adapter(session_id, "ok")
+            messages = [json.loads(line) for line in proc.stdout]
+            messages[-2] = chunk(session_id, reply_text)
+            meta_session = dict(sessionId="meta")
+            if with_effort:
+                meta_session["configOptions"] = [
+                    dict(
+                        id="reasoning_effort",
+                        currentValue="high",
+                        options=[{"value": "low"}, {"value": "high"}],
+                    )
+                ]
+            messages.append(dict(id=7, result=meta_session))
+            if with_effort:
+                messages.append(dict(id=99, result=dict(configOptions=[])))
+            messages.extend(
+                [
+                    chunk("meta", meta_text),
+                    dict(id=8, result=dict(stopReason="end_turn")),
+                ]
+            )
+            proc.stdout = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
+            return proc
+
+        # Turn 1 on main chat: produces a suggestion and lowers side-session effort.
+        p1 = make_proc(
+            "main",
+            "Fertig! Soll ich als Nächstes die Tests ausführen?",
+            '{"suggestion": "Ja, bitte führe jetzt die Tests aus."}',
+            with_effort=True,
+        )
+        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "connect", return_value=p1):
+            self.call(path + "/chat", dict(prompt="Baue das Feature"))
+        proj = self.call()[0]
+        self.assertNotIn("suggestion", proj)
+        self.assertEqual(proj["chats"][0]["suggestion"], "Ja, bitte führe jetzt die Tests aus.")
+        self.assertNotIn("Ja, bitte führe jetzt die Tests aus.", str(api.history(api.projects()[pid], "main")))
+        sent_methods = [json.loads(line)["method"] for line in p1.stdin.getvalue().splitlines()]
+        self.assertIn("session/set_config_option", sent_methods)
+
+        # Turn 2 on main chat: no next step -> clears previous suggestion.
+        p2 = make_proc("main", "Alle Tests sind grün.", '{"suggestion": null}')
+        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "connect", return_value=p2):
+            self.call(path + "/chat", dict(prompt="Ja, bitte führe jetzt die Tests aus."))
+        self.assertIsNone(self.call()[0]["chats"][0]["suggestion"])
+
+        # Turn 1 on a new chat: generates both chat name and suggestion in one side-session.
+        cid = self.call(path + "/chats", {}, 201)["id"]
+        p3 = make_proc(
+            cid,
+            "Ich habe den Plan erstellt. Soll ich damit loslegen?",
+            '{"title": "Neuer Plan", "suggestion": "Ja, setze den Plan um."}',
+        )
+        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "connect", return_value=p3):
+            self.call(path + "/chat", dict(chatId=cid, prompt="Plane die Änderung"))
+        chat = next(c for c in self.call()[0]["chats"] if c["id"] == cid)
+        self.assertEqual(chat["name"], "Neuer Plan")
+        self.assertEqual(chat["suggestion"], "Ja, setze den Plan um.")

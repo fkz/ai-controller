@@ -654,11 +654,51 @@ function renderTree(){
   list.replaceChildren(...nodes)
 }
 
+const DEFAULT_PLACEHOLDER='Aufgabe eingeben …'
+function activeSuggestion(){
+  const p=project(), chat=selectedChat()
+  if(!p||!chat)return ''
+  const task=actions.get(draftKey())||actions.get(current)
+  const busy=!!(chat.progress||task||(p.exclusive??p.busy))
+  if(busy||p.status==='deleting')return ''
+  return typeof chat.suggestion==='string'?chat.suggestion.trim():''
+}
 function updateTurnActions(){
-  const hasInput=!!$('prompt').value.trim()||(typeof currentDraftImages==='function'&&currentDraftImages().length>0)
+  const input=$('prompt')
+  const hasInput=!!input.value.trim()||(typeof currentDraftImages==='function'&&currentDraftImages().length>0)
+  const running=!$('turnActions').hidden
+  const suggestion=!running?activeSuggestion():''
+  const showSuggestion=!hasInput&&!!suggestion
+  input.placeholder=showSuggestion?suggestion:DEFAULT_PLACEHOLDER
+  input.classList?.toggle('has-suggestion',showSuggestion)
+  const visibleText=hasInput?input.value:(showSuggestion?suggestion:'')
+  if(input.clientWidth>0&&visibleText){
+    const cols=Math.max(16,Math.floor((input.clientWidth-12)/8.5))
+    const lines=visibleText.split('\n').reduce((n,line)=>n+Math.max(1,Math.ceil(line.length/cols)),0)
+    input.rows=Math.min(4,Math.max(2,lines))
+  }else if('rows' in input){
+    input.rows=2
+  }
   $('interrupt').hidden=hasInput
   $('queue').hidden=$('steer').hidden=!hasInput
+  const accept=$('acceptSuggestion')
+  if(accept){
+    accept.hidden=!showSuggestion
+    accept.title=suggestion?'Vorschlag übernehmen: '+suggestion:'Vorschlag übernehmen'
+  }
+  $('send').hidden=running||!hasInput
 }
+function acceptSuggestion(){
+  const suggestion=activeSuggestion()
+  if(!suggestion)return
+  const input=$('prompt')
+  input.value=suggestion
+  if(current)drafts.set(draftKey(),suggestion)
+  updateTurnActions()
+  input.focus?.()
+  input.setSelectionRange?.(suggestion.length,suggestion.length)
+}
+$('acceptSuggestion').onclick=acceptSuggestion
 $('prompt').oninput=updateTurnActions
 
 function renderChatActions(chat,hidden){
@@ -724,10 +764,9 @@ function render(){
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
   $('turnActions').hidden=!progress?.controllable||progress.interrupt==='stop'
   $('waiting').textContent=(progress?.queued||[]).map((text,i)=>(i+1)+'. '+text).join('\n')
-  $('send').hidden=!$('turnActions').hidden
+  $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   updateTurnActions()
   window.updateSpeechActions?.()
-  $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   if(auth==='google'||auth==='gemini-api-key')loadAntigravityModels(auth)
   renderModels({...p,...(chat||{})},busy)
@@ -2439,7 +2478,7 @@ if(window.Android || window.desktop){
   window.cancelDictation=$('discardSpeech').onclick=()=>{
     const d=active
     if(!d)return
-    if(d.key===draftKey() && field.value===d.preview)field.value=d.before
+    if(d.key===draftKey() && field.value===d.preview){field.value=d.before;if(typeof updateTurnActions==='function')updateTurnActions()}
     reset()
     if(d.desktop)return d.desktop.stop(true)
     transport({stopSpeech:d.id,cancel:true}).catch(()=>{})
@@ -2484,7 +2523,7 @@ if(window.Android || window.desktop){
       if(!d.desktop)d.id=seq
       const words=(await result)?.trim()
       if(active!==d)return
-      if(!words && d.key===draftKey() && field.value===d.preview)field.value=d.before
+      if(!words && d.key===draftKey() && field.value===d.preview){field.value=d.before;if(typeof updateTurnActions==='function')updateTurnActions()}
       if(insert(d,words))action=d.action
     }catch(error){
       if(active===d)$('speechError').textContent=error.message

@@ -83,6 +83,10 @@ Wenn Codex eine Rückfrage als Formular sendet, erscheint diese im jeweiligen Ch
 
 Controller und Client müssen die Funktion unterstützen. Der Client setzt beim Senden `supportsQuestions: true`. Der Controller wartet höchstens 25 Minuten auf die Antwort, bei kürzeren Codex-Fristen entsprechend weniger. Die VM bleibt währenddessen kostenpflichtig aktiv. Endet der ursprüngliche Zug vor einer asynchronen Antwort, sendet der Controller sie als Folgeauftrag in derselben Session. Prüfe den Werkzeugaufruf, wähle die Reichweite und bestätige die Freigabe oder wähle **Ablehnen**. Bei Befehlen kannst du identische Aufrufe bis zum Ende des laufenden Auftrags zulassen. Dauerfreigaben erscheinen nur, wenn Antigravity sie anbietet. Die CLI bestimmt deren Geltungsbereich. Ohne Bestätigung läuft die Anfrage nach 25 Minuten ab. Codex-Berechtigungsanfragen und als geheim markierte Formulare werden abgelehnt.
 
+### Vorschläge für die nächste Nachricht
+
+Nach dem Abschluss eines Turns leitet der Controller in einer separaten, werkzeuglosen Sitzung optional einen kurzen Vorschlag für die nächste Nachricht ab (sofern sich aus der Antwort ein konkreter nächster Schritt ergibt) und liefert ihn in `GET /projects` unter `chats[].suggestion` aus. Ist das Eingabefeld im Chat leer, erscheint der Vorschlag ausgegraut im Textfeld, und anstelle des Senden-Buttons wird ein Übernehmen-Button (`↵`) angezeigt. Ein Klick übernimmt den Text zur weiteren Bearbeitung ins Eingabefeld und wechselt den Button in den Senden-Button (`↑`).
+
 ### Agent pro Chat und Google-Anmeldung
 
 Beim Erstellen des Projekts wählst du den Zugang für den Hauptchat. Über **＋ Neuer Chat** wählst du für jeden weiteren Chat unabhängig den Agenten und Zugang. Beide CLIs laufen auf derselben VM. Bestehende Chats behalten ihren Zugang. Für die API akzeptieren `POST /projects` und `POST /projects/<id>/chats` das Feld `auth` mit `chatgpt`, `api-key`, `google` oder `gemini-api-key`. Ohne Angabe übernimmt ein neuer Chat den Zugang des Hauptchats.
