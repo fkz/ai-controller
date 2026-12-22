@@ -177,7 +177,7 @@ function newChat(id){
   $('chatMethod').value=projects.find(p=>p.id===id).auth
   $('newChatDialog').showModal()
 }
-$('cancelChat').onclick=()=>$('newChatDialog').close()
+$('cancelNewChat').onclick=()=>$('newChatDialog').close()
 $('newChatForm').onsubmit=async e=>{
   e.preventDefault()
   const id=newChatProject,button=$('createChat')

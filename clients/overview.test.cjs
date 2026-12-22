@@ -103,3 +103,32 @@ test('chat actions follow the read button or move next to edit',()=>{
   render(null,true)
   assert.ok(buttons.hidden&&bar.hidden)
 })
+
+test('new chat and rename dialogs have unique cancel buttons that close their dialog',()=>{
+  const html=require('node:fs').readFileSync(__dirname+'/ui/index.html','utf8')
+  const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1])
+  assert.equal(new Set(ids).size,ids.length)
+  assert.ok(html.includes('id="newChatDialog"')&&html.includes('id="cancelNewChat"'))
+  assert.ok(html.includes('id="chatDialog"')&&html.includes('id="cancelChat"'))
+  const fields={}
+  const $=id=>fields[id]??={
+    options:[],replaceChildren(){},select(){},
+    showModal(){this.open=true},close(){this.open=false}
+  }
+  const block=source.slice(source.indexOf('let chatProject'),source.indexOf('function select('))
+  const context={
+    $,Option:function(t,v){return {text:t,value:v}},
+    projects:[{id:'p1',auth:'chatgpt',chats:[{id:'main',name:'Hauptchat'}]}],
+    current:'p1',chatId:()=>'main',selectedChat:()=>({id:'main',name:'Hauptchat'}),
+    request:async()=>({}),select(){},render(){},alert(){}
+  }
+  const newChat=vm.runInNewContext(block+'newChat',context)
+  newChat('p1')
+  assert.equal($('newChatDialog').open,true)
+  $('cancelNewChat').onclick()
+  assert.equal($('newChatDialog').open,false)
+  $('editChat').onclick()
+  assert.equal($('chatDialog').open,true)
+  $('cancelChat').onclick()
+  assert.equal($('chatDialog').open,false)
+})
