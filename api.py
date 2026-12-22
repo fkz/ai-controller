@@ -10,6 +10,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import queue
 from pathlib import Path
 import secrets
@@ -123,6 +124,28 @@ def init():
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
 
 
+    path = os.getenv("AI_PROJECTS")
+    configure_projects(json.loads(Path(path).read_text()) if path else None)
+
+
+managed = None
+
+
+def configure_projects(specs):
+    global managed
+    managed = specs
+    worker.specs = specs or {}
+    existing = projects()
+    for pid, spec in worker.specs.items():
+        for key in [pid, *spec["repositories"]]:
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", key):
+                raise ValueError(f"Invalid project or repository key: {key}")
+        # Legacy storage keeps the main chat's login on the project row.
+        p = existing.get(pid, dict(id=pid, auth="chatgpt", agent="codex"))
+        p["name"] = spec["name"]
+        save(p, p.get("status", "off"))
+
+
 def save(p, status):
     p["status"] = status
     with db_lock, db:
@@ -134,6 +157,11 @@ def save(p, status):
 def projects():
     with db_lock:
         return {k: json.loads(v) for k, v in db.execute("SELECT id,body FROM projects")}
+
+
+def visible(p):
+    # Keep removed VMs reachable until backup and shutdown finish.
+    return managed is None or p["id"] in managed or p["status"] != "off"
 
 
 def event(p, body, chat_id="main"):
@@ -241,10 +269,19 @@ def start(p):
             else time.time()
         )
         event(p, dict(vmEvent="start", vm=p["vm"], at=at))
-        p["ip"] = server["public_net"]["ipv4"]["ip"]
-        checkpoint("starting")
-        phase(p, "setup")
-        worker.ready(p, archive)
+        nixos = bool(worker.specs.get(p["id"], {}).get("image"))
+        try:
+            p["ip"] = worker.address(p, server)
+            checkpoint("starting")
+            phase(p, "setup")
+            if nixos and fresh:
+                worker.install(p)
+            worker.ready(p, archive)
+        except Exception:
+            # Never repeat a disk write on a recovered or existing server.
+            if nixos and fresh:
+                stop(p)
+            raise
         checkpoint("running")
 
 
@@ -949,7 +986,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "Unknown action"})
             if parts == ["projects"]:
                 if not post:
-                    return self.reply(200, [public(p) for p in projects().values()])
+                    return self.reply(200, [public(p) for p in projects().values() if visible(p)])
+                if managed is not None:
+                    return self.reply(403, {"error": "Projects are managed by Nix"})
                 name = body.get("name")
                 if not isinstance(name, str) or not name.strip() or len(name) > 128:
                     return self.reply(400, {"error": "Invalid project name"})
@@ -963,6 +1002,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {})
             _, pid, action = parts
             p = projects()[pid]
+            if not visible(p):
+                return self.reply(404, {})
             if not post:
                 if action == "usage":
                     return self.reply(200, usage.report(history(p)))
@@ -1038,7 +1079,8 @@ class Handler(BaseHTTPRequestHandler):
                             if not isinstance(auth, str) or auth not in AGENTS:
                                 return self.reply(400, {"error": "Invalid auth"})
                             cid = uuid.uuid4().hex
-                            p.setdefault("chats", {})[cid] = dict(name=name, auth=auth, auto_name="name" not in body)
+                            p.setdefault("chats", {})[cid] = dict(name=name, auth=auth,
+                                setup=worker.specs.get(pid, {}).get("newChat", "worktree"), auto_name="name" not in body)
                         elif cid == "main":
                             p["main_name"] = name
                         elif cid in p.get("chats", {}):

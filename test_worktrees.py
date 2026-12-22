@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -48,3 +49,22 @@ class Worktrees(unittest.TestCase):
             self.assertEqual((prepare("aaa") / "demo/file").read_text(), "edited")
             for path in (a, a / "demo"):
                 self.assertEqual(run("git", "branch", "--show-current", cwd=path), "chat/aaa")
+
+    def test_configured_branch_and_empty_chat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workspace").mkdir()
+
+            def run(*cmd):
+                subprocess.run(cmd, check=True, cwd=root)
+
+            run("git", "init", "-q", "-b", "base", "origin")
+            run("git", "-C", "origin", "-c", "user.name=test", "-c",
+                "user.email=test@example.org", "commit", "--allow-empty", "-qm", "base")
+            run("git", "-C", "origin", "checkout", "-qb", "other")
+            repos = {"demo": dict(url=str(root / "origin"), branch="base")}
+            for cid, mode in [("aaa", "empty"), ("bbb", "worktree")]:
+                run(sys.executable, "-I", "-c", worker.PREPARE, cid, json.dumps([repos, mode]))
+            self.assertIn("refs/heads/base", (root / "workspace/demo/.git/HEAD").read_text())
+            self.assertFalse((root / "worktrees/aaa/demo").exists())
+            self.assertTrue((root / "worktrees/bbb/demo/.git").exists())

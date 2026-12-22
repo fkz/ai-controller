@@ -80,6 +80,35 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(resp.code, code, obj)
             return obj
 
+    def test_managed_projects(self):
+        self.addCleanup(api.configure_projects, None)
+        pid = self.call("", {"name": "old"}, 201)["id"]
+        spec = {pid: dict(name="new", repositories={}, newChat="empty")}
+        api.configure_projects(spec)
+        self.call("", {"name": "blocked"}, 403)
+        cid = self.call(f"/{pid}/chats", {"auth": "google"}, 201)["id"]
+        api.configure_projects({})
+        self.assertEqual(self.call(), [])
+        self.call(f"/{pid}/history", code=404)
+        api.configure_projects(spec)
+        self.assertEqual(self.call()[0]["name"], "new")
+        self.assertEqual([c["auth"] for c in self.call()[0]["chats"]], ["chatgpt", "google"])
+        self.assertEqual(api.projects()[pid]["chats"][cid]["setup"], "empty")
+
+    def test_failed_install_removes_only_new_vm(self):
+        pid = self.call("", {"name": "new"}, 201)["id"]
+        server = dict(id=42, public_net={"ipv4": {"ip": "1.1.1.1"}, "ipv6": None})
+        spec = dict(image="worker.img", controllerAddress="9.9.9.9")
+        with patch.object(worker, "specs", {pid: spec}), patch.object(worker, "secret"), \
+                patch.object(worker, "create", return_value=server), \
+                patch.object(worker, "find", return_value=server), \
+                patch.object(worker, "install", side_effect=TimeoutError), \
+                patch.object(worker, "remove") as remove, patch.object(worker, "backup") as backup:
+            self.call(f"/{pid}/start", {}, 502)
+            remove.assert_called_once()
+            backup.assert_not_called()
+            self.assertEqual(api.projects()[pid]["status"], "off")
+
     def test_chat_name(self):
         pid = self.call("", {"name": "demo"}, 201)["id"]
         path = "/" + pid

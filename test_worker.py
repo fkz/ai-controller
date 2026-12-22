@@ -1,0 +1,90 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch, Mock
+
+import worker
+
+
+class IPv4Worker(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "worker.pub").write_text("ssh-ed25519 test")
+        self.enterContext(patch.object(worker, "SSH_KEY", root / "worker"))
+        self.enterContext(patch.object(worker, "registered_key", return_value=7))
+        self.cloud = self.enterContext(patch.object(worker, "cloud"))
+        self.project = dict(id="demo", instance="abc", vm=42, ip="1.1.1.1")
+        self.server = dict(id=42, public_net=dict(ipv4={"ip": "1.1.1.1"}, ipv6=None))
+        self.cloud.return_value = dict(server=self.server)
+        image, installer = root / "image", root / "installer"
+        image.touch()
+        installer.touch()
+        spec = dict(image=str(image), installer=str(installer), location="fsn1",
+                    controllerAddress="9.9.9.9")
+        self.enterContext(patch.object(worker, "specs", {"demo": spec}))
+
+    def firewall(self):
+        return dict(id=17, name="ai-worker-9-9-9-9", rules=[
+            dict(direction="in", protocol="tcp", port=port, source_ips=["9.9.9.9/32"])
+            for port in ("22", "2222")])
+
+    def test_reuse_firewall(self):
+        self.cloud.return_value = dict(firewalls=[self.firewall()])
+        self.assertEqual(worker.worker_firewall("9.9.9.9"), 17)
+        self.cloud.assert_called_once()
+
+    def test_overly_broad_firewall(self):
+        fw = self.firewall()
+        fw["rules"][0]["source_ips"] = ["0.0.0.0/0"]
+        self.cloud.return_value = dict(firewalls=[fw])
+        with self.assertRaises(ValueError):
+            worker.create(self.project)
+        self.cloud.assert_called_once()
+
+    def test_ipv4_creation(self):
+        fw = self.firewall()
+        self.cloud.side_effect = [dict(firewalls=[]), dict(firewall=fw), dict(server=self.server)]
+        server = worker.create(self.project)
+        self.assertEqual(self.cloud.call_args_list[1].args[2]["rules"], fw["rules"])
+        payload = self.cloud.call_args.args[2]
+        self.assertNotIn("networks", payload)
+        self.assertEqual(payload["firewalls"], [dict(firewall=17)])
+        self.assertEqual(payload["public_net"], dict(enable_ipv4=True, enable_ipv6=False))
+        self.assertIn("abc", payload["user_data"])
+        self.assertEqual(worker.address(self.project, server), "1.1.1.1")
+
+    def test_fail_closed(self):
+        for server in [dict(self.server, id=43), dict(self.server, public_net={"ipv4": {"ip": "192.0.2.1"}}),
+                       dict(self.server, public_net=dict(ipv6={"ip":"::1"}))]:
+            with self.assertRaises(ValueError):
+                worker.address(self.project, server)
+
+    @patch("worker.time.sleep")
+    def test_pending_network(self, sleep):
+        server = dict(self.server, public_net=dict(ipv4=None))
+        self.assertEqual(worker.address(self.project, server), "1.1.1.1")
+        self.cloud.assert_called_once_with("GET", "/42")
+
+    @patch("worker.subprocess.run", return_value=Mock(returncode=0))
+    def test_install(self, run):
+        worker.install(self.project)
+        commands = [c.args[0] for c in run.call_args_list]
+        self.assertIn("-oHostKeyAlias=bootstrap-abc", commands[0])
+        # Extracting a Nix-built archive must not change /root ownership.
+        self.assertIn("--no-same-owner", commands[1][-1])
+        self.assertIn("--no-overwrite-dir", commands[1][-1])
+        self.assertIn("ai-launch test abc", commands[1][-1])
+        self.assertIn("2222", commands[2])
+        self.assertIn("ai_instance=abc", commands[2][-1])
+        self.assertIn("dd of=/dev/sda", commands[3][-1])
+        script = commands[3][-1]
+        self.assertLess(script.index("mkdir -p /mnt"), script.index("mount /dev/sda1"))
+        self.assertIn("reboot", commands[4][-1])
+        self.cloud.assert_not_called()
+
+    @patch("worker.time.sleep")
+    @patch("worker.subprocess.run", return_value=Mock(returncode=1))
+    def test_no_write_without_identity(self, run, sleep):
+        with self.assertRaises(TimeoutError):
+            worker.install(self.project)
+        self.assertTrue(all("ai-instance" in c.args[0][-1] for c in run.call_args_list))

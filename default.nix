@@ -13,6 +13,19 @@ let
     meta.platforms = [ "x86_64-linux" ];
   };
   cfg = config.services.ai-controller;
+  net = cfg.network;
+  network = import ./worker-network.nix net;
+  installer = import ./installer.nix { inherit pkgs network; };
+  projectConfig = lib.mapAttrs (_: project:
+    removeAttrs project [ "vm" ] // lib.optionalAttrs cfg.worker.enable {
+      inherit (net) controllerAddress;
+      installer = toString installer;
+      image = toString (import ./worker-image.nix {
+        inherit pkgs agy;
+        modules = [ network cfg.worker.configuration project.vm.configuration ];
+      });
+    }
+  ) cfg.projects;
   app = pkgs.runCommand "ai-controller" { } ''
     mkdir -p "$out"
     cp ${./agy_login.py} "$out/agy_login.py"
@@ -26,6 +39,46 @@ let
 in {
   options.services.ai-controller = {
     enable = lib.mkEnableOption "AI project controller";
+    worker.enable = lib.mkEnableOption "IPv4 NixOS workers installed directly via SSH";
+    network.controllerAddress = lib.mkOption {
+      type = lib.types.strMatching "[0-9.]+";
+      description = "Public IPv4 source address of the controller for SSH.";
+    };
+    worker.configuration = lib.mkOption {
+      type = lib.types.deferredModule;
+      default = {};
+      description = "Common NixOS module for worker images.";
+    };
+    projects = lib.mkOption {
+      default = null;
+      description = "Projects keyed by permanent ID. Null enables API project creation.";
+      type = with lib.types; nullOr (attrsOf (submodule ({ name, ... }: {
+        options = {
+          vm.configuration = lib.mkOption {
+            type = lib.types.deferredModule;
+            default = {};
+            description = "Additional NixOS module for this worker.";
+          };
+          name = lib.mkOption { type = str; default = name; };
+          newChat = lib.mkOption { type = enum [ "worktree" "empty" ]; default = "worktree"; };
+          serverType = lib.mkOption { type = str; default = "cx23"; };
+          location = lib.mkOption { type = str; default = "fsn1"; };
+          packages = lib.mkOption {
+            type = listOf (strMatching "[a-z0-9][a-z0-9+.-]*");
+            default = [];
+          };
+          repositories = lib.mkOption {
+            default = {};
+            type = attrsOf (submodule {
+              options = {
+                url = lib.mkOption { type = strMatching "https://.+"; };
+                branch = lib.mkOption { type = nullOr str; default = null; };
+              };
+            });
+          };
+        };
+      })));
+    };
     storageBox = lib.mkOption {
       type = lib.types.str;
       example = "u12345@u12345.your-storagebox.de";
@@ -52,9 +105,14 @@ in {
       description = "Absolute path to the SSH private key on the server.";
     };
   };
+  config.assertions = lib.optional (cfg.enable && cfg.worker.enable) {
+    assertion = cfg.projects != null && lib.all (p: p.packages == []) (lib.attrValues cfg.projects);
+    message = "NixOS workers require projects and use environment.systemPackages instead of Ubuntu packages.";
+  };
   config.systemd.services.ai-controller = lib.mkIf cfg.enable {
     description = "AI project controller";
     wantedBy = [ "multi-user.target" ];
+    wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
     path = [ pkgs.openssh pkgs.codex agy ];
     serviceConfig = {
@@ -76,6 +134,8 @@ in {
       ProtectSystem = "strict";
       NoNewPrivileges = true;
     };
+    environment.AI_PROJECTS = lib.mkIf (cfg.projects != null)
+      (toString (pkgs.writeText "projects.json" (builtins.toJSON projectConfig)));
     environment.IDLE_MINUTES = toString cfg.idleMinutes;
     environment.STORAGE_BOX = cfg.storageBox;
     environment.TMPDIR = "/var/lib/ai-controller";

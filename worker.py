@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -107,20 +108,55 @@ def registered_key():
         return key["id"]
 
 
+specs = {}
+
+
+firewall_lock = threading.Lock()
+
+
+def worker_firewall(address):
+    ip = ipaddress.IPv4Address(address)
+    if not ip.is_global or ip.is_multicast:
+        raise ValueError("Expected public controller IPv4")
+    name = "ai-worker-" + str(ip).replace(".", "-")
+    rules = [dict(direction="in", protocol="tcp", port=port, source_ips=[f"{ip}/32"])
+             for port in ("22", "2222")]
+    with firewall_lock:
+        matches = cloud("GET", "?name=" + name, resource="firewalls")["firewalls"]
+        if not matches:
+            matches = [cloud("POST", "", dict(name=name, rules=rules),
+                             resource="firewalls")["firewall"]]
+        if len(matches) != 1 or matches[0]["name"] != name:
+            raise ValueError("Unexpected worker firewall")
+        actual = [{k: rule.get(k) for k in rules[0]} for rule in matches[0]["rules"]]
+        if len(actual) != len(rules) or any(rule not in actual for rule in rules):
+            raise ValueError("Unexpected worker firewall rules")
+        return matches[0]["id"]
+
+
 def create(p):
+    spec = specs.get(p["id"], {})
+    setup = CODEX_SETUP + "\n" + ANTIGRAVITY_SETUP
+    if spec.get("packages"):
+        setup += "\n    apt-get install -y -- " + shlex.join(spec["packages"])
+    boot = dict(image="ubuntu-24.04", user_data=BOOT.format(
+        setup=setup, key=SSH_KEY.with_suffix(".pub").read_text().strip()))
+    if spec.get("image"):
+        boot = dict(image="ubuntu-24.04", firewalls=[dict(firewall=worker_firewall(spec["controllerAddress"]))],
+                    public_net=dict(enable_ipv4=True, enable_ipv6=False),
+                    user_data="#cloud-config\ndisable_root: false\nwrite_files:\n"
+                              "  - path: /etc/ai-instance\n"
+                              f"    content: '{p['instance']}'\n")
     return cloud(
         "POST",
         "",
         dict(
             name="ai-" + p["instance"],
-            image="ubuntu-24.04",
+            **boot,
             ssh_keys=[registered_key()],
-            server_type=os.getenv("SERVER_TYPE", "cx23"),
-            location=os.getenv("LOCATION", "fsn1"),
+            server_type=spec.get("serverType", os.getenv("SERVER_TYPE", "cx23")),
+            location=spec.get("location", os.getenv("LOCATION", "fsn1")),
             labels={"ai-project": p["id"], "ai-instance": p["instance"]},
-            user_data=BOOT.format(
-                setup=CODEX_SETUP + "\n" + ANTIGRAVITY_SETUP,
-                key=SSH_KEY.with_suffix(".pub").read_text().strip()),
         ),
     )["server"]
 
@@ -137,6 +173,7 @@ def ssh(p, command):
         "-oStrictHostKeyChecking=accept-new",
         "-oUserKnownHostsFile=" + str(STATE / "known_hosts"),
         "-oHostKeyAlias=" + p["instance"],
+        "-p", str(p.get("port", 22)),
         "root@" + p["ip"],
         command,
     ]
@@ -155,7 +192,7 @@ def ready(p, archive=None):
             break
         time.sleep(5)
     else:
-        raise TimeoutError("VM bootstrap failed, inspect cloud-init logs")
+        raise TimeoutError("VM did not become ready")
     if archive:
         with archive.open("rb") as f:
             subprocess.run(
@@ -190,7 +227,7 @@ def directory(chat_id):
 
 # Runs as runner, never as root. Serialize Git setup only, not the ACP processes.
 PREPARE = """
-import fcntl, subprocess, sys
+import fcntl, json, subprocess, sys
 from pathlib import Path
 root = Path.cwd()
 source = root / 'workspace'
@@ -225,7 +262,19 @@ def checkout(repo, path):
 
 if not (source / '.git').exists():
     git(source, 'init', '-q')
-if cid != 'main':
+repos, mode = json.loads(sys.argv[2]) if len(sys.argv) > 2 else ({}, 'worktree')
+for name, spec in repos.items():
+    path = source / name
+    if path.is_symlink():
+        raise RuntimeError('Repository path is a symlink')
+    if not (path / '.git').is_dir():
+        args = ['--branch', spec['branch']] if spec.get('branch') else []
+        git(source, 'clone', *args, '--', spec['url'], name)
+if cid != 'main' and mode == 'empty':
+    target.mkdir(exist_ok=True)
+    if not (target / '.git').exists():
+        git(target, 'init', '-q')
+elif cid != 'main':
     checkout(source, target)
     # Mark completion only after all nested repositories were checked out.
     marker = Path(git(target, 'rev-parse', '--absolute-git-dir')) / 'controller-ready'
@@ -243,7 +292,10 @@ if cid != 'main':
 def connect(p, access=None, chat_id="main"):
     cwd = directory(chat_id)
     command = "cd /home/runner && runuser -u runner -- python3 -I -c "
-    subprocess.run(ssh(p, command + shlex.quote(PREPARE) + " " + chat_id),
+    repos = specs.get(p.get("id"), {}).get("repositories", {})
+    mode = p.get("chats", {}).get(chat_id, {}).get("setup", "worktree")
+    args = shlex.join([PREPARE, chat_id, json.dumps([repos, mode])])
+    subprocess.run(ssh(p, command + args),
                    check=True, timeout=300)
 
     if p.get("auth") == "chatgpt":
@@ -302,7 +354,7 @@ def connect(p, access=None, chat_id="main"):
         key = secret("openai")
         script = "IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && exec /usr/local/bin/codex-acp"
     cmd = (
-        f"cd {cwd} && exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/usr/local/bin:/usr/bin:/bin /bin/sh -c "
+        f"cd {cwd} && exec runuser -u runner -- env HOME=/home/runner CODEX_HOME=/home/runner/.codex PATH=/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin /bin/sh -c "
         + shlex.quote(script)
     )
     proc = subprocess.Popen(
@@ -343,3 +395,73 @@ for parent, dirs, names in entries():
 print(max(0, int(time.time() - latest)))
 '"""
     return int(subprocess.check_output(ssh(p, cmd), timeout=45))
+
+
+def write_image(builder, path, key, instance):
+    # Require this instance’s RAM installer and a completely unmounted disk.
+    probe = (f"grep -qw ai_instance={shlex.quote(instance)} /proc/cmdline && "
+             'test -b /dev/sda && mounts=$(lsblk -nr -o MOUNTPOINT /dev/sda) '
+             '&& test -z "$mounts"')
+    for _ in range(60):
+        if subprocess.run(ssh(builder, probe), stderr=subprocess.DEVNULL,
+                          timeout=20).returncode == 0:
+            break
+        time.sleep(3)
+    else:
+        raise TimeoutError("RAM installer unavailable or disk mounted")
+    script = """set -euo pipefail
+gzip -dc | dd of=/dev/sda bs=4M conv=fsync
+partprobe /dev/sda
+udevadm settle
+mkdir -p /mnt
+mount /dev/sda1 /mnt
+install -d -m700 /mnt/root/.ssh
+printf '%s\\n' """ + shlex.quote(key) + """ > /mnt/root/.ssh/authorized_keys
+chmod 600 /mnt/root/.ssh/authorized_keys
+umount /mnt
+sync"""
+    script = probe + " || exit 1\n" + script
+    with open(path, "rb") as stream:
+        subprocess.run(ssh(builder, "bash -c " + shlex.quote(script)),
+                       stdin=stream, check=True, timeout=3600)
+
+
+def address(p, server):
+    spec = specs.get(p["id"], {})
+    if not spec.get("image"):
+        return server["public_net"]["ipv4"]["ip"]
+    for _ in range(30):
+        net = server["public_net"]
+        if server["id"] != p["vm"] or net.get("ipv6"):
+            raise ValueError("Unexpected worker network or identity")
+        if net.get("ipv4") and net["ipv4"].get("ip"):
+            ip = ipaddress.IPv4Address(net["ipv4"]["ip"])
+            if not ip.is_global or ip.is_multicast:
+                raise ValueError("Expected public worker IPv4")
+            return str(ip)
+        time.sleep(2)
+        server = cloud("GET", "/" + str(p["vm"]))["server"]
+    raise TimeoutError("Public worker IPv4 unavailable")
+
+
+def install(p):
+    spec = specs[p["id"]]
+    instance = p["instance"]
+    bootstrap = dict(p, instance="bootstrap-" + instance)
+    probe = 'test "$(cat /etc/ai-instance)" = ' + shlex.quote(instance)
+    for _ in range(90):
+        if subprocess.run(ssh(bootstrap, probe), stderr=subprocess.DEVNULL,
+                          timeout=20).returncode == 0:
+            break
+        time.sleep(3)
+    else:
+        raise TimeoutError("IPv4 bootstrap SSH unavailable")
+    key = " ".join(SSH_KEY.with_suffix(".pub").read_text().split()[:2])
+    args = shlex.join([key.split()[1], instance])
+    command = (probe + " && tar --no-same-owner --no-overwrite-dir -xf - -C / && "
+               "systemd-run --on-active=3s /bin/bash /root/ai-launch " + args)
+    with open(spec["installer"], "rb") as stream:
+        subprocess.run(ssh(bootstrap, command), stdin=stream, timeout=1800, check=True)
+    installer = dict(p, instance="installer-" + instance, port=2222)
+    write_image(installer, spec["image"], key, instance)
+    subprocess.run(ssh(installer, "systemctl reboot --no-block"), check=True, timeout=30)

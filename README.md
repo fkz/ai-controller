@@ -192,3 +192,66 @@ Nach der Modellwahl lässt sich unter dem Eingabefeld die Denkstufe einstellen. 
 Die Auswahl unter dem Eingabefeld gilt ab dem nächsten Auftrag für den jeweiligen Chat. Vor dem ersten Chat liefert `GET /projects/models` den Modellkatalog des Controllers, ohne eine VM zu starten. Danach zeigt die App die von der Projektsitzung gemeldeten Modelle. Der Worker prüft die Auswahl vor dem Prompt. Bei einer nicht verfügbaren Version gibt die API HTTP 409 zurück.
 
 `POST /projects/{id}/chat` akzeptiert zusätzlich zu `prompt` die optionale Modell-ID `model` und eine optionale `requestId` zum Zuordnen der sofort angezeigten Nachricht. Ohne Modellfeld wird die Chatauswahl wiederverwendet, bei `null` die aktuelle Einstellung der Codex-Sitzung. Während des Auftrags liefert `GET /projects` unter `chats[].progress` den Schritt und die Startzeit in Unix-Sekunden. Die angezeigte Zeit ist die bisherige Laufzeit.
+
+## Projekte deklarativ verwalten
+
+Im NixOS-Modul des Servers kann die Projektliste direkt konfiguriert werden.
+
+```nix
+services.ai-controller.projects = {
+  werkstatt = {
+    name = "Werkstatt";
+    newChat = "worktree";
+    repositories.controller = {
+      url = "https://github.com/fkz/ai-controller.git";
+      branch = "main";
+    };
+    serverType = "cx23";
+    location = "fsn1";
+    packages = [ "ripgrep" "jq" ];
+  };
+};
+```
+
+Der Schlüssel ist die permanente Projekt-ID (1–63 Kleinbuchstaben, Ziffern oder Bindestriche, kein Bindestrich am Anfang). Für die Übernahme bestehender Projekte die ID aus GET /projects verwenden. Bestehende Chats behalten ihre Anmeldung. Der automatisch erstellte Hauptchat neuer Projekte verwendet ChatGPT. Beim Anlegen weiterer Chats ist die Anmeldung frei wählbar (`chatgpt`, `api-key`, `google` oder `gemini-api-key`).
+
+Nach dem Deployment liest der Dienst die Liste beim Start ein. Mit einer Liste ist POST /projects gesperrt. Entfernte Projekte bleiben bis zum Abschalten ihrer VM sichtbar. Chats und Backups bleiben erhalten und erscheinen bei erneuter Konfiguration derselben ID wieder. Der Standard `projects = null` aktiviert die bisherige API und zeigt alle gespeicherten Projekte.
+
+Beim ersten Agentenstart klont der Runner fehlende Repositories in Unterordner des Hauptarbeitsbereichs. Für Ordnernamen gelten dieselben Regeln wie für IDs. Ohne branch gilt der Standardbranch des Remotes. Bestehende Checkouts werden weder aktualisiert noch zurückgesetzt. Nur öffentlich erreichbare HTTPS-URLs ohne Zugangsdaten eintragen, da die Konfiguration im Nix-Store liegt.
+
+Neue Chats erhalten standardmäßig Git-Worktrees vom jeweiligen lokalen HEAD ohne uncommittete Änderungen. Mit `newChat = "empty"` beginnen sie in einem leeren Git-Repository. Der Modus wird beim Anlegen gespeichert. VM-Typ, Standort und zusätzliche Ubuntu-Pakete gelten ab der nächsten VM-Erstellung.
+
+### NixOS-Worker mit öffentlicher IPv4
+
+```nix
+services.ai-controller = {
+  network.controllerAddress = "203.0.113.10"; # Durch die öffentliche Controller-IPv4 ersetzen
+  worker = {
+    enable = true;
+    configuration = { pkgs, ... }: {
+      environment.systemPackages = [ pkgs.ripgrep ];
+    };
+  };
+  projects.werkstatt = {
+    serverType = "cx23";
+    location = "fsn1";
+    vm.configuration = { pkgs, ... }: {
+      environment.systemPackages = [ pkgs.nodejs ];
+    };
+  };
+};
+```
+
+Der Schalter gilt für alle deklarierten Projekte. Ohne ihn bleibt Ubuntu aktiv. Bei NixOS die Ubuntu-Liste `packages` weglassen. Für den Build empfiehlt sich ein x86_64-Linux-Builder mit KVM. Nixpkgs fordert das Builder-Feature `kvm` an. Im Test funktionierte auch QEMU mit Software-Emulation auf einem entsprechend konfigurierten Test-Builder. Er erzeugt komprimierte Disk-Images aus dem gemeinsamen und dem projektspezifischen Modul. Keine Geheimnisse einbetten. Auch die erzeugten Images liegen im Nix-Store.
+
+#### Netzwerk
+
+Controller und Worker können in getrennten Hetzner-Projekten laufen. Als `network.controllerAddress` die feste öffentliche IPv4 eintragen, von der die SSH-Verbindungen des Controllers ausgehen. Die Dokumentationsadresse im Beispiel ist nicht routbar. Für das Worker-Projekt benötigt der Controller einen API-Token mit Schreibzugriff.
+
+Beim ersten Start erzeugt der Controller im Worker-Projekt eine Firewall namens `ai-worker-<IP mit Bindestrichen>`. Sie erlaubt eingehend nur TCP 22 und 2222 von der Controller-Adresse. Vor jedem weiteren Start prüft er die Regeln. Bei Abweichungen bricht er ab. Die Firewall bleibt zur Wiederverwendung bestehen. Installer und NixOS-Worker filtern zusätzlich lokal über nftables. Bei Änderungen der Controller-IP laufende Worker vorher stoppen.
+
+#### Ablauf
+
+Pro Start wird eine x86_64-VM mit kostenpflichtiger öffentlicher IPv4 und ohne öffentliche IPv6 angefordert. Das anfängliche Ubuntu erhält den öffentlichen SSH-Schlüssel und eine Instanzkennung per Cloud-Init. Der Controller überträgt einen eigenen NixOS-Installer einschließlich kexec per SSH. Er startet aus dem RAM auf Port 2222. Nach Prüfung der Instanzkennung und der ungemounteten Festplatte schreibt der Controller das komprimierte Image auf `/dev/sda`, hinterlegt den öffentlichen Schlüssel und startet die VM neu. Anschließend wird das Projekt-Backup von der Storage Box wiederhergestellt.
+
+Jeder neue Worker benötigt Zeit für die Übertragung und ausreichend RAM für den Installer. Es entstehen keine neuen Hetzner-Snapshots. Bestehende Snapshots bleiben unberührt. Bei fehlgeschlagener Erstinstallation versucht der Controller, die neue VM zu löschen. Nach einem unterbrochenen Start mit Status `starting` gegebenenfalls das Projekt stoppen und neu starten. Bestehende VMs werden nicht neu beschrieben.

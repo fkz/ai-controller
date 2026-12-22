@@ -1,0 +1,1 @@
+{"name":"worker-cli","version":"1.0.0","private":true,"dependencies":{"@agentclientprotocol/codex-acp":"2.16.1","@openai/codex":"0.178.0"}}
