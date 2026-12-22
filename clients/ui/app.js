@@ -107,7 +107,7 @@ function renderModels(p,busy){
   level.disabled=busy||!levels.length
 }
 let account={state:'disconnected'}
-let seq = 0, config, projects = [], current, files = false, usage=false, secretsTab=false, lastView = '', notifier = null
+let seq = 0, config, projects = [], current, files = false, usage=false, secretsTab=false, lastView = '', notifier = null, historyCache = null
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
 const slowLimit=1000, runningRequests=new Set()
 const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
@@ -399,6 +399,13 @@ function select(id,cid) {
   $('login').hidden=true
   if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(id,id?chatId():null,Boolean(id))
   render()
+  if(id&&historyCache){
+    const mem=historyCache.getMemory(id,chatId())
+    if(mem&&mem.events.length){
+      show(mem.events,project())
+      updateLoading()
+    }
+  }
   refresh()
 }
 function renderQuestion(p){
@@ -980,7 +987,9 @@ function historyNodes(data,feed){
 function show(data,p) {
   const started=performance.now()
   const key=draftKey(), task=actions.get(key)
-  if(!files&&!usage&&!secretsTab&&Array.isArray(data)){
+  const isHistory=!files&&!usage&&!secretsTab&&Array.isArray(data)
+  if(!lastView)show._ref=null
+  if(isHistory){
     if(task?.requestId&&data.some(row=>row.event.requestId===task.requestId))task.accepted=true
     const entry=restored.get(key)
     if(entry&&data.some(row=>row.event.requestId===entry.requestId)){
@@ -989,13 +998,24 @@ function show(data,p) {
       if(entry.text&&$('prompt').value===entry.text){$('prompt').value='';updateTurnActions()}
       if(entry.hadImages&&typeof setDraftImages==='function'){setDraftImages(key,[]);renderAttachments();updateTurnActions()}
     }
+    if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||''))return
   }
   const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
-  const signature=JSON.stringify([key,files,usage,secretsTab,data,task?.requestId,limitsSnap])
-  if(signature===lastView)return
+  const signature=isHistory
+    ?null
+    :JSON.stringify([key,files,usage,secretsTab,data,task?.requestId,limitsSnap])
+  if(!isHistory&&signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
-  lastView=signature
+  if(isHistory){
+    show._ref=data
+    show._key=key
+    show._task=task?.requestId||''
+    lastView=key+':'+data.length
+  }else{
+    show._ref=null
+    lastView=signature
+  }
   if(usage)lastUsageData=data
   if(files){
     renderFilesView(data,p,feed)
@@ -1070,13 +1090,79 @@ function resetView(){
 }
 function updateLoading(){
   const key=viewKey(), task=viewRequests.get(key)
-  const loading=!!key&&loadedView!==key&&!viewFailed
+  const loading=!!key&&loadedView!==key&&!viewFailed&&!(tabName()==='history'&&lastView)
   $('loading').hidden=!loading
   $('feed').setAttribute('aria-busy',String(loading))
   if(loading){
     $('loadingText').textContent=({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien',secrets:'Secrets'})[tabName()]+' wird geladen …'
     $('loadingElapsed').textContent=task?duration(performance.now()-task.started):''
   }
+}
+const seenChatSeqs=new Map(), prefetchQueue=[], prefetchQueued=new Set()
+let prefetchInFlight=0
+function resetPrefetch(){
+  seenChatSeqs.clear()
+  prefetchQueue.length=0
+  prefetchQueued.clear()
+}
+function drainPrefetches(){
+  if(!historyCache||!config)return
+  while(prefetchInFlight<2&&prefetchQueue.length){
+    const job=prefetchQueue.shift()
+    const jobKey=job.pid+'/'+job.cid
+    prefetchQueued.delete(jobKey)
+    if(config!==job.origin)continue
+    if(current===job.pid&&chatId()===job.cid&&tabName()==='history')continue
+    prefetchInFlight++
+    ;(async()=>{
+      try{
+        const cached=await historyCache.load(job.pid,job.cid)
+        if(config!==job.origin)return
+        let reset=false
+        if(cached.lastSeq>job.targetSeq){
+          historyCache.invalidate(job.pid,job.cid)
+          reset=true
+        }else if(cached.lastSeq>=job.targetSeq){
+          return
+        }
+        const params=new URLSearchParams()
+        if(job.cid!=='main')params.set('chatId',job.cid)
+        params.set('compact','1')
+        if(!reset&&cached.lastSeq>0)params.set('after',String(cached.lastSeq))
+        const data=await transport({...job.origin,path:'/projects/'+job.pid+'/history?'+params.toString(),body:null,download:''})
+        if(config!==job.origin)return
+        historyCache.apply(job.pid,job.cid,data,{reset,immediate:true})
+      }catch{}
+      finally{
+        prefetchInFlight--
+        drainPrefetches()
+      }
+    })()
+  }
+}
+function schedulePrefetches(list){
+  if(!historyCache||!config||!Array.isArray(list))return
+  const origin=config
+  for(const p of list){
+    for(const c of p.chats||[]){
+      if(c.archived||!Number.isFinite(c.lastSeq)||c.lastSeq<=0)continue
+      const cid=c.id||'main', jobKey=p.id+'/'+cid
+      const prevSeq=seenChatSeqs.get(jobKey)
+      seenChatSeqs.set(jobKey,c.lastSeq)
+      if(current===p.id&&chatId()===cid&&tabName()==='history')continue
+      const unread=!c.progress&&!c.savedForLater&&Boolean(c.completedAt)&&c.readThrough!==c.completedAt
+      const attention=Boolean(c.progress?.question||unread)
+      const updatedIdle=prevSeq!==undefined&&c.lastSeq>prevSeq&&!c.progress
+      if(!attention&&!updatedIdle)continue
+      const mem=historyCache.getMemory(p.id,cid)
+      if(mem&&mem.lastSeq===c.lastSeq)continue
+      if(prefetchQueued.has(jobKey))continue
+      prefetchQueued.add(jobKey)
+      if(attention)prefetchQueue.unshift({pid:p.id,cid,targetSeq:c.lastSeq,origin})
+      else prefetchQueue.push({pid:p.id,cid,targetSeq:c.lastSeq,origin})
+    }
+  }
+  drainPrefetches()
 }
 async function refreshList(){
   if(!config||listRequest)return
@@ -1086,7 +1172,8 @@ async function refreshList(){
     const list=await request()
     if(config===origin&&listRequest===task){
       projects=list
-      if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!usage),actions})
+      if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!usage&&!secretsTab),actions})
+      schedulePrefetches(projects)
       syncAntigravityModels(projects)
       render()
     }
@@ -1115,6 +1202,39 @@ async function refreshView(){
   requests.set(key,task)
   updateLoading()
   try{
+    if(tabName()==='history'&&historyCache){
+      const pid=p.id, cid=chatId(), chatKey=pid+'/'+cid
+      const cached=await historyCache.load(pid,cid)
+      if(config!==origin||viewRequests!==requests||viewKey()!==key)return
+      if(cached.events.length&&!lastView){
+        show(cached.events,project()||p)
+        updateLoading()
+      }
+      const latestChat=(project()||p)?.chats?.find(c=>c.id===cid)
+      const serverSeq=Number.isFinite(latestChat?.lastSeq)?latestChat.lastSeq:null
+      let forceReset=false
+      if(serverSeq!==null&&cached.lastSeq>serverSeq){
+        historyCache.invalidate(pid,cid)
+        forceReset=true
+      }else if(serverSeq!==null&&cached.lastSeq===serverSeq&&!latestChat?.progress&&!actions.has(chatKey)){
+        show(cached.events,project()||p)
+        loadedView=key
+        viewFailed=false
+        return
+      }
+      const params=new URLSearchParams()
+      if(cid!=='main')params.set('chatId',cid)
+      params.set('compact','1')
+      if(!forceReset&&cached.lastSeq>0)params.set('after',String(cached.lastSeq))
+      const data=await request('/'+pid+'/history?'+params.toString())
+      if(config===origin&&viewRequests===requests&&viewKey()===key){
+        const {entry}=historyCache.apply(pid,cid,data,{reset:forceReset})
+        show(entry?entry.events:[],project()||p)
+        loadedView=key
+        viewFailed=false
+      }
+      return
+    }
     const data=await request('/'+key)
     if(config===origin&&viewRequests===requests&&viewKey()===key){
       show(data,project()||p)
@@ -2119,6 +2239,8 @@ $('address').oninput=updateTokenField
 $('forget').onclick=async()=>{
   try{
     if(typeof notifier!=='undefined'&&notifier)notifier.reset()
+    if(typeof historyCache!=='undefined'&&historyCache)await historyCache.clearDisk()
+    if(typeof resetPrefetch==='function')resetPrefetch()
     await transport({vault:'forget'})
     location.reload()
   }catch(e){$('problem').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Verbindung löschen',error:e})}
@@ -2163,6 +2285,8 @@ async function connect(credentials){
     if(typeof draftImages!=='undefined')draftImages.clear()
     if(typeof uploadedImages!=='undefined')uploadedImages.clear()
     if(typeof remoteImageCache!=='undefined')remoteImageCache.clear()
+    if(typeof historyCache!=='undefined'&&historyCache)historyCache.reset()
+    if(typeof resetPrefetch==='function')resetPrefetch()
     expanded.clear()
     $('chatSearch').value=''
     $('showArchived').checked=false
@@ -2175,6 +2299,7 @@ async function connect(credentials){
     select()
     if(typeof syncAntigravityModels==='function')syncAntigravityModels(projects)
     if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{seed:true,current,chatId:current?chatId():null,viewingChat:false,actions})
+    if(typeof schedulePrefetches==='function')schedulePrefetches(projects)
     if(typeof checkSharedImages==='function')checkSharedImages()
   }catch(e){$('problem').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Verbinden',error:e,url:credentials?.url})}
   finally{$('join').disabled=$('forget').disabled=false;$('join').textContent='Verbinden →'}
@@ -2324,6 +2449,11 @@ function poll(){
 }
 setTimeout(poll,2500)
 
+historyCache=typeof createHistoryCache==='function'?createHistoryCache({
+  transport,
+  getServerUrl:()=>config?.url||''
+}):null
+
 notifier=typeof createNotifier==='function'?createNotifier({
   $,transport,request,
   isDesktop:Boolean(window.desktop),
@@ -2333,19 +2463,22 @@ notifier=typeof createNotifier==='function'?createNotifier({
   onOpenChat:(pid,cid)=>{
     if($('connection').open&&config)$('connection').close()
     select(pid,cid)
-  }
+  },
+  onRefresh:()=>refresh()
 }):null
 notifier?.bindSettings()
 window.openChat=(pid,cid)=>{
   notifier?.requestOpenChat(pid,cid,projects)
   if(config&&!projects.some(p=>p.id===pid))refreshList()
 }
+window.refreshNow=()=>{if(config)refresh()}
 window.pushStatusChanged=()=>{
   if($('connection').open&&!$('notificationsSettings').hidden)notifier?.refreshSettings()
 }
 window.desktop?.onOpenChat?.(target=>window.openChat(target?.projectId,target?.chatId))
+window.desktop?.onNotificationAction?.(payload=>notifier?.handleNotificationAction(payload))
 window.addEventListener('focus',()=>{
-  if(current&&!files&&!usage)notifier?.activeChanged(current,chatId(),true)
+  if(current&&!files&&!usage&&!secretsTab)notifier?.activeChanged(current,chatId(),true)
 })
 
 $('feed').addEventListener('click',async event=>{

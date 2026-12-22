@@ -1714,3 +1714,150 @@ class SuggestionTests(unittest.TestCase):
         chat = next(c for c in self.call()[0]["chats"] if c["id"] == cid)
         self.assertEqual(chat["name"], "Neuer Plan")
         self.assertEqual(chat["suggestion"], "Ja, setze den Plan um.")
+
+
+class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for key, value in dict(
+            STATE=Path(tmp.name), SSH_KEY=Path(tmp.name) / "worker"
+        ).items():
+            self.enterContext(patch.object(worker, key, value))
+        self.enterContext(patch.object(storage, "BOX", "test@host"))
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        server = api.ThreadingHTTPServer(("127.0.0.1", 0), api.Handler)
+        self.url = "http://127.0.0.1:%s/projects" % server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def call(self, path="", body=None, code=200, headers=None):
+        hdrs = {"Authorization": "Bearer " + api.token}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(
+            self.url + path,
+            json.dumps(body).encode() if body is not None else None,
+            headers=hdrs,
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as e:
+            resp = e
+        with resp:
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding") == "gzip":
+                import gzip
+                raw = gzip.decompress(raw)
+            obj = json.loads(raw.decode("utf-8"))
+            self.assertEqual(resp.code, code, obj)
+            return obj, resp.headers
+
+    def test_compact_incremental_history_last_seq_and_gzip(self):
+        proj, _ = self.call("", {"name": "FastChat"}, 201)
+        pid = proj["id"]
+        p = api.projects()[pid]
+
+        api.event(p, {"role": "user", "text": "Hallo"})
+        api.event(p, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking..."}})
+        api.event(p, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Teil 1 "}})
+        api.event(p, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "more thoughts"}})
+        api.event(p, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Teil 2"}})
+        api.event(p, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "echo hi"})
+        api.event(p, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "_meta": {"terminal_output_delta": {"data": "h"}}})
+        api.event(p, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "_meta": {"terminal_output_delta": {"data": "i\n"}}})
+        api.event(p, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"})
+        api.event(p, {"stopReason": "end_turn"})
+        api.event(p, {"sessionUpdate": "usage_update", "totalTokens": 999})
+
+        # Legacy raw history stays a full list.
+        raw_list, _ = self.call(f"/{pid}/history")
+        self.assertEqual(len(raw_list), 11)
+        max_seq = raw_list[-1]["seq"]
+
+        # Public project exposes lastSeq matching the DB max seq.
+        listed, _ = self.call("")
+        self.assertEqual(listed[0]["chats"][0]["lastSeq"], max_seq)
+
+        # Compact history strips thought/usage and coalesces text & terminal deltas.
+        compact, _ = self.call(f"/{pid}/history?compact=1")
+        self.assertEqual(compact["lastSeq"], max_seq)
+        events = compact["events"]
+        self.assertEqual(len(events), 6)
+        self.assertEqual(events[0]["event"]["role"], "user")
+        self.assertEqual(events[1]["event"]["content"]["text"], "Teil 1 Teil 2")
+        self.assertEqual(events[1]["time"], raw_list[2]["time"])
+        self.assertEqual(events[1]["seq"], raw_list[4]["seq"])
+        self.assertEqual(events[3]["event"]["_meta"]["terminal_output_delta"]["data"], "hi\n")
+        self.assertEqual(events[5]["event"]["stopReason"], "end_turn")
+
+        # Incremental fetch at max_seq returns empty events and preserves lastSeq.
+        empty_delta, _ = self.call(f"/{pid}/history?compact=1&after={max_seq}")
+        self.assertEqual(empty_delta, {"events": [], "lastSeq": max_seq})
+
+        # New events arrive -> incremental fetch returns only the new delta.
+        api.event(p, {"role": "user", "text": "Noch was"})
+        api.event(p, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Antwort " * 250}})
+        delta, hdrs = self.call(
+            f"/{pid}/history?compact=1&after={max_seq}",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(hdrs.get("Content-Encoding"), "gzip")
+        self.assertEqual(len(delta["events"]), 2)
+        self.assertGreater(delta["lastSeq"], max_seq)
+
+        # Invalid after parameter returns HTTP 400.
+        self.call(f"/{pid}/history?after=nope", code=400)
+
+    def test_reply_preview_and_permission_summary(self):
+        proj, _ = self.call("", {"name": "PreviewProj"}, 201)
+        pid = proj["id"]
+        p = api.projects()[pid]
+
+        api.event(p, {"role": "user", "text": "Mach was"})
+        api.event(p, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Ich prüfe das kurz…"}})
+        api.event(p, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "pytest"})
+        api.event(p, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "## Ergebnis\n**Alle Tests** laufen in [api.py](file:///api.py) sauber."}})
+        api.event(p, {"stopReason": "end_turn"})
+
+        # Simulate unread chat before touch() cached lastReplyPreview (fallback path).
+        p["completedAt"] = 1234.5
+        api.save(p, "off")
+        listed, _ = self.call("")
+        preview = listed[0]["chats"][0]["lastReplyPreview"]
+        self.assertIn("Ergebnis", preview)
+        self.assertIn("Alle Tests laufen in api.py sauber.", preview)
+        self.assertNotIn("Ich prüfe das kurz", preview)
+        self.assertNotIn("**", preview)
+
+        # touch() caches lastReplyPreview directly on the chat.
+        api.touch(pid, "main")
+        stored = api.projects()[pid]
+        self.assertEqual(stored["lastReplyPreview"], preview)
+
+        # Permission request exposes readable permissionSummary.
+        seen_form = {}
+
+        def capture_wait(p_id, c_id, form, seconds):
+            seen_form.update(form)
+            return {"action": "cancel"}
+
+        with patch.object(api, "wait_for_answer", side_effect=capture_wait):
+            api.request_permission(
+                pid,
+                "main",
+                {
+                    "sessionId": "s1",
+                    "toolCall": {
+                        "toolCallId": "tc1",
+                        "title": "Run command",
+                        "rawInput": {"CommandLine": "npm test"},
+                    },
+                    "options": [{"optionId": "allow1", "kind": "allow_once", "name": "Allow once"}],
+                },
+                set(),
+            )
+        self.assertEqual(seen_form.get("permissionSummary"), "Run command: npm test")

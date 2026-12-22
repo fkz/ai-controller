@@ -12,6 +12,7 @@
   <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
   <application android:icon="@drawable/launcher" android:allowBackup="false" android:usesCleartextTraffic="false" android:label="AI Controller" android:theme="@android:style/Theme.Material.Light.NoActionBar">
     <provider android:name=".UpdateProvider" android:authorities="de.fkz.aicontroller.update" android:exported="false" android:grantUriPermissions="true"/>
+    <receiver android:name=".NotifyActionReceiver" android:exported="false"/>
     <receiver android:name=".PushReceiver" android:exported="true">
       <intent-filter>
         <action android:name="org.unifiedpush.android.connector.MESSAGE"/>

@@ -9,6 +9,8 @@ let
     cp ${./preload.cjs} "$out/desktop/preload.cjs"
   '';
   launcher = pkgs.writeShellScriptBin "ai-controller" ''
+    export AI_CONTROLLER_NOTIFY_SEND="${pkgs.libnotify}/bin/notify-send"
+    export AI_CONTROLLER_GDBUS="${pkgs.glib}/bin/gdbus"
     exec ${pkgs.electron}/bin/electron ${assets}/desktop/main.cjs "$@"
   '';
 

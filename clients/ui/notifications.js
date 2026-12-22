@@ -1,5 +1,176 @@
 'use strict'
 
+function _truncateText(text, maxLen) {
+  const s = String(text || '').trim()
+  if (s.length <= maxLen) return s
+  let cut = s.slice(0, maxLen - 1)
+  const space = cut.lastIndexOf(' ')
+  if (space >= maxLen - 24) cut = cut.slice(0, space)
+  return cut.replace(/[ ,;:-]+$/, '') + '…'
+}
+
+function _cleanNotificationLines(text, maxLines = 4) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map(l => l.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean)
+    .slice(0, maxLines)
+    .join('\n')
+}
+
+function _firstLine(text) {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map(l => l.replace(/[ \t]+/g, ' ').trim())
+    .find(Boolean) || ''
+}
+
+function describeQuestionNotification(question) {
+  const actions = []
+  if (!question || typeof question !== 'object') {
+    return { body: 'Rückfrage offen', actions }
+  }
+  const qid = typeof question.id === 'string' && question.id ? question.id : ''
+
+  if (question.secretRequest && typeof question.secretRequest === 'object') {
+    const req = question.secretRequest
+    const name = String(req.name || '').trim()
+    const why = _cleanNotificationLines(req.reason || '', 2)
+    const body = name
+      ? 'Secret „' + name + '“ angefragt' + (why ? ': ' + _truncateText(why, 200) : '')
+      : 'Secret-Freigabe erforderlich'
+    if (qid) {
+      if (req.exists && name) {
+        actions.push({
+          id: 'grant',
+          label: 'Freigeben',
+          type: 'answer',
+          questionId: qid,
+          action: 'accept',
+          content: { mode: 'grant_existing', name }
+        })
+      }
+      actions.push({
+        id: 'cancel',
+        label: 'Ablehnen',
+        type: 'answer',
+        questionId: qid,
+        action: 'cancel',
+        content: {}
+      })
+    }
+    return { body, actions }
+  }
+
+  if (question.permission) {
+    const field = question.fields?.permission
+    const summary = (typeof question.permissionSummary === 'string' && question.permissionSummary.trim())
+      || _firstLine(field?.title || '')
+    const body = summary ? 'Freigabe: ' + _truncateText(summary, 220) : 'Freigabe erforderlich'
+    const oneOf = Array.isArray(field?.oneOf) ? field.oneOf : []
+    if (qid && oneOf.length) {
+      const once = oneOf.find(o => /einmal/i.test(o.title || '')) || oneOf[0]
+      const task = oneOf.find(o => /auftrag/i.test(o.title || ''))
+      const always = oneOf.find(o => /dauerhaft/i.test(o.title || ''))
+      if (once && typeof once.const === 'string') {
+        actions.push({
+          id: 'opt_0',
+          label: 'Einmal erlauben',
+          type: 'answer',
+          questionId: qid,
+          action: 'accept',
+          content: { permission: once.const }
+        })
+      }
+      if (task && typeof task.const === 'string' && task.const !== once?.const) {
+        actions.push({
+          id: 'opt_1',
+          label: 'Für Auftrag',
+          type: 'answer',
+          questionId: qid,
+          action: 'accept',
+          content: { permission: task.const }
+        })
+      } else if (always && typeof always.const === 'string' && always.const !== once?.const) {
+        actions.push({
+          id: 'opt_1',
+          label: 'Dauerhaft',
+          type: 'answer',
+          questionId: qid,
+          action: 'accept',
+          content: { permission: always.const }
+        })
+      }
+      actions.push({
+        id: 'cancel',
+        label: 'Ablehnen',
+        type: 'answer',
+        questionId: qid,
+        action: 'cancel',
+        content: {}
+      })
+    }
+    return { body, actions }
+  }
+
+  const entries = Object.entries(question.fields || {})
+  const mainFields = entries.filter(([, f]) => f && f._meta?.codex?.role !== 'user_note')
+  if (!mainFields.length) {
+    return { body: 'Rückfrage offen', actions }
+  }
+
+  if (mainFields.length === 1) {
+    const [fieldKey, field] = mainFields[0]
+    const hasNote = entries.some(
+      ([, f]) => f?._meta?.codex?.role === 'user_note' && f?._meta?.codex?.questionId === fieldKey
+    )
+    const oneOf = Array.isArray(field.oneOf) ? field.oneOf : []
+    const directOptions = oneOf.filter(
+      o => o && typeof o.const === 'string' && !(hasNote && o.const === 'None of the above')
+    )
+    const questionText = _truncateText(_cleanNotificationLines(field.title || fieldKey, 3), 200)
+    if (directOptions.length >= 1 && directOptions.length <= 3) {
+      const details = []
+      let needsDetail = false
+      for (let i = 0; i < directOptions.length; i++) {
+        const opt = directOptions[i]
+        const fullTitle = String(opt.title || opt.const).replace(/\s+/g, ' ').trim()
+        const label = _truncateText(fullTitle, 32)
+        if (label !== fullTitle || opt.description) needsDetail = true
+        details.push('• ' + fullTitle + (opt.description ? ' – ' + String(opt.description).replace(/\s+/g, ' ').trim() : ''))
+        if (qid) {
+          actions.push({
+            id: 'opt_' + i,
+            label,
+            type: 'answer',
+            questionId: qid,
+            action: 'accept',
+            content: { [fieldKey]: opt.const }
+          })
+        }
+      }
+      const body = needsDetail
+        ? _truncateText(questionText + '\n' + details.join('\n'), 360)
+        : questionText
+      return { body, actions }
+    }
+    if (directOptions.length > 3) {
+      const names = directOptions.map(o => String(o.title || o.const).replace(/\s+/g, ' ').trim()).join(', ')
+      return {
+        body: _truncateText(questionText + '\nOptionen: ' + names, 320),
+        actions
+      }
+    }
+    return { body: questionText || 'Rückfrage offen', actions }
+  }
+
+  const firstTitle = _cleanNotificationLines(mainFields[0][1].title || mainFields[0][0], 2)
+  return {
+    body: _truncateText('Rückfrage (' + mainFields.length + ' Fragen): ' + firstTitle, 240),
+    actions
+  }
+}
+
 function collectAttention(projects, activeActions) {
   const result = new Map()
   for (const p of projects || []) {
@@ -9,13 +180,17 @@ function collectAttention(projects, activeActions) {
       const progress = c.progress
       const active = Boolean(progress || activeActions?.has(key))
       const unread = !active && !c.savedForLater && Boolean(c.completedAt) && c.readThrough !== c.completedAt
-      let attentionKey = '', reason = ''
+      let attentionKey = '', reason = '', actions = []
       if (progress?.question) {
         attentionKey = 'q:' + (progress.question.id || 'open')
-        reason = progress.question.permission ? 'Freigabe erforderlich' : 'Rückfrage offen'
+        const info = describeQuestionNotification(progress.question)
+        reason = info.body
+        actions = info.actions
       } else if (unread) {
         attentionKey = 'c:' + c.completedAt
-        reason = 'Antwort fertig'
+        const preview = typeof c.lastReplyPreview === 'string' ? c.lastReplyPreview.trim() : ''
+        reason = preview ? _truncateText(preview, 280) : 'Antwort fertig'
+        actions = [{ id: 'read', label: 'Als gelesen', type: 'read', completedAt: c.completedAt }]
       }
       if (attentionKey) {
         result.set(key, {
@@ -26,6 +201,7 @@ function collectAttention(projects, activeActions) {
           chatName: c.name,
           title: c.name + ' · ' + p.name,
           reason,
+          actions,
           attentionKey
         })
       }
@@ -45,7 +221,7 @@ function attentionDiff(previous, next) {
   return { added, cleared }
 }
 
-function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, getConfig, onOpenChat }) {
+function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, getConfig, onOpenChat, onRefresh }) {
   let seen = null
   let pushInfo = null
   let pendingOpen = null
@@ -74,6 +250,38 @@ function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, 
     tryOpenPending(projects)
   }
 
+  async function handleNotificationAction(payload) {
+    if (!payload || !getConfig()) return
+    const projectId = payload.projectId
+    const chatId = payload.chatId || 'main'
+    const action = payload.action
+    if (!projectId || !action) return
+    const key = projectId + '/' + chatId
+    if (isDesktop) transport({ clearNotification: key }).catch(() => {})
+    try {
+      if (action.type === 'answer') {
+        await request('/' + projectId + '/answer', {
+          id: action.questionId,
+          chatId,
+          action: action.action,
+          content: action.content || {}
+        })
+      } else if (action.type === 'read') {
+        await request('/' + projectId + '/read', {
+          chatId,
+          completedAt: action.completedAt
+        })
+      }
+    } catch (e) {
+      const msg = String(e?.message || '')
+      if (action.type === 'answer' && !/\bHTTP 409\b/.test(msg)) {
+        onOpenChat(projectId, chatId)
+      }
+    } finally {
+      onRefresh?.()
+    }
+  }
+
   function reset() {
     seen = null
     if (isDesktop) transport({ clearNotification: true }).catch(() => {})
@@ -99,6 +307,7 @@ function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, 
                 chatId: item.chatId,
                 title: item.title,
                 body: item.reason,
+                actions: item.actions,
                 viewing
               }
             }).catch(() => {})
@@ -288,5 +497,5 @@ function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, 
     }
   }
 
-  return { sync, activeChanged, reset, requestOpenChat, refreshSettings, bindSettings }
+  return { sync, activeChanged, reset, requestOpenChat, handleNotificationAction, refreshSettings, bindSettings }
 }

@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -17,6 +18,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -36,6 +39,7 @@ final class Push {
     static final String ACTION_REGISTRATION_FAILED = "org.unifiedpush.android.connector.REGISTRATION_FAILED";
     static final String ACTION_UNREGISTERED = "org.unifiedpush.android.connector.UNREGISTERED";
     static final String ACTION_MESSAGE = "org.unifiedpush.android.connector.MESSAGE";
+    static final String ACTION_NOTIFY_ACTION = "de.fkz.aicontroller.ACTION_NOTIFY_ACTION";
 
     private static final String PREFS = "push";
     private static final String CHANNEL_QUESTIONS = "questions";
@@ -44,12 +48,41 @@ final class Push {
     private static final int TEST_ID = 1001;
 
     private static volatile Runnable uiListener;
+    private static volatile Runnable refreshListener;
     private static volatile boolean foreground;
     private static volatile String activeProject;
     private static volatile String activeChat;
 
+    private static final class HttpStatusException extends IOException {
+        final int status;
+        HttpStatusException(int status, String message) {
+            super(message);
+            this.status = status;
+        }
+    }
+
+    private static final class NotifyAction {
+        final String label;
+        final String type;
+        final String payloadJson;
+        NotifyAction(String label, String type, String payloadJson) {
+            this.label = label;
+            this.type = type;
+            this.payloadJson = payloadJson;
+        }
+    }
+
     static void setUiListener(Runnable listener) {
         uiListener = listener;
+    }
+
+    static void setRefreshListener(Runnable listener) {
+        refreshListener = listener;
+    }
+
+    private static void notifyRefresh() {
+        Runnable listener = refreshListener;
+        if (listener != null) listener.run();
     }
 
     static void setForeground(boolean isForeground) {
@@ -374,7 +407,7 @@ final class Push {
 
         if ("test".equals(event)) {
             postNotification(app, TEST_ID, CHANNEL_COMPLETED, "AI Controller",
-                "UnifiedPush-Benachrichtigungen funktionieren.", null, null);
+                "UnifiedPush-Benachrichtigungen funktionieren.", null, null, null, null);
             return;
         }
 
@@ -383,7 +416,10 @@ final class Push {
             if (creds != null) {
                 Object result = apiRequest(creds, "/projects", null);
                 if (result instanceof JSONArray) {
-                    syncProjects(app, (JSONArray) result, true);
+                    JSONArray list = (JSONArray) result;
+                    Set<String> newlyAlerted = syncProjects(app, list, true);
+                    prefetchAttentionChats(app, creds, list, newlyAlerted);
+                    notifyRefresh();
                     return;
                 }
             }
@@ -402,16 +438,335 @@ final class Push {
         } else {
             body = "Ein Chat braucht Aufmerksamkeit";
         }
-        postNotification(app, FALLBACK_ID, channel, "AI Controller", body, null, null);
+        postNotification(app, FALLBACK_ID, channel, "AI Controller", body, null, null, null, null);
     }
 
-    static synchronized void syncProjects(Context context, JSONArray projects, boolean alertNew) {
+    private static void prefetchAttentionChats(Context app, JSONObject creds, JSONArray projects, Set<String> priorityKeys) {
+        String url = creds.optString("url", "");
+        if (url.isEmpty() || projects == null) return;
+        List<JSONObject> targets = new ArrayList<JSONObject>();
+        List<JSONObject> secondary = new ArrayList<JSONObject>();
+        for (int i = 0; i < projects.length(); i++) {
+            JSONObject project = projects.optJSONObject(i);
+            if (project == null) continue;
+            String pid = project.optString("id", "");
+            JSONArray chats = project.optJSONArray("chats");
+            if (pid.isEmpty() || chats == null) continue;
+            for (int j = 0; j < chats.length(); j++) {
+                JSONObject chat = chats.optJSONObject(j);
+                if (chat == null || chat.optBoolean("archived", false)) continue;
+                long lastSeq = chat.optLong("lastSeq", 0L);
+                if (lastSeq <= 0L) continue;
+                String cid = chat.optString("id", "main");
+                JSONObject progress = chat.optJSONObject("progress");
+                JSONObject question = progress != null ? progress.optJSONObject("question") : null;
+                boolean active = progress != null;
+                boolean savedForLater = chat.optBoolean("savedForLater", false);
+                boolean hasCompleted = chat.has("completedAt") && !chat.isNull("completedAt");
+                boolean read = hasCompleted && chat.has("readThrough") && !chat.isNull("readThrough")
+                    && chat.optString("readThrough").equals(chat.optString("completedAt"));
+                boolean unread = !active && !savedForLater && hasCompleted && !read;
+                if (question == null && !unread) continue;
+                JSONObject item = new JSONObject();
+                try {
+                    item.put("pid", pid);
+                    item.put("cid", cid);
+                    item.put("lastSeq", lastSeq);
+                } catch (Exception ignored) { continue; }
+                String key = pid + "/" + cid;
+                if (priorityKeys != null && priorityKeys.contains(key)) targets.add(item);
+                else secondary.add(item);
+            }
+        }
+        targets.addAll(secondary);
+        int fetched = 0;
+        for (JSONObject item : targets) {
+            if (fetched >= 3) break;
+            String pid = item.optString("pid", "");
+            String cid = item.optString("cid", "main");
+            long serverSeq = item.optLong("lastSeq", 0L);
+            long cachedSeq = HistoryCache.getLastSeq(app, url, pid, cid);
+            if (cachedSeq == serverSeq) continue;
+            boolean reset = cachedSeq > serverSeq;
+            try {
+                StringBuilder route = new StringBuilder();
+                route.append("/projects/").append(URLEncoder.encode(pid, "UTF-8")).append("/history?compact=1");
+                if (!"main".equals(cid)) {
+                    route.append("&chatId=").append(URLEncoder.encode(cid, "UTF-8"));
+                }
+                if (!reset && cachedSeq > 0L) {
+                    route.append("&after=").append(cachedSeq);
+                }
+                Object resp = apiRequest(creds, route.toString(), null, 8000, 8000);
+                if (resp instanceof JSONObject) {
+                    HistoryCache.mergeAndPut(app, url, pid, cid, (JSONObject) resp, reset);
+                }
+                fetched++;
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private static String truncateText(String text, int maxLen) {
+        if (text == null) return "";
+        String s = text.trim();
+        if (s.length() <= maxLen) return s;
+        String cut = s.substring(0, maxLen - 1);
+        int space = cut.lastIndexOf(' ');
+        if (space >= maxLen - 24) cut = cut.substring(0, space);
+        int end = cut.length();
+        while (end > 0) {
+            char c = cut.charAt(end - 1);
+            if (c == ' ' || c == ',' || c == ';' || c == ':' || c == '-') end--;
+            else break;
+        }
+        return cut.substring(0, end) + "…";
+    }
+
+    private static String cleanLines(String text, int maxLines) {
+        if (text == null) return "";
+        String[] raw = text.split("\\r?\\n");
+        StringBuilder out = new StringBuilder();
+        int count = 0;
+        for (String line : raw) {
+            String trimmed = line.replaceAll("[ \\t]+", " ").trim();
+            if (trimmed.isEmpty()) continue;
+            if (count > 0) out.append('\n');
+            out.append(trimmed);
+            count++;
+            if (count >= maxLines) break;
+        }
+        return out.toString();
+    }
+
+    private static String firstLine(String text) {
+        if (text == null) return "";
+        String[] raw = text.split("\\r?\\n");
+        for (String line : raw) {
+            String trimmed = line.replaceAll("[ \\t]+", " ").trim();
+            if (!trimmed.isEmpty()) return trimmed;
+        }
+        return "";
+    }
+
+    private static String buildAnswerPayload(String qid, String cid, String action, JSONObject content) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("id", qid);
+        body.put("chatId", cid);
+        body.put("action", action);
+        body.put("content", content != null ? content : new JSONObject());
+        return body.toString();
+    }
+
+    private static String describeQuestion(JSONObject question, String cid, List<NotifyAction> actionsOut) {
+        if (question == null) return "Rückfrage offen";
+        String qid = question.optString("id", "");
+
+        JSONObject secretReq = question.optJSONObject("secretRequest");
+        if (secretReq != null) {
+            String name = secretReq.optString("name", "").trim();
+            String why = cleanLines(secretReq.optString("reason", ""), 2);
+            String body = !name.isEmpty()
+                ? "Secret „" + name + "“ angefragt" + (!why.isEmpty() ? ": " + truncateText(why, 200) : "")
+                : "Secret-Freigabe erforderlich";
+            if (!qid.isEmpty()) {
+                try {
+                    if (secretReq.optBoolean("exists", false) && !name.isEmpty()) {
+                        JSONObject content = new JSONObject();
+                        content.put("mode", "grant_existing");
+                        content.put("name", name);
+                        actionsOut.add(new NotifyAction("Freigeben", "answer",
+                            buildAnswerPayload(qid, cid, "accept", content)));
+                    }
+                    actionsOut.add(new NotifyAction("Ablehnen", "answer",
+                        buildAnswerPayload(qid, cid, "cancel", new JSONObject())));
+                } catch (Exception ignored) {}
+            }
+            return body;
+        }
+
+        if (question.optBoolean("permission", false)) {
+            JSONObject fields = question.optJSONObject("fields");
+            JSONObject permField = fields != null ? fields.optJSONObject("permission") : null;
+            String summary = question.optString("permissionSummary", "").trim();
+            if (summary.isEmpty() && permField != null) {
+                summary = firstLine(permField.optString("title", ""));
+            }
+            String body = !summary.isEmpty() ? "Freigabe: " + truncateText(summary, 220) : "Freigabe erforderlich";
+            JSONArray oneOf = permField != null ? permField.optJSONArray("oneOf") : null;
+            if (!qid.isEmpty() && oneOf != null && oneOf.length() > 0) {
+                JSONObject once = null;
+                JSONObject task = null;
+                JSONObject always = null;
+                for (int i = 0; i < oneOf.length(); i++) {
+                    JSONObject o = oneOf.optJSONObject(i);
+                    if (o == null) continue;
+                    String t = o.optString("title", "").toLowerCase();
+                    if (once == null && t.contains("einmal")) once = o;
+                    if (task == null && t.contains("auftrag")) task = o;
+                    if (always == null && t.contains("dauerhaft")) always = o;
+                }
+                if (once == null) once = oneOf.optJSONObject(0);
+                try {
+                    String onceConst = once != null ? once.optString("const", "") : "";
+                    if (!onceConst.isEmpty()) {
+                        JSONObject c = new JSONObject();
+                        c.put("permission", onceConst);
+                        actionsOut.add(new NotifyAction("Einmal erlauben", "answer",
+                            buildAnswerPayload(qid, cid, "accept", c)));
+                    }
+                    String taskConst = task != null ? task.optString("const", "") : "";
+                    String alwaysConst = always != null ? always.optString("const", "") : "";
+                    if (!taskConst.isEmpty() && !taskConst.equals(onceConst)) {
+                        JSONObject c = new JSONObject();
+                        c.put("permission", taskConst);
+                        actionsOut.add(new NotifyAction("Für Auftrag", "answer",
+                            buildAnswerPayload(qid, cid, "accept", c)));
+                    } else if (!alwaysConst.isEmpty() && !alwaysConst.equals(onceConst)) {
+                        JSONObject c = new JSONObject();
+                        c.put("permission", alwaysConst);
+                        actionsOut.add(new NotifyAction("Dauerhaft", "answer",
+                            buildAnswerPayload(qid, cid, "accept", c)));
+                    }
+                    actionsOut.add(new NotifyAction("Ablehnen", "answer",
+                        buildAnswerPayload(qid, cid, "cancel", new JSONObject())));
+                } catch (Exception ignored) {}
+            }
+            return body;
+        }
+
+        JSONObject fields = question.optJSONObject("fields");
+        if (fields == null || fields.length() == 0) return "Rückfrage offen";
+        List<String> mainKeys = new ArrayList<String>();
+        Set<String> noteTargets = new HashSet<String>();
+        Iterator<String> it = fields.keys();
+        while (it.hasNext()) {
+            String key = it.next();
+            JSONObject f = fields.optJSONObject(key);
+            if (f == null) continue;
+            JSONObject meta = f.optJSONObject("_meta");
+            JSONObject codex = meta != null ? meta.optJSONObject("codex") : null;
+            if (codex != null && "user_note".equals(codex.optString("role", ""))) {
+                String target = codex.optString("questionId", "");
+                if (!target.isEmpty()) noteTargets.add(target);
+            } else {
+                mainKeys.add(key);
+            }
+        }
+        if (mainKeys.isEmpty()) return "Rückfrage offen";
+
+        if (mainKeys.size() == 1) {
+            String fieldKey = mainKeys.get(0);
+            JSONObject field = fields.optJSONObject(fieldKey);
+            boolean hasNote = noteTargets.contains(fieldKey);
+            JSONArray oneOf = field != null ? field.optJSONArray("oneOf") : null;
+            List<JSONObject> directOptions = new ArrayList<JSONObject>();
+            if (oneOf != null) {
+                for (int i = 0; i < oneOf.length(); i++) {
+                    JSONObject o = oneOf.optJSONObject(i);
+                    if (o == null) continue;
+                    String cVal = o.optString("const", "");
+                    if (cVal.isEmpty()) continue;
+                    if (hasNote && "None of the above".equals(cVal)) continue;
+                    directOptions.add(o);
+                }
+            }
+            String qText = truncateText(cleanLines(field != null ? field.optString("title", fieldKey) : fieldKey, 3), 200);
+            if (directOptions.size() >= 1 && directOptions.size() <= 3) {
+                StringBuilder details = new StringBuilder();
+                boolean needsDetail = false;
+                for (int i = 0; i < directOptions.size(); i++) {
+                    JSONObject opt = directOptions.get(i);
+                    String cVal = opt.optString("const", "");
+                    String fullTitle = opt.optString("title", cVal).replaceAll("\\s+", " ").trim();
+                    String desc = opt.optString("description", "").replaceAll("\\s+", " ").trim();
+                    String label = truncateText(fullTitle, 32);
+                    if (!label.equals(fullTitle) || !desc.isEmpty()) needsDetail = true;
+                    if (details.length() > 0) details.append('\n');
+                    details.append("• ").append(fullTitle);
+                    if (!desc.isEmpty()) details.append(" – ").append(desc);
+                    if (!qid.isEmpty()) {
+                        try {
+                            JSONObject content = new JSONObject();
+                            content.put(fieldKey, cVal);
+                            actionsOut.add(new NotifyAction(label, "answer",
+                                buildAnswerPayload(qid, cid, "accept", content)));
+                        } catch (Exception ignored) {}
+                    }
+                }
+                if (needsDetail) {
+                    return truncateText(qText + "\n" + details.toString(), 360);
+                }
+                return qText;
+            }
+            if (directOptions.size() > 3) {
+                StringBuilder names = new StringBuilder();
+                for (int i = 0; i < directOptions.size(); i++) {
+                    JSONObject opt = directOptions.get(i);
+                    String t = opt.optString("title", opt.optString("const", "")).replaceAll("\\s+", " ").trim();
+                    if (i > 0) names.append(", ");
+                    names.append(t);
+                }
+                return truncateText(qText + "\nOptionen: " + names.toString(), 320);
+            }
+            return qText.isEmpty() ? "Rückfrage offen" : qText;
+        }
+
+        JSONObject firstField = fields.optJSONObject(mainKeys.get(0));
+        String firstTitle = cleanLines(firstField != null ? firstField.optString("title", mainKeys.get(0)) : mainKeys.get(0), 2);
+        return truncateText("Rückfrage (" + mainKeys.size() + " Fragen): " + firstTitle, 240);
+    }
+
+    static void handleNotificationAction(Context context, Intent intent) {
+        Context app = context.getApplicationContext();
+        String type = intent.getStringExtra("type");
+        String projectId = intent.getStringExtra("projectId");
+        String chatId = intent.getStringExtra("chatId");
+        String payloadJson = intent.getStringExtra("payloadJson");
+        String title = intent.getStringExtra("title");
+        int notifId = intent.getIntExtra("notificationId", 0);
+        if (type == null || projectId == null || projectId.isEmpty() || payloadJson == null) return;
+        if (chatId == null || chatId.isEmpty()) chatId = "main";
+
+        NotificationManager nm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
+        String key = projectId + "/" + chatId;
+        String endpoint = "read".equals(type) ? "/read" : "/answer";
+        try {
+            JSONObject creds = Vault.load(app);
+            if (creds == null) throw new IOException("Keine gespeicherte Anmeldung");
+            String route = "/projects/" + URLEncoder.encode(projectId, "UTF-8") + endpoint;
+            apiRequest(creds, route, new JSONObject(payloadJson), 12000, 15000);
+            if (nm != null && notifId != 0) nm.cancel(notifId);
+            notifyRefresh();
+        } catch (HttpStatusException httpEx) {
+            if (httpEx.status == 409) {
+                if (nm != null && notifId != 0) nm.cancel(notifId);
+                notifyRefresh();
+            } else {
+                ensureChannels(app);
+                postNotification(app, notifId != 0 ? notifId : notificationId(key),
+                    "read".equals(type) ? CHANNEL_COMPLETED : CHANNEL_QUESTIONS,
+                    title != null ? title : "AI Controller",
+                    "Aktion fehlgeschlagen (" + httpEx.getMessage() + ") – tippen zum Öffnen",
+                    projectId, chatId, null, null);
+            }
+        } catch (Exception e) {
+            ensureChannels(app);
+            postNotification(app, notifId != 0 ? notifId : notificationId(key),
+                "read".equals(type) ? CHANNEL_COMPLETED : CHANNEL_QUESTIONS,
+                title != null ? title : "AI Controller",
+                "Aktion konnte nicht gesendet werden – tippen zum Öffnen",
+                projectId, chatId, null, null);
+        }
+    }
+
+    static synchronized Set<String> syncProjects(Context context, JSONArray projects, boolean alertNew) {
         Context app = context.getApplicationContext();
         ensureChannels(app);
         NotificationManager nm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) nm.cancel(FALLBACK_ID);
 
         Map<String, JSONObject> currentAttention = new HashMap<String, JSONObject>();
+        Map<String, List<NotifyAction>> currentActions = new HashMap<String, List<NotifyAction>>();
         for (int i = 0; i < projects.length(); i++) {
             JSONObject project = projects.optJSONObject(i);
             if (project == null) continue;
@@ -436,15 +791,24 @@ final class Push {
                 String attentionKey = null;
                 String reason = null;
                 String channel = CHANNEL_COMPLETED;
+                List<NotifyAction> actions = new ArrayList<NotifyAction>();
                 if (question != null) {
                     attentionKey = "q:" + question.optString("id", "open");
-                    reason = question.optBoolean("permission", false) ? "Freigabe erforderlich" : "Rückfrage offen";
+                    reason = describeQuestion(question, cid, actions);
                     channel = CHANNEL_QUESTIONS;
                 } else if (unread) {
                     attentionKey = "c:" + chat.optString("completedAt");
-                    reason = "Antwort fertig";
+                    String preview = chat.optString("lastReplyPreview", "").trim();
+                    reason = !preview.isEmpty() ? truncateText(preview, 280) : "Antwort fertig";
+                    try {
+                        JSONObject readBody = new JSONObject();
+                        readBody.put("chatId", cid);
+                        readBody.put("completedAt", chat.opt("completedAt"));
+                        actions.add(new NotifyAction("Als gelesen", "read", readBody.toString()));
+                    } catch (Exception ignored) {}
                 }
                 if (attentionKey != null) {
+                    String mapKey = pid + "/" + cid;
                     JSONObject item = new JSONObject();
                     try {
                         item.put("projectId", pid);
@@ -454,7 +818,8 @@ final class Push {
                         item.put("channel", channel);
                         item.put("attentionKey", attentionKey);
                     } catch (Exception ignored) {}
-                    currentAttention.put(pid + "/" + cid, item);
+                    currentAttention.put(mapKey, item);
+                    currentActions.put(mapKey, actions);
                 }
             }
         }
@@ -478,6 +843,7 @@ final class Push {
             }
         }
 
+        Set<String> alerted = new HashSet<String>();
         for (Map.Entry<String, JSONObject> entry : currentAttention.entrySet()) {
             String key = entry.getKey();
             JSONObject item = entry.getValue();
@@ -489,14 +855,17 @@ final class Push {
                 nm.cancel(notificationId(key));
             }
             if (alertNew && !attentionKey.equals(previous) && !viewing && hasNotificationPermission(app)) {
+                alerted.add(key);
                 postNotification(app, notificationId(key), item.optString("channel", CHANNEL_COMPLETED),
                     item.optString("title", "AI Controller"), item.optString("body", ""),
-                    item.optString("projectId"), item.optString("chatId"));
+                    item.optString("projectId"), item.optString("chatId"),
+                    attentionKey, currentActions.get(key));
             }
             try { next.put(key, attentionKey); } catch (Exception ignored) {}
         }
 
         p.edit().putString("notified", next.toString()).apply();
+        return alerted;
     }
 
     private static void ensureChannels(Context context) {
@@ -513,7 +882,7 @@ final class Push {
     }
 
     private static void postNotification(Context context, int id, String channel, String title, String body,
-            String projectId, String chatId) {
+            String projectId, String chatId, String attentionKey, List<NotifyAction> actions) {
         NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
         Intent open = new Intent(context, MainActivity.class);
@@ -524,15 +893,36 @@ final class Push {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         int icon = context.getResources().getIdentifier("notify_icon", "drawable", context.getPackageName());
         if (icon == 0) icon = android.R.drawable.ic_dialog_info;
-        Notification notification = new Notification.Builder(context, channel)
+        String collapsed = truncateText(firstLine(body), 120);
+        if (collapsed.isEmpty()) collapsed = body;
+        Notification.Builder builder = new Notification.Builder(context, channel)
             .setSmallIcon(icon)
             .setColor(0xff99e5cb)
             .setContentTitle(title)
-            .setContentText(body)
+            .setContentText(collapsed)
+            .setStyle(new Notification.BigTextStyle().bigText(body))
             .setContentIntent(content)
-            .setAutoCancel(true)
-            .build();
-        nm.notify(id, notification);
+            .setAutoCancel(true);
+        if (actions != null && !actions.isEmpty() && projectId != null) {
+            int limit = Math.min(3, actions.size());
+            for (int i = 0; i < limit; i++) {
+                NotifyAction act = actions.get(i);
+                Intent actIntent = new Intent(context, NotifyActionReceiver.class);
+                actIntent.setAction(ACTION_NOTIFY_ACTION);
+                actIntent.putExtra("type", act.type);
+                actIntent.putExtra("projectId", projectId);
+                actIntent.putExtra("chatId", chatId != null ? chatId : "main");
+                actIntent.putExtra("notificationId", id);
+                actIntent.putExtra("title", title);
+                if (attentionKey != null) actIntent.putExtra("attentionKey", attentionKey);
+                actIntent.putExtra("payloadJson", act.payloadJson);
+                int reqCode = id * 4 + i + 1;
+                PendingIntent actPi = PendingIntent.getBroadcast(context, reqCode, actIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                builder.addAction(new Notification.Action.Builder((Icon) null, act.label, actPi).build());
+            }
+        }
+        nm.notify(id, builder.build());
     }
 
     static void clearAllNotifications(Context context) {
@@ -546,6 +936,11 @@ final class Push {
     }
 
     private static Object apiRequest(JSONObject creds, String route, JSONObject body) throws Exception {
+        return apiRequest(creds, route, body, 15000, 20000);
+    }
+
+    private static Object apiRequest(JSONObject creds, String route, JSONObject body,
+            int connectTimeoutMs, int readTimeoutMs) throws Exception {
         URL base = new URL(creds.getString("url"));
         if (!"https".equals(base.getProtocol()) || base.getHost().isEmpty() ||
             base.getUserInfo() != null || !base.getFile().isEmpty() || base.getRef() != null) {
@@ -554,8 +949,8 @@ final class Push {
         HttpURLConnection conn = (HttpURLConnection) new URL(base, route).openConnection();
         conn.setInstanceFollowRedirects(false);
         conn.setUseCaches(false);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(20000);
+        conn.setConnectTimeout(connectTimeoutMs);
+        conn.setReadTimeout(readTimeoutMs);
         conn.setRequestProperty("Authorization", "Bearer " + creds.getString("token"));
         try {
             if (body != null) {
@@ -567,7 +962,8 @@ final class Push {
             }
             int status = conn.getResponseCode();
             if (status < 200 || status >= 300) {
-                throw new IOException(status == 401 ? "Controller-Token ungültig" : "HTTP " + status);
+                throw new HttpStatusException(status,
+                    status == 401 ? "Controller-Token ungültig" : "HTTP " + status);
             }
             ByteArrayOutputStream text = new ByteArrayOutputStream();
             try (InputStream in = conn.getInputStream()) {

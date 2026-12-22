@@ -37,6 +37,12 @@ public class MainActivity extends Activity {
     private final List<String> pendingShared = new ArrayList<>();
     private volatile boolean pageLoaded;
 
+    private static final class RawJson {
+        final String raw;
+        RawJson(String raw) { this.raw = raw; }
+        @Override public String toString() { return raw; }
+    }
+
     private void installUpdate(int id, long code) {
         pool.execute(() -> {
             try {
@@ -142,6 +148,11 @@ public class MainActivity extends Activity {
         Push.setUiListener(() -> runOnUiThread(() -> {
             if (!isDestroyed() && ui != null) {
                 ui.evaluateJavascript("window.pushStatusChanged && window.pushStatusChanged()", null);
+            }
+        }));
+        Push.setRefreshListener(() -> runOnUiThread(() -> {
+            if (!isDestroyed() && ui != null) {
+                ui.evaluateJavascript("window.refreshNow && window.refreshNow()", null);
             }
         }));
         ui.loadUrl("file:///android_asset/index.html");
@@ -297,6 +308,31 @@ public class MainActivity extends Activity {
                         speechRequest=id;
                         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==0) recordSpeech();
                         else requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},11);
+                    } else if (msg.has("historyCache")) {
+                        final String action = msg.optString("historyCache", "");
+                        final String url = msg.optString("url", "");
+                        final String projectId = msg.optString("projectId", "");
+                        final String chatId = msg.optString("chatId", "main");
+                        final JSONObject data = msg.optJSONObject("data");
+                        pool.execute(() -> {
+                            try {
+                                if ("get".equals(action)) {
+                                    String raw = HistoryCache.getRaw(MainActivity.this, url, projectId, chatId);
+                                    finishRequest(id, raw == null ? null : new RawJson(raw), null);
+                                } else if ("put".equals(action)) {
+                                    HistoryCache.put(MainActivity.this, url, projectId, chatId, data);
+                                    finishRequest(id, new JSONObject().put("ok", true), null);
+                                } else if ("delete".equals(action)) {
+                                    HistoryCache.delete(MainActivity.this, url, projectId, chatId);
+                                    finishRequest(id, new JSONObject().put("ok", true), null);
+                                } else if ("clear".equals(action)) {
+                                    HistoryCache.clear(MainActivity.this);
+                                    finishRequest(id, new JSONObject().put("ok", true), null);
+                                } else {
+                                    finishRequest(id, null, null);
+                                }
+                            } catch (Exception e) { finishRequest(id, null, null); }
+                        });
                     } else if (msg.optBoolean("pushStatus")) {
                         pool.execute(() -> {
                             try { finishRequest(id, Push.status(MainActivity.this), null); }
@@ -493,6 +529,7 @@ public class MainActivity extends Activity {
         String action=msg.getString("vault");
         if ("forget".equals(action)) {
             try { Push.disable(this); } catch (Exception ignored) {}
+            HistoryCache.clear(this);
             Vault.forget(this);
             return null;
         }
@@ -604,6 +641,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         Push.setUiListener(null);
+        Push.setRefreshListener(null);
         Push.setForeground(false);
         if (fileChooser!=null) { fileChooser.onReceiveValue(null); fileChooser=null; }
         prompts.shutdownNow();

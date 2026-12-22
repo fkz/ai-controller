@@ -2,6 +2,7 @@
 
 import base64
 import concurrent.futures
+import gzip
 import http.client
 import io
 import wave
@@ -289,6 +290,7 @@ def init():
 
     if "chat" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
         db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
+    db.execute("CREATE INDEX IF NOT EXISTS by_project_chat_seq ON events(project, chat, seq)")
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
     push.init(db)
 
@@ -345,15 +347,174 @@ def event(p, body, chat_id="main"):
         )
 
 
-def history(p, chat_id=None):
+def history(p, chat_id=None, after=None):
     with db_lock:
-        return [
-            dict(seq=i, time=t, event=json.loads(b), chatId=cid)
-            for i, t, b, cid in db.execute(
+        if after is None:
+            rows = db.execute(
                 "SELECT seq,ts,body,chat FROM events WHERE project=? AND (? IS NULL OR chat=?) ORDER BY seq",
                 (p["id"], chat_id, chat_id),
             )
+        else:
+            rows = db.execute(
+                "SELECT seq,ts,body,chat FROM events WHERE project=? AND (? IS NULL OR chat=?) AND seq>? ORDER BY seq",
+                (p["id"], chat_id, chat_id, after),
+            )
+        return [
+            dict(seq=i, time=t, event=json.loads(b), chatId=cid)
+            for i, t, b, cid in rows
         ]
+
+
+IGNORED_SESSION_UPDATES = (
+    "agent_thought_chunk",
+    "usage_update",
+    "available_commands_update",
+    "config_option_update",
+    "current_mode_update",
+    "plan",
+)
+
+
+def _is_ui_event(e):
+    if not isinstance(e, dict):
+        return False
+    if e.get("role") == "user":
+        return True
+    update = e.get("sessionUpdate")
+    if update == "agent_message_chunk":
+        content = e.get("content")
+        return isinstance(content, dict) and content.get("type") == "text"
+    if update in ("tool_call", "tool_call_update"):
+        return True
+    return bool(
+        e.get("questionAnswers")
+        or e.get("permissionGranted")
+        or e.get("permission")
+        or e.get("secretDecision")
+        or e.get("stopReason")
+    )
+
+
+def _pure_terminal_delta(e):
+    if e.get("sessionUpdate") != "tool_call_update" or set(e.keys()) != {"sessionUpdate", "toolCallId", "_meta"}:
+        return None
+    meta = e.get("_meta")
+    if not isinstance(meta, dict) or set(meta.keys()) != {"terminal_output_delta"}:
+        return None
+    delta = meta.get("terminal_output_delta")
+    if not isinstance(delta, dict) or set(delta.keys()) != {"data"}:
+        return None
+    data = delta.get("data")
+    if not isinstance(data, str):
+        return None
+    return e.get("toolCallId"), data
+
+
+def compact_history(p, chat_id, after=None):
+    min_seq = 0 if after is None else after
+    with db_lock:
+        max_row = db.execute(
+            "SELECT MAX(seq) FROM events WHERE project=? AND chat=?",
+            (p["id"], chat_id),
+        ).fetchone()
+        max_seq = max(min_seq, max_row[0] or 0)
+        placeholders = ",".join("?" for _ in IGNORED_SESSION_UPDATES)
+        raw_rows = db.execute(
+            f"""
+            SELECT seq, ts, body, chat FROM events
+            WHERE project=? AND chat=? AND seq>?
+              AND COALESCE(json_extract(body, '$.sessionUpdate'), '') NOT IN ({placeholders})
+            ORDER BY seq
+            """,
+            (p["id"], chat_id, min_seq, *IGNORED_SESSION_UPDATES),
+        ).fetchall()
+    events = []
+    for seq, ts, body, cid in raw_rows:
+        e = json.loads(body)
+        if not _is_ui_event(e):
+            continue
+        if (
+            e.get("sessionUpdate") == "agent_message_chunk"
+            and events
+            and events[-1]["event"].get("sessionUpdate") == "agent_message_chunk"
+            and isinstance(events[-1]["event"].get("content"), dict)
+            and events[-1]["event"]["content"].get("type") == "text"
+        ):
+            events[-1]["event"]["content"]["text"] += e["content"].get("text", "")
+            events[-1]["seq"] = seq
+            continue
+        term = _pure_terminal_delta(e)
+        if term is not None and events:
+            prev_term = _pure_terminal_delta(events[-1]["event"])
+            if prev_term is not None and prev_term[0] == term[0]:
+                events[-1]["event"]["_meta"]["terminal_output_delta"]["data"] += term[1]
+                events[-1]["seq"] = seq
+                continue
+        events.append(dict(seq=seq, time=ts, event=e, chatId=cid))
+    return dict(events=events, lastSeq=max_seq)
+
+
+def preview_text(text, max_len=280):
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    cleaned = re.sub(r"```[^\n]*\n?", "", text)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    lines = []
+    for raw_line in cleaned.splitlines():
+        line = re.sub(r"^\s*(?:#{1,6}\s+|>\s*)", "", raw_line)
+        line = re.sub(r"[ \t]+", " ", line).strip()
+        if line:
+            lines.append(line)
+        if len(lines) >= 4:
+            break
+    joined = "\n".join(lines)
+    if len(joined) <= max_len:
+        return joined
+    cut = joined[: max_len - 1]
+    space = cut.rfind(" ")
+    if space >= max_len - 36:
+        cut = cut[:space]
+    return cut.rstrip(" ,;:-") + "…"
+
+
+def latest_reply_preview(p, chat_id):
+    with db_lock:
+        rows = db.execute(
+            "SELECT body FROM events WHERE project=? AND chat=? ORDER BY seq DESC LIMIT 500",
+            (p["id"], chat_id),
+        ).fetchall()
+    final_chunks = []
+    turn_chunks = []
+    boundary = False
+    for (body,) in rows:
+        e = json.loads(body)
+        if not isinstance(e, dict):
+            continue
+        if e.get("role") == "user":
+            break
+        if e.get("sessionUpdate") == "agent_message_chunk":
+            content = e.get("content")
+            if isinstance(content, dict) and content.get("type") == "text":
+                chunk = content.get("text", "")
+                if chunk:
+                    turn_chunks.append(chunk)
+                    if not boundary:
+                        final_chunks.append(chunk)
+        elif (
+            e.get("sessionUpdate") in ("tool_call", "tool_call_update")
+            or e.get("questionAnswers")
+            or e.get("permission")
+            or e.get("permissionGranted")
+            or e.get("secretDecision")
+        ):
+            if final_chunks:
+                boundary = True
+    chunks = final_chunks or turn_chunks
+    if not chunks:
+        return ""
+    chunks.reverse()
+    return preview_text("".join(chunks))
 
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -992,10 +1153,18 @@ def request_permission(pid, cid, params, grants):
     for key in ("rawInput", "locations", "content"):
         if tool.get(key):
             details.append(json.dumps(tool[key], ensure_ascii=False, indent=2))
+    summary = tool.get("title") or "Werkzeugaufruf"
+    if isinstance(raw, dict):
+        cmd = raw.get("CommandLine") or raw.get("command")
+        if isinstance(cmd, str) and cmd.strip():
+            cmd = cmd.strip()
+            summary = cmd if cmd in summary else f"{summary}: {cmd}"
     field = dict(type="string", title="\n".join(details),
                  oneOf=buttons,
                  _meta={"codex": {"isSecret": False}})
-    form = dict(id=uuid.uuid4().hex, chatId=cid, permission=True, fields={"permission": field})
+    form = dict(id=uuid.uuid4().hex, chatId=cid, permission=True,
+                permissionSummary=preview_text(summary, 200),
+                fields={"permission": field})
     reply = wait_for_answer(pid, cid, form, 1500)
     if reply["action"] != "accept":
         return cancel
@@ -1562,6 +1731,11 @@ def touch(pid, completed_chat=None):
         thread = current if completed_chat == "main" else current["chats"][completed_chat]
         thread.pop("savedForLater", None)
         thread["completedAt"] = current["last_activity"]
+        preview = latest_reply_preview(current, completed_chat)
+        if preview:
+            thread["lastReplyPreview"] = preview
+        else:
+            thread.pop("lastReplyPreview", None)
         should_notify = (
             not thread.get("archived", False)
             and thread.get("readThrough") != thread["completedAt"]
@@ -1646,11 +1820,18 @@ def public(p, catalog_cache=None, all_projects=None):
                           model=item.get("model"), effort=item.get("effort"),
                           sessionEffort=item.get("sessionEffort")))
     with db_lock:
+        last_seqs = dict(
+            db.execute(
+                "SELECT chat, MAX(seq) FROM events WHERE project=? GROUP BY chat",
+                (pid,),
+            ).fetchall()
+        )
         for chat_info in chats:
             chat_info["lastReplyAt"], = db.execute(
                 f"SELECT MAX(ts) FROM events WHERE project=? AND chat=? AND {REPLY_FILTER}",
                 (pid, chat_info["id"]),
             ).fetchone()
+            chat_info["lastSeq"] = last_seqs.get(chat_info["id"], 0) or 0
     if catalog_cache is None:
         catalog_cache = {}
     for chat_info in chats:
@@ -1674,7 +1855,17 @@ def public(p, catalog_cache=None, all_projects=None):
         chat_info["savedForLater"] = thread.get("savedForLater", False)
         chat_info["readThrough"] = thread.get("readThrough")
         chat_info["suggestion"] = thread.get("suggestion")
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater", "archived", "suggestion")} | {
+        preview = thread.get("lastReplyPreview")
+        if (
+            not preview
+            and not chat_info["archived"]
+            and not chat_info["progress"]
+            and chat_info["completedAt"]
+            and chat_info["readThrough"] != chat_info["completedAt"]
+        ):
+            preview = latest_reply_preview(p, chat_info["id"])
+        chat_info["lastReplyPreview"] = preview or None
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview")} | {
         "chats": chats,
         "models": chats[0]["models"],
         "efforts": chats[0]["efforts"],
@@ -1720,8 +1911,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body):
         data = json.dumps(body).encode()
+        use_gzip = (
+            len(data) >= 1024
+            and "gzip" in self.headers.get("Accept-Encoding", "").lower()
+        )
+        if use_gzip:
+            data = gzip.compress(data, compresslevel=5)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1927,10 +2127,19 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "usage":
                     return self.reply(200, usage.report(history(p)))
                 if action == "history":
-                    cid = urllib.parse.parse_qs(url.query).get("chatId", ["main"])[0]
+                    qs = urllib.parse.parse_qs(url.query)
+                    cid = qs.get("chatId", ["main"])[0]
                     if cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
-                    return self.reply(200, history(p, cid))
+                    after_raw = qs.get("after", [None])[0]
+                    after = None
+                    if after_raw is not None:
+                        if not re.fullmatch(r"\d+", after_raw):
+                            return self.reply(400, {"error": "Invalid after cursor"})
+                        after = int(after_raw)
+                    if qs.get("compact", [""])[0] in ("1", "true"):
+                        return self.reply(200, compact_history(p, cid, after=after))
+                    return self.reply(200, history(p, cid, after=after))
                 if action == "files":
                     qs = urllib.parse.parse_qs(url.query)
                     if qs.get("live", [""])[0] == "1":

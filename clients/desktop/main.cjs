@@ -1,11 +1,16 @@
 const {app,safeStorage,BrowserWindow,dialog,ipcMain,shell,Notification,nativeImage}=require('electron')
 const {Buffer}=require('node:buffer')
+const {spawn}=require('node:child_process')
 const crypto=require('node:crypto')
 const path=require('node:path')
+const process=require('node:process')
 const {pipeline}=require('node:stream/promises')
 const fs=require('node:fs')
 const http=require('node:http'),https=require('node:https')
+const zlib=require('node:zlib')
 const MAX_IMAGE_BYTES=10*1024*1024
+const HISTORY_CACHE_MAX_FILES=60
+const HISTORY_CACHE_MAX_BYTES=50*1024*1024
 const IMAGE_EXT={'image/png':'png','image/jpeg':'jpg','image/webp':'webp','image/gif':'gif'}
 function sniffImage(buf){
   if(!buf||buf.length<12)return null
@@ -126,9 +131,78 @@ async function manageImages(win,input){
   }
   throw Error('Unbekannte Bildaktion')
 }
+function historyCacheDir(){
+  const dir=path.join(app.getPath('userData'),'history-cache')
+  fs.mkdirSync(dir,{recursive:true,mode:0o700})
+  return dir
+}
+function historyCacheFile(url,projectId,chatId){
+  const hash=crypto.createHash('sha256').update(String(url||'')+'\0'+String(projectId||'')+'\0'+String(chatId||'main')).digest('hex')
+  return path.join(historyCacheDir(),hash+'.json')
+}
+function pruneHistoryCache(dir){
+  try{
+    const entries=[]
+    let total=0
+    for(const name of fs.readdirSync(dir)){
+      if(!name.endsWith('.json'))continue
+      const file=path.join(dir,name)
+      try{
+        const st=fs.statSync(file)
+        entries.push({file,mtime:st.mtimeMs,size:st.size})
+        total+=st.size
+      }catch{}
+    }
+    if(entries.length<=HISTORY_CACHE_MAX_FILES&&total<=HISTORY_CACHE_MAX_BYTES)return
+    entries.sort((a,b)=>a.mtime-b.mtime)
+    while(entries.length&&(entries.length>HISTORY_CACHE_MAX_FILES||total>HISTORY_CACHE_MAX_BYTES)){
+      const oldest=entries.shift()
+      total-=oldest.size
+      fs.rmSync(oldest.file,{force:true})
+    }
+  }catch{}
+}
+function clearHistoryCache(){
+  try{
+    const dir=path.join(app.getPath('userData'),'history-cache')
+    if(!fs.existsSync(dir))return
+    for(const name of fs.readdirSync(dir)){
+      if(name.endsWith('.json'))fs.rmSync(path.join(dir,name),{force:true})
+    }
+  }catch{}
+}
+function manageHistoryCache(input){
+  const action=input.historyCache
+  if(action==='clear'){clearHistoryCache();return {ok:true}}
+  if(!input.url||!input.projectId)return null
+  const file=historyCacheFile(input.url,input.projectId,input.chatId||'main')
+  if(action==='get'){
+    if(!fs.existsSync(file))return null
+    try{
+      const now=new Date()
+      try{fs.utimesSync(file,now,now)}catch{}
+      return JSON.parse(fs.readFileSync(file,'utf8'))
+    }catch{return null}
+  }
+  if(action==='put'){
+    const dir=historyCacheDir()
+    const payload=JSON.stringify(input.data||{})
+    if(Buffer.byteLength(payload,'utf8')>15*1024*1024)return {ok:false}
+    const tmp=file+'.'+process.pid+'.'+crypto.randomBytes(4).toString('hex')
+    fs.writeFileSync(tmp,payload,{mode:0o600})
+    fs.renameSync(tmp,file)
+    pruneHistoryCache(dir)
+    return {ok:true}
+  }
+  if(action==='delete'){
+    fs.rmSync(file,{force:true})
+    return {ok:true}
+  }
+  return null
+}
 function credentials({vault,data}){
   const file=path.join(app.getPath('userData'),'ai-controller.credentials')
-  if(vault==='forget')return fs.rmSync(file,{force:true})
+  if(vault==='forget'){clearHistoryCache();return fs.rmSync(file,{force:true})}
   if(vault==='load'&&!fs.existsSync(file))return null
   if(!safeStorage.isEncryptionAvailable()||
      (process.platform==='linux'&&safeStorage.getSelectedStorageBackend()==='basic_text'))
@@ -144,6 +218,7 @@ function request({url,token,body,path:route,download,uploadImage,binaryDataUrl})
   if((base.protocol!=='https:'&&!(base.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(base.hostname)))
      ||base.origin!==url||!/^\/projects(\/|$)/.test(route))throw Error('HTTPS oder lokales HTTP verwenden')
   let uploadBuf=null,headers={Authorization:'Bearer '+token}
+  if(!download&&!binaryDataUrl)headers['Accept-Encoding']='gzip'
   if(uploadImage){
     const {meta,file}=getLocalImage(uploadImage)
     uploadBuf=fs.readFileSync(file)
@@ -176,8 +251,10 @@ function request({url,token,body,path:route,download,uploadImage,binaryDataUrl})
           return {dataUrl:'data:'+mime+';base64,'+Buffer.concat(chunks).toString('base64')}
         }
         let text=''
-        res.setEncoding('utf8')
-        for await(const part of res)text+=part
+        const stream=(res.headers['content-encoding']||'').toLowerCase()==='gzip'
+          ?res.pipe(zlib.createGunzip()):res
+        stream.setEncoding('utf8')
+        for await(const part of stream)text+=part
         if(res.statusCode===401)throw Error('Controller-Token ungültig')
         const status='HTTP '+res.statusCode
         if(!text.trim())throw Error(status+' – Leere Antwort vom Controller')
@@ -205,40 +282,133 @@ app.whenReady().then(()=>{
       details.mediaTypes?.length===1 && details.mediaTypes[0]==='audio')
   })
   const notifications=new Map()
-  win.on('closed',()=>{for(const n of notifications.values())n.close();notifications.clear()})
+  function closeDesktopNotification(entry){
+    if(!entry)return
+    if(entry.close){entry.close();return}
+    if(entry.dbusId){
+      const gdbus=process.env.AI_CONTROLLER_GDBUS||'gdbus'
+      try{
+        const p=spawn(gdbus,['call','--session','--dest','org.freedesktop.Notifications',
+          '--object-path','/org/freedesktop/Notifications',
+          '--method','org.freedesktop.Notifications.CloseNotification',String(entry.dbusId)],
+          {stdio:'ignore'})
+        p.on('error',()=>{})
+      }catch{}
+    }
+    if(entry.child){try{entry.child.kill()}catch{}}
+  }
+  function focusAndOpen(projectId,chatId){
+    if(win.isDestroyed())return
+    if(win.isMinimized())win.restore()
+    win.show()
+    win.focus()
+    if(projectId)win.webContents.send('open-chat',{projectId:String(projectId),chatId:String(chatId||'main')})
+  }
+  function sendAction(projectId,chatId,action){
+    if(win.isDestroyed()||!projectId||!action)return
+    win.webContents.send('notification-action',{projectId:String(projectId),chatId:String(chatId||'main'),action})
+  }
+  function showElectronNotification(id,{projectId,chatId,title,body,actions}){
+    const opts={title:String(title||'AI Controller'),body:String(body||'')}
+    if(process.platform==='darwin'&&Array.isArray(actions)&&actions.length){
+      opts.actions=actions.map(a=>({type:'button',text:String(a.label||a.id)}))
+    }
+    const item=new Notification(opts)
+    item.on('click',()=>focusAndOpen(projectId,chatId))
+    if(Array.isArray(actions)&&actions.length){
+      item.on('action',(_ev,idx)=>{
+        const chosen=actions[idx]
+        if(chosen)sendAction(projectId,chatId,chosen)
+      })
+    }
+    item.on('close',()=>{if(notifications.get(id)===item)notifications.delete(id)})
+    notifications.set(id,item)
+    item.show()
+  }
+  function showLinuxActionNotification(id,payload){
+    const {projectId,chatId,title,body,actions}=payload
+    const bin=process.env.AI_CONTROLLER_NOTIFY_SEND||'notify-send'
+    const args=['--app-name=AI Controller','--print-id','--action=default=Öffnen']
+    for(const a of actions){
+      if(!a||!a.id||!a.label)continue
+      args.push('--action='+String(a.id).replace(/[=\r\n]/g,'_')+'='+String(a.label).replace(/[\r\n]/g,' '))
+    }
+    args.push('--',String(title||'AI Controller'),String(body||''))
+    let child
+    try{child=spawn(bin,args,{stdio:['ignore','pipe','ignore']})}
+    catch{showElectronNotification(id,payload);return}
+    const entry={child,dbusId:null,fallback:false}
+    notifications.set(id,entry)
+    let buf='',handled=false
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data',chunk=>{
+      buf+=chunk
+      const lines=buf.split('\n')
+      buf=lines.pop()||''
+      for(const raw of lines){
+        const line=raw.trim()
+        if(!line)continue
+        if(entry.dbusId===null&&/^\d+$/.test(line)){entry.dbusId=line;continue}
+        if(!handled){
+          handled=true
+          if(line==='default')focusAndOpen(projectId,chatId)
+          else{
+            const chosen=actions.find(a=>String(a.id).replace(/[=\r\n]/g,'_')===line)
+            if(chosen)sendAction(projectId,chatId,chosen)
+          }
+        }
+      }
+    })
+    child.on('error',()=>{
+      if(notifications.get(id)===entry)notifications.delete(id)
+      if(!entry.fallback&&!handled){entry.fallback=true;showElectronNotification(id,payload)}
+    })
+    child.on('close',code=>{
+      if(buf.trim()&&!handled&&entry.dbusId!==null){
+        handled=true
+        const line=buf.trim()
+        if(line==='default')focusAndOpen(projectId,chatId)
+        else{
+          const chosen=actions.find(a=>String(a.id).replace(/[=\r\n]/g,'_')===line)
+          if(chosen)sendAction(projectId,chatId,chosen)
+        }
+      }
+      if(notifications.get(id)===entry)notifications.delete(id)
+      if(code&&!entry.dbusId&&!entry.fallback&&!handled){
+        entry.fallback=true
+        showElectronNotification(id,payload)
+      }
+    })
+  }
+  win.on('closed',()=>{for(const n of notifications.values())closeDesktopNotification(n);notifications.clear()})
   ipcMain.handle('controller',(e,input)=>{
     if(e.senderFrame!==win.webContents.mainFrame)throw Error('Unbekannter Absender')
     if(input.vault)return credentials(input)
+    if(input.historyCache)return manageHistoryCache(input)
     if(input.images)return manageImages(win,input)
     if(input.notificationSupport)return {supported:Boolean(Notification?.isSupported?.())}
     if(input.clearNotification){
       if(input.clearNotification===true){
-        for(const n of notifications.values())n.close()
+        for(const n of notifications.values())closeDesktopNotification(n)
         notifications.clear()
       }else{
         const existing=notifications.get(String(input.clearNotification))
-        if(existing){notifications.delete(String(input.clearNotification));existing.close()}
+        if(existing){notifications.delete(String(input.clearNotification));closeDesktopNotification(existing)}
       }
       return {ok:true}
     }
     if(input.notify){
       if(!Notification?.isSupported?.())return {supported:false,shown:false}
-      const {key,projectId,chatId,title,body,viewing,force}=input.notify
+      const {key,projectId,chatId,title,body,actions,viewing,force}=input.notify
       if(!force&&viewing&&win.isFocused())return {supported:true,shown:false}
       const id=String(key||'default')
       const previous=notifications.get(id)
-      if(previous){notifications.delete(id);previous.close()}
-      const item=new Notification({title:String(title||'AI Controller'),body:String(body||'')})
-      item.on('click',()=>{
-        if(win.isDestroyed())return
-        if(win.isMinimized())win.restore()
-        win.show()
-        win.focus()
-        if(projectId)win.webContents.send('open-chat',{projectId:String(projectId),chatId:String(chatId||'main')})
-      })
-      item.on('close',()=>{if(notifications.get(id)===item)notifications.delete(id)})
-      notifications.set(id,item)
-      item.show()
+      if(previous){notifications.delete(id);closeDesktopNotification(previous)}
+      if(process.platform==='linux'&&Array.isArray(actions)&&actions.length&&!input.notify.useElectron){
+        showLinuxActionNotification(id,{projectId,chatId,title,body,actions})
+      }else{
+        showElectronNotification(id,{projectId,chatId,title,body,actions})
+      }
       return {supported:true,shown:true}
     }
     if(input.external){

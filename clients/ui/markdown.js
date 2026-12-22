@@ -25,6 +25,14 @@ markdown.core.ruler.push('worker_files',state=>{
 })
 markdown.validateLink=url=>/^(?:file|https?):\/\//i.test(url)
 
+const markdownCache=new Map()
 function renderMessage(article){
-  article.innerHTML=markdown.render(article.textContent)
+  const text=article.textContent
+  let html=markdownCache.get(text)
+  if(html===undefined){
+    html=markdown.render(text)
+    if(markdownCache.size>=500)markdownCache.delete(markdownCache.keys().next().value)
+    markdownCache.set(text,html)
+  }
+  article.innerHTML=html
 }

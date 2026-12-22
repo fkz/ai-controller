@@ -171,3 +171,157 @@ test('android UnifiedPush settings manage distributor selection, enable, test an
   await new Promise(resolve=>setImmediate(resolve))
   assert.deepEqual(opened,[['p1','c2']])
 })
+
+test('rich notifications include unread previews, question choices, permission actions and handle direct replies',async()=>{
+  const {collectAttention,createNotifier}=load()
+  const projects=[{
+    id:'p1',name:'Werkstatt',chats:[
+      {
+        id:'unread',name:'Analyse',completedAt:100.5,
+        lastReplyPreview:'Alle Tests laufen jetzt wieder grün.'
+      },
+      {
+        id:'q_small',name:'Datenbank',
+        progress:{
+          step:'working',
+          question:{
+            id:'q-1',chatId:'q_small',
+            fields:{
+              db:{
+                type:'string',title:'Welche Datenbank sollen wir nutzen?',
+                oneOf:[
+                  {const:'sqlite',title:'SQLite',description:'Lokal und einfach'},
+                  {const:'pg',title:'PostgreSQL',description:'Skalierbar'},
+                  {const:'None of the above',title:'None of the above'}
+                ],
+                _meta:{codex:{isSecret:false}}
+              },
+              db_note:{type:'string',_meta:{codex:{role:'user_note',questionId:'db',isSecret:false}}}
+            }
+          }
+        }
+      },
+      {
+        id:'q_many',name:'Farbe',
+        progress:{
+          step:'working',
+          question:{
+            id:'q-2',chatId:'q_many',
+            fields:{
+              color:{
+                type:'string',title:'Welche Farbe?',
+                oneOf:[
+                  {const:'a',title:'Rot'},{const:'b',title:'Blau'},
+                  {const:'c',title:'Grün'},{const:'d',title:'Gelb'}
+                ],
+                _meta:{codex:{isSecret:false}}
+              }
+            }
+          }
+        }
+      },
+      {
+        id:'perm',name:'Build',
+        progress:{
+          step:'working',
+          question:{
+            id:'p-1',chatId:'perm',permission:true,
+            permissionSummary:'Run command: npm test',
+            fields:{
+              permission:{
+                type:'string',title:'Run command\n{"command":"npm test"}',
+                oneOf:[
+                  {const:'once-id',title:'Einmal erlauben'},
+                  {const:'always-id',title:'Dauerhaft erlauben (Antigravity)'},
+                  {const:'task-id',title:'Identischen Befehl für diesen Auftrag erlauben'}
+                ],
+                _meta:{codex:{isSecret:false}}
+              }
+            }
+          }
+        }
+      },
+      {
+        id:'sec',name:'Deploy',
+        progress:{
+          step:'working',
+          question:{
+            id:'s-1',chatId:'sec',
+            secretRequest:{name:'gh-token',reason:'Für Release-Upload',exists:true}
+          }
+        }
+      }
+    ]
+  }]
+
+  const map=collectAttention(projects,new Set())
+  assert.equal(map.get('p1/unread').reason,'Alle Tests laufen jetzt wieder grün.')
+  assert.deepEqual(plain(map.get('p1/unread').actions),[
+    {id:'read',label:'Als gelesen',type:'read',completedAt:100.5}
+  ])
+
+  const qSmall=map.get('p1/q_small')
+  assert.match(qSmall.reason,/Welche Datenbank sollen wir nutzen\?/)
+  assert.match(qSmall.reason,/SQLite – Lokal und einfach/)
+  assert.deepEqual(plain(qSmall.actions),[
+    {id:'opt_0',label:'SQLite',type:'answer',questionId:'q-1',action:'accept',content:{db:'sqlite'}},
+    {id:'opt_1',label:'PostgreSQL',type:'answer',questionId:'q-1',action:'accept',content:{db:'pg'}}
+  ])
+
+  const qMany=map.get('p1/q_many')
+  assert.match(qMany.reason,/Optionen: Rot, Blau, Grün, Gelb/)
+  assert.deepEqual(plain(qMany.actions),[])
+
+  const perm=map.get('p1/perm')
+  assert.equal(perm.reason,'Freigabe: Run command: npm test')
+  assert.deepEqual(plain(perm.actions).map(a=>[a.label,a.action,a.content]),[
+    ['Einmal erlauben','accept',{permission:'once-id'}],
+    ['Für Auftrag','accept',{permission:'task-id'}],
+    ['Ablehnen','cancel',{}]
+  ])
+
+  const sec=map.get('p1/sec')
+  assert.equal(sec.reason,'Secret „gh-token“ angefragt: Für Release-Upload')
+  assert.deepEqual(plain(sec.actions).map(a=>[a.label,a.action,a.content]),[
+    ['Freigeben','accept',{mode:'grant_existing',name:'gh-token'}],
+    ['Ablehnen','cancel',{}]
+  ])
+
+  // Test handleNotificationAction for answer and read.
+  const apiCalls=[], cleared=[], opened=[]
+  let refreshed=0, failNext=false
+  const notifier=createNotifier({
+    $:()=>({}),
+    transport:async input=>{cleared.push(input);return {ok:true}},
+    request:async(path,body)=>{
+      apiCalls.push([path,body])
+      if(failNext){failNext=false;throw Error('HTTP 502 Netzwerkfehler')}
+      return {ok:true}
+    },
+    isDesktop:true,isAndroid:false,
+    storage:{getItem:()=>null,setItem(){}},
+    getConfig:()=>({url:'http://127.0.0.1:8765'}),
+    onOpenChat:(pid,cid)=>opened.push([pid,cid]),
+    onRefresh:()=>{refreshed++}
+  })
+
+  await notifier.handleNotificationAction({
+    projectId:'p1',chatId:'q_small',action:qSmall.actions[0]
+  })
+  assert.deepEqual(plain(apiCalls.at(-1)),['/p1/answer',{id:'q-1',chatId:'q_small',action:'accept',content:{db:'sqlite'}}])
+  assert.equal(refreshed,1)
+  assert.deepEqual(opened,[])
+
+  await notifier.handleNotificationAction({
+    projectId:'p1',chatId:'unread',action:map.get('p1/unread').actions[0]
+  })
+  assert.deepEqual(plain(apiCalls.at(-1)),['/p1/read',{chatId:'unread',completedAt:100.5}])
+  assert.equal(refreshed,2)
+
+  // Failed answer opens the chat as fallback.
+  failNext=true
+  await notifier.handleNotificationAction({
+    projectId:'p1',chatId:'q_small',action:qSmall.actions[1]
+  })
+  assert.deepEqual(opened,[['p1','q_small']])
+})

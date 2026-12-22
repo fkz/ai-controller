@@ -93,3 +93,106 @@ test('desktop notifications suppress focused viewed chat, clear and open chat on
   handler(event,{clearNotification:'p1/main'})
   assert.equal(created[0].closed,true)
 })
+
+test('desktop request decompresses gzip and historyCache persists and clears on forget',async t=>{
+  const zlib=require('node:zlib')
+  const os=require('node:os')
+  const path=require('node:path')
+  const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'aic-desktop-test-'))
+  t.after(()=>fs.rmSync(tmpDir,{recursive:true,force:true}))
+
+  let handler
+  const mainFrame={}
+  let ready
+  const electron={
+    app:{whenReady:()=>({then(fn){ready=fn}}),on(){},getPath:()=>tmpDir},
+    BrowserWindow:class{
+      constructor(){this.webContents={mainFrame,setWindowOpenHandler(){},on(){},session:{setPermissionRequestHandler(){}},send(){}}}
+      on(){} loadFile(){} isFocused(){return false} isDestroyed(){return false}
+    },
+    ipcMain:{handle(_ch,fn){handler=fn}},
+    Notification:{isSupported:()=>true},
+    safeStorage:{},dialog:{},shell:{}
+  }
+  const request=vm.runInNewContext(
+    fs.readFileSync(require.resolve('./desktop/main.cjs'),'utf8')+'\nrequest',
+    {URL,__dirname:path.resolve(__dirname,'desktop'),require:name=>name==='electron'?electron:require(name)}
+  )
+  ready()
+
+  // Gzip response decompression.
+  const server=http.createServer((req,res)=>{
+    assert.match(req.headers['accept-encoding']||'',/gzip/)
+    const gz=zlib.gzipSync(Buffer.from(JSON.stringify({events:[{seq:1}],lastSeq:1})))
+    res.writeHead(200,{'Content-Type':'application/json','Content-Encoding':'gzip'})
+    res.end(gz)
+  })
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+  t.after(()=>server.close())
+  const resp=await request({url:'http://127.0.0.1:'+server.address().port,path:'/projects/p1/history?compact=1'})
+  assert.equal(resp.lastSeq,1)
+  assert.equal(resp.events.length,1)
+
+  // Persistent historyCache put/get/delete/clear.
+  const ev={senderFrame:mainFrame}
+  const base={url:'https://one',projectId:'p1',chatId:'main'}
+  assert.equal(handler(ev,{historyCache:'get',...base}),null)
+  handler(ev,{historyCache:'put',...base,data:{v:1,lastSeq:9,events:[{seq:9}]}})
+  const loaded=handler(ev,{historyCache:'get',...base})
+  assert.equal(loaded.lastSeq,9)
+  assert.equal(loaded.events.length,1)
+
+  // Vault forget also clears history cache.
+  handler(ev,{vault:'forget'})
+  assert.equal(handler(ev,{historyCache:'get',...base}),null)
+})
+
+test('desktop linux action notifications dispatch notification-action without stealing focus',async t=>{
+  const os=require('node:os')
+  const path=require('node:path')
+  const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'aic-notify-test-'))
+  t.after(()=>fs.rmSync(tmpDir,{recursive:true,force:true}))
+  const fakeNotify=path.join(tmpDir,'notify-send')
+  fs.writeFileSync(fakeNotify,'#!/bin/sh\necho 42\necho opt_0\n',{mode:0o755})
+  const prevEnv=process.env.AI_CONTROLLER_NOTIFY_SEND
+  process.env.AI_CONTROLLER_NOTIFY_SEND=fakeNotify
+  t.after(()=>{
+    if(prevEnv===undefined)delete process.env.AI_CONTROLLER_NOTIFY_SEND
+    else process.env.AI_CONTROLLER_NOTIFY_SEND=prevEnv
+  })
+
+  let handler,focusedWin=0
+  const sent=[]
+  const mainFrame={}
+  let ready
+  const electron={
+    app:{whenReady:()=>({then(fn){ready=fn}}),on(){},getPath:()=>tmpDir},
+    BrowserWindow:class{
+      constructor(){
+        this.webContents={
+          mainFrame,setWindowOpenHandler(){},on(){},session:{setPermissionRequestHandler(){}},
+          send:(ch,data)=>sent.push([ch,data])
+        }
+      }
+      on(){} loadFile(){} isFocused(){return false} isDestroyed(){return false}
+      isMinimized(){return false} restore(){} show(){} focus(){focusedWin++}
+    },
+    ipcMain:{handle(_ch,fn){handler=fn}},
+    Notification:{isSupported:()=>true},
+    safeStorage:{},dialog:{},shell:{}
+  }
+  vm.runInNewContext(
+    fs.readFileSync(require.resolve('./desktop/main.cjs'),'utf8'),
+    {URL,__dirname:path.resolve(__dirname,'desktop'),require:name=>name==='electron'?electron:require(name)}
+  )
+  ready()
+
+  const action={id:'opt_0',label:'SQLite',type:'answer',questionId:'q1',action:'accept',content:{db:'sqlite'}}
+  handler({senderFrame:mainFrame},{
+    notify:{key:'p1/main',projectId:'p1',chatId:'main',title:'DB · App',body:'Welche DB?',actions:[action],viewing:false}
+  })
+  await new Promise(resolve=>setTimeout(resolve,150))
+  const plain=v=>JSON.parse(JSON.stringify(v))
+  assert.equal(focusedWin,0)
+  assert.deepEqual(plain(sent),[['notification-action',{projectId:'p1',chatId:'main',action}]])
+})
