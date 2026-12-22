@@ -1,4 +1,4 @@
-const {app,safeStorage,BrowserWindow,dialog,ipcMain,shell}=require('electron')
+const {app,safeStorage,BrowserWindow,dialog,ipcMain,shell,Notification}=require('electron')
 const path=require('node:path')
 const {pipeline}=require('node:stream/promises')
 const fs=require('node:fs')
@@ -60,9 +60,42 @@ app.whenReady().then(()=>{
     done(wc===win.webContents && permission==='media' && details.isMainFrame!==false && wc.getURL().startsWith('file:') &&
       details.mediaTypes?.length===1 && details.mediaTypes[0]==='audio')
   })
+  const notifications=new Map()
+  win.on('closed',()=>{for(const n of notifications.values())n.close();notifications.clear()})
   ipcMain.handle('controller',(e,input)=>{
     if(e.senderFrame!==win.webContents.mainFrame)throw Error('Unbekannter Absender')
     if(input.vault)return credentials(input)
+    if(input.notificationSupport)return {supported:Boolean(Notification?.isSupported?.())}
+    if(input.clearNotification){
+      if(input.clearNotification===true){
+        for(const n of notifications.values())n.close()
+        notifications.clear()
+      }else{
+        const existing=notifications.get(String(input.clearNotification))
+        if(existing){notifications.delete(String(input.clearNotification));existing.close()}
+      }
+      return {ok:true}
+    }
+    if(input.notify){
+      if(!Notification?.isSupported?.())return {supported:false,shown:false}
+      const {key,projectId,chatId,title,body,viewing,force}=input.notify
+      if(!force&&viewing&&win.isFocused())return {supported:true,shown:false}
+      const id=String(key||'default')
+      const previous=notifications.get(id)
+      if(previous){notifications.delete(id);previous.close()}
+      const item=new Notification({title:String(title||'AI Controller'),body:String(body||'')})
+      item.on('click',()=>{
+        if(win.isDestroyed())return
+        if(win.isMinimized())win.restore()
+        win.show()
+        win.focus()
+        if(projectId)win.webContents.send('open-chat',{projectId:String(projectId),chatId:String(chatId||'main')})
+      })
+      item.on('close',()=>{if(notifications.get(id)===item)notifications.delete(id)})
+      notifications.set(id,item)
+      item.show()
+      return {supported:true,shown:true}
+    }
     if(input.external){
       const url=new URL(input.external)
       if(!["https:","http:"].includes(url.protocol))throw Error("Ungültiger Link")

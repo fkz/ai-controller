@@ -17,6 +17,7 @@ import secrets
 from datetime import datetime
 import account
 import agy_login
+import push
 import usage
 import shutil
 import sqlite3
@@ -155,6 +156,11 @@ def init():
     if "chat" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
         db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
+    push.init(db)
+
+
+def notify_push(event):
+    push.notify(db, db_lock, event, "AI-Controller/" + VERSION)
 
 
 def save(p, status):
@@ -428,6 +434,10 @@ def wait_for_answer(pid, cid, form, seconds):
     with question_lock:
         questions[pid, cid] = form, ready, result
         active[pid, cid]["question"] = form
+    p = projects().get(pid)
+    thread = (p if cid == "main" else p.get("chats", {}).get(cid)) if p else None
+    if thread and not thread.get("archived", False):
+        notify_push("permission" if form.get("permission") else "question")
     try:
         deadline = time.monotonic() + seconds
         while not ready.wait(min(.2, max(0, deadline - time.monotonic()))):
@@ -784,12 +794,18 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
 def touch(pid, completed_chat=None):
     current = projects()[pid]
     current["last_activity"] = time.time()
+    should_notify = False
     if completed_chat:
         thread = current if completed_chat == "main" else current["chats"][completed_chat]
         thread.pop("savedForLater", None)
         thread["completedAt"] = current["last_activity"]
+        should_notify = (
+            not thread.get("archived", False)
+            and thread.get("readThrough") != thread["completedAt"]
+        )
     current.pop("idle_error", None)
     save(current, current["status"])
+    return should_notify
 
 
 def sweep(now=None, *, background=False):
@@ -910,7 +926,7 @@ class Handler(BaseHTTPRequestHandler):
                 action = parts[-1] if len(parts) in (2, 3) else "projects"
                 if action not in {
                     "projects", "account", "google", "limits", "models", "history", "usage", "files",
-                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive",
+                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive", "push",
                 }:
                     action = "unknown"
                 print(
@@ -968,6 +984,34 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, account.models(details=True))
             if not post and parts == ["projects", "models"]:
                 return self.reply(200, account.models())
+            if parts == ["projects", "push"]:
+                if not post:
+                    query_token = urllib.parse.parse_qs(url.query).get("token", [None])[0]
+                    if query_token is not None and not push.validate_token(query_token):
+                        return self.reply(400, {"error": "Invalid push token"})
+                    return self.reply(200, push.status(db, db_lock, query_token))
+                action = body.get("action")
+                try:
+                    if action == "register":
+                        push.register(db, db_lock, body.get("token"), body.get("endpoint"))
+                        return self.reply(200, {"ok": True, "registered": True})
+                    if action == "unregister":
+                        push.unregister(db, db_lock, body.get("token"))
+                        return self.reply(200, {"ok": True, "registered": False})
+                    if action == "test":
+                        sent, errors, total = push.test(
+                            db, db_lock, "AI-Controller/" + VERSION, body.get("token")
+                        )
+                        if not total:
+                            raise Conflict("Kein Push-Endpunkt registriert")
+                        if not sent:
+                            raise AgentError(
+                                "Push-Zustellung fehlgeschlagen (" + ", ".join(errors) + ")"
+                            )
+                        return self.reply(200, {"ok": True, "sent": sent})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                return self.reply(400, {"error": "Unknown action"})
             if parts == ["projects", "google"]:
                 if not post:
                     return self.reply(200, agy_login.status())
@@ -1041,6 +1085,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         state["queued"] = state["queued"] + [text]
                 return self.reply(200, {"ok": True})
+            notify_completed = False
             with operation(pid, action, cid):
                 p = projects()[pid]
                 if action in ("read", "later", "archive"):
@@ -1122,7 +1167,7 @@ class Handler(BaseHTTPRequestHandler):
                     finally:
                         invalidate_limits()
                         with writer(pid):
-                            touch(pid, completed)
+                            notify_completed = touch(pid, completed)
                 elif action in ("start", "stop"):
                     try:
                         (start if action == "start" else stop)(p)
@@ -1132,6 +1177,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = public(projects()[pid])
                 else:
                     return self.reply(404, {})
+            if notify_completed:
+                notify_push("completed")
             self.reply(200, result)
         except AgentError as exc:
             self.reply(502, {"error": str(exc)})

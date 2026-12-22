@@ -53,6 +53,7 @@
 <div id="settingsTabs" role="group" aria-label="Einstellungsbereich" hidden>
 <button type="button" id="connectionTab" aria-pressed="true">Verbindung</button>
 <button type="button" id="accountTab" aria-pressed="false">Konten</button>
+<button type="button" id="notificationsTab" aria-pressed="false">Benachrichtigungen</button>
 <button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
 <button type="button" id="versionsTab" aria-pressed="false">Versionen</button>
 </div>
@@ -81,6 +82,22 @@
 <label>Autorisierungscode<input id="googleCode" type="password" autocomplete="off" required></label>
 <button class="primary">Anmeldung abschließen</button>
 </form>
+</section>
+<section id="notificationsSettings" hidden>
+<h2>Benachrichtigungen</h2>
+<p>Benachrichtigt dich, wenn ein Chat fertig und ungelesen ist oder auf eine Rückfrage bzw. Freigabe wartet.</p>
+<div id="desktopNotify" hidden>
+<label class="toggle"><input type="checkbox" id="desktopNotifyEnabled"> Desktop-Benachrichtigungen aktivieren</label>
+<p id="desktopNotifyStatus" role="status"></p>
+<button type="button" id="desktopNotifyTest">Test-Benachrichtigung senden</button>
+</div>
+<div id="androidNotify" hidden>
+<p id="pushStatus" role="status"></p>
+<label id="pushDistributorField">UnifiedPush-Distributor<select id="pushDistributor"></select></label>
+<p id="pushHint">Verwendet einen installierten UnifiedPush-Distributor (z. B. ntfy, NextPush oder Sunup). Es werden keine Projekt- oder Chatnamen an den Push-Server übertragen.</p>
+<p id="pushProblem" role="alert" hidden></p>
+<div class="notify-actions"><button type="button" class="primary" id="pushToggle">Aktivieren</button><button type="button" id="pushTest" hidden>Test senden</button></div>
+</div>
 </section>
 <section id="diagnostics" hidden>
 <h2>Antwortzeiten</h2>
@@ -124,5 +141,6 @@
 <script src="markdown-it.min.js"></script>
 <script src="markdown.js"></script>
 <script src="dictation.js"></script>
+<script src="notifications.js"></script>
 <script src="app.js"></script>
 </body></html>

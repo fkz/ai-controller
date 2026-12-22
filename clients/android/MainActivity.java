@@ -1,16 +1,10 @@
 package de.fkz.aicontroller;
 
 import android.app.Activity;
-import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyProperties;
-import android.util.Base64;
-import java.security.KeyStore;
-import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
-import javax.crypto.spec.GCMParameterSpec;
 import android.content.Intent;
-
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowInsets;
 import android.webkit.*;
@@ -29,6 +23,10 @@ public class MainActivity extends Activity {
     private int saveId;
     private int permissionRequest;
     private long pendingCode;
+    private int pushPermissionRequest;
+    private String pendingDistributor;
+    private String pendingProjectId;
+    private String pendingChatId;
 
     private void installUpdate(int id, long code) {
         pool.execute(() -> {
@@ -47,9 +45,35 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void handleNotificationIntent(Intent intent, boolean deliverNow) {
+        if (intent == null) return;
+        String pid = intent.getStringExtra("projectId");
+        if (pid == null || pid.isEmpty()) return;
+        String cid = intent.getStringExtra("chatId");
+        if (cid == null || cid.isEmpty()) cid = "main";
+        intent.removeExtra("projectId");
+        intent.removeExtra("chatId");
+        pendingProjectId = pid;
+        pendingChatId = cid;
+        if (deliverNow && ui != null && !isDestroyed()) {
+            pendingProjectId = null;
+            pendingChatId = null;
+            final String targetPid = pid;
+            final String targetCid = cid;
+            runOnUiThread(() -> {
+                if (!isDestroyed()) {
+                    ui.evaluateJavascript(
+                        "window.openChat && window.openChat(" + JSONObject.quote(targetPid) + "," + JSONObject.quote(targetCid) + ")",
+                        null
+                    );
+                }
+            });
+        }
+    }
 
     @Override public void onCreate(Bundle bundle) {
         super.onCreate(bundle);
+        handleNotificationIntent(getIntent(), false);
         ui = new WebView(this);
         ui.setBackgroundColor(0xffffffff);
         // WebView padding doesn't reliably move the HTML viewport. Resize the
@@ -57,7 +81,7 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xffffffff);
         root.addView(ui, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
+        if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
             root.setOnApplyWindowInsetsListener((view, insets) -> {
                 android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars()
@@ -78,7 +102,6 @@ public class MainActivity extends Activity {
         root.requestApplyInsets();
         ui.getSettings().setDomStorageEnabled(true);
         ui.getSettings().setJavaScriptEnabled(true);
-        ui.getSettings().setDomStorageEnabled(true);
         ui.getSettings().setAllowFileAccess(false);
         ui.getSettings().setAllowContentAccess(false);
         ui.getSettings().setBlockNetworkLoads(true);
@@ -86,7 +109,28 @@ public class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) {return true;}
         });
         ui.addJavascriptInterface(new Bridge(), "Android");
+        Push.setUiListener(() -> runOnUiThread(() -> {
+            if (!isDestroyed() && ui != null) {
+                ui.evaluateJavascript("window.pushStatusChanged && window.pushStatusChanged()", null);
+            }
+        }));
         ui.loadUrl("file:///android_asset/index.html");
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleNotificationIntent(intent, true);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        Push.setForeground(true);
+    }
+
+    @Override protected void onPause() {
+        Push.setForeground(false);
+        super.onPause();
     }
 
     private void finishRequest(int id, Object result, String failure) {
@@ -98,8 +142,24 @@ public class MainActivity extends Activity {
     private int speechRequest;
     private Scrib scrib;
 
+    private void enablePush(int id, String distributor) {
+        pool.execute(() -> {
+            try { finishRequest(id, Push.enable(this, distributor), null); }
+            catch (Exception e) { finishRequest(id, null, e.getMessage() != null ? e.getMessage() : "Aktivierung fehlgeschlagen"); }
+        });
+    }
+
     @Override public void onRequestPermissionsResult(int code,String[] names,int[] grants) {
         super.onRequestPermissionsResult(code,names,grants);
+        if (code==12 && pushPermissionRequest!=0) {
+            int reqId = pushPermissionRequest;
+            String dist = pendingDistributor;
+            pushPermissionRequest = 0;
+            pendingDistributor = null;
+            if (grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED) enablePush(reqId, dist);
+            else finishRequest(reqId, null, "Benachrichtigungsberechtigung erforderlich.");
+            return;
+        }
         if (code!=11 || speechRequest==0) return;
         if (grants.length>0 && grants[0]==0) recordSpeech();
         else {
@@ -145,6 +205,55 @@ public class MainActivity extends Activity {
                         speechRequest=id;
                         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==0) recordSpeech();
                         else requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},11);
+                    } else if (msg.optBoolean("pushStatus")) {
+                        pool.execute(() -> {
+                            try { finishRequest(id, Push.status(MainActivity.this), null); }
+                            catch (Exception e) { finishRequest(id, null, e.getMessage()); }
+                        });
+                    } else if (msg.has("pushEnable")) {
+                        String distributor = msg.optString("pushEnable", "");
+                        if (Build.VERSION.SDK_INT >= 33 &&
+                            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                            pushPermissionRequest = id;
+                            pendingDistributor = distributor;
+                            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 12);
+                        } else {
+                            enablePush(id, distributor);
+                        }
+                    } else if (msg.optBoolean("pushDisable")) {
+                        pool.execute(() -> {
+                            try { finishRequest(id, Push.disable(MainActivity.this), null); }
+                            catch (Exception e) { finishRequest(id, null, e.getMessage()); }
+                        });
+                    } else if (msg.has("pushSync")) {
+                        JSONObject sync = msg.getJSONObject("pushSync");
+                        String activePid = sync.isNull("activeProject") ? null : sync.optString("activeProject", null);
+                        String activeCid = sync.isNull("activeChat") ? null : sync.optString("activeChat", null);
+                        JSONArray list = sync.optJSONArray("projects");
+                        Push.setActiveChat(MainActivity.this, activePid, activeCid);
+                        pool.execute(() -> {
+                            try {
+                                if (list != null) Push.syncProjects(MainActivity.this, list, false);
+                                Push.syncRegistration(MainActivity.this);
+                                finishRequest(id, null, null);
+                            } catch (Exception e) { finishRequest(id, null, null); }
+                        });
+                    } else if (msg.has("pushActive")) {
+                        JSONObject active = msg.getJSONObject("pushActive");
+                        String activePid = active.isNull("projectId") ? null : active.optString("projectId", null);
+                        String activeCid = active.isNull("chatId") ? null : active.optString("chatId", null);
+                        Push.setActiveChat(MainActivity.this, activePid, activeCid);
+                        finishRequest(id, null, null);
+                    } else if (msg.optBoolean("takePendingChat")) {
+                        JSONObject result = null;
+                        if (pendingProjectId != null) {
+                            result = new JSONObject()
+                                .put("projectId", pendingProjectId)
+                                .put("chatId", pendingChatId != null ? pendingChatId : "main");
+                            pendingProjectId = null;
+                            pendingChatId = null;
+                        }
+                        finishRequest(id, result, null);
                     } else if (msg.optBoolean("checkUpdate")) {
                         pool.execute(() -> {
                             try { finishRequest(id,Updates.check(),null); }
@@ -201,36 +310,14 @@ public class MainActivity extends Activity {
 
     private synchronized JSONObject credentials(JSONObject msg) throws Exception {
         String action=msg.getString("vault");
-        android.content.SharedPreferences prefs=getSharedPreferences("controller", MODE_PRIVATE);
         if ("forget".equals(action)) {
-            if (!prefs.edit().clear().commit()) throw new IOException("Löschen fehlgeschlagen");
+            try { Push.disable(this); } catch (Exception ignored) {}
+            Vault.forget(this);
             return null;
         }
-        boolean load="load".equals(action);
-        if (load && !prefs.contains("data")) return null;
-        String alias="controller";
-        KeyStore store=KeyStore.getInstance("AndroidKeyStore");
-        store.load(null);
-        if (!load && !store.containsAlias(alias)) {
-            KeyGenerator generator=KeyGenerator.getInstance("AES","AndroidKeyStore");
-            generator.init(new KeyGenParameterSpec.Builder(alias,
-                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
-            generator.generateKey();
-        }
-        Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
-        if (load) {
-            byte[] iv=Base64.decode(prefs.getString("iv",""),Base64.NO_WRAP);
-            cipher.init(Cipher.DECRYPT_MODE,store.getKey(alias,null),new GCMParameterSpec(128,iv));
-            byte[] data=Base64.decode(prefs.getString("data",""),Base64.NO_WRAP);
-            return new JSONObject(new String(cipher.doFinal(data),"UTF-8"));
-        }
-        cipher.init(Cipher.ENCRYPT_MODE,store.getKey(alias,null));
-        byte[] data=cipher.doFinal(msg.getJSONObject("data").toString().getBytes("UTF-8"));
-        if (!prefs.edit().putString("iv",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP))
-                .putString("data",Base64.encodeToString(data,Base64.NO_WRAP)).commit())
-            throw new IOException("Speichern fehlgeschlagen");
+        if ("load".equals(action)) return Vault.load(this);
+        Vault.save(this, msg.getJSONObject("data"));
+        Push.syncRegistration(this);
         return null;
     }
 
@@ -280,6 +367,8 @@ public class MainActivity extends Activity {
         });
     }
     @Override protected void onDestroy() {
+        Push.setUiListener(null);
+        Push.setForeground(false);
         prompts.shutdownNow();
         pool.shutdownNow();
         ui.destroy();

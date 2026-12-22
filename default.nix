@@ -17,6 +17,7 @@ let
     mkdir -p "$out"
     cp ${./agy_login.py} "$out/agy_login.py"
     cp ${./account.py} "$out/account.py"
+    cp ${./push.py} "$out/push.py"
     cp ${./usage.py} "$out/usage.py"
     cp ${./VERSION} "$out/VERSION"
     cp ${./api.py} "$out/api.py"

@@ -109,6 +109,13 @@ Beim Öffnen eines Projekts oder Reiters zeigt die App den Ladevorgang und die v
 
 Der Reiter **Verbrauch** zeigt zusätzlich pro Projekt die gemessenen Token und Einzelaufträge aus `GET /projects/{id}/usage`. Die Summen verwenden jeweils nur die abschließende ACP-Messung, ersatzweise die gleichwertige Quota-Angabe. Kontextfenster-Updates werden nicht summiert. Fehlende Messungen, etwa bei einem abgebrochenen Auftrag, bleiben als solche kenntlich. Reasoning und Cache sind zusätzliche Aufschlüsselungen. Aus Token kann kein verlässlicher Anteil am gemeinsamen ChatGPT-Abolimit berechnet werden. VM-Laufzeit und je VM aufgerundete Stunden basieren auf den erfassten Start- und Löschereignissen. Die Werte sind keine Rechnung. Für ältere VMs ohne erfasste Ereignisse gibt es keine rückwirkende Messung.
 
+### Benachrichtigungen
+
+Beide Apps benachrichtigen unter **Einstellungen → Benachrichtigungen**, sobald ein nicht archivierter Chat in den Bereich **Aufmerksamkeit** wechselt – also fertig und ungelesen ist oder auf eine Rückfrage bzw. Freigabe wartet. Ein Klick bzw. Tippen auf die Benachrichtigung öffnet direkt den jeweiligen Chat.
+
+- **Desktop**: Solange die Desktop-App läuft (auch minimiert oder im Hintergrund), zeigt sie native Systembenachrichtigungen. Ist genau der betroffene Chat im fokussierten Fenster bereits geöffnet, wird die Meldung unterdrückt.
+- **Android (UnifiedPush)**: Die App nutzt einen installierten UnifiedPush-Distributor (z. B. ntfy, NextPush oder Sunup) und registriert den HTTPS-Endpunkt über `POST /projects/push` auf dem Controller. Der Controller sendet an den Push-Server ausschließlich ein minimales Wake-up-Signal ohne Projekt- oder Chatnamen; die Android-App lädt die Details anschließend direkt vom Controller (mit generischem Fallback, falls der Controller gerade nicht erreichbar ist). Abgelaufene Endpunkte (HTTP 404/410) entfernt der Controller automatisch.
+
 ## Automatischer Stopp
 
 Der Controller prüft jede Minute auf Inaktivität. Standard sind 30 Minuten ab Abschluss des letzten Starts oder Chat-Turns. Änderungen im Arbeitsverzeichnis einschließlich neuer, geänderter oder gelöschter Dateien verlängern die Frist. Die Prüfung verwendet Dateimetadaten auf der VM. Laufende Chat-Turns sind geschützt. Lesezugriffe der Apps auf den Verlauf verlängern die Frist nicht. Eine ACP-Verbindung ohne Meldungen wird nach 30 Minuten abgebrochen.

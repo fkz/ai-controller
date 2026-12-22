@@ -11,6 +11,7 @@ import urllib.error
 import api
 import account
 import agy_login
+import push
 import usage
 import storage
 import worker
@@ -735,6 +736,104 @@ class Lifecycle(unittest.TestCase):
                 worker.remove(dict(id="a", instance="b", vm=1))
             self.assertEqual(cloud.call_count, 1)
             self.assertEqual(cloud.call_args.args[0], "GET")
+
+    def test_push_registration_and_delivery(self):
+        self.call("/push", token="bad", code=401)
+        self.assertEqual(self.call("/push"), {"count": 0})
+        self.assertEqual(self.call("/push?token=dev-1"), {"count": 0, "registered": False})
+        self.call("/push?token=../bad", code=400)
+        for bad in ("", "http://push.example/x", "https://user:pw@push.example/x", "https://push.example/x#f"):
+            self.call("/push", {"action": "register", "token": "dev-1", "endpoint": bad}, 400)
+        self.call("/push", {"action": "register", "token": "bad token", "endpoint": "https://push.example/x"}, 400)
+        self.call("/push", {"action": "test"}, 409)
+
+        self.assertEqual(
+            self.call("/push", {"action": "register", "token": "dev-1", "endpoint": "https://push.example/a"}),
+            {"ok": True, "registered": True},
+        )
+        self.assertEqual(self.call("/push?token=dev-1"), {"count": 1, "registered": True})
+        with patch.object(push, "post", return_value=200) as post:
+            self.assertEqual(self.call("/push", {"action": "test", "token": "dev-1"}), {"ok": True, "sent": 1})
+            endpoint, payload, ua = post.call_args.args
+            self.assertEqual(endpoint, "https://push.example/a")
+            self.assertEqual(payload["event"], "test")
+            self.assertEqual(ua, "AI-Controller/" + api.VERSION)
+
+        gone = urllib.error.HTTPError("https://push.example/a", 410, "Gone", {}, None)
+        with patch.object(push, "post", side_effect=gone):
+            self.call("/push", {"action": "test", "token": "dev-1"}, 502)
+        self.assertEqual(self.call("/push?token=dev-1"), {"count": 0, "registered": False})
+
+        self.call("/push", {"action": "register", "token": "dev-1", "endpoint": "https://push.example/b"})
+        self.call("/push", {"action": "unregister", "token": "dev-1"})
+        self.assertEqual(self.call("/push"), {"count": 0})
+
+    def test_push_triggers_on_attention_events(self):
+        self.call("/push", {"action": "register", "token": "dev-1", "endpoint": "https://push.example/up"})
+        p = self.call("", {"name": "GeheimesProjekt", "auth": "api-key"}, 201)
+        pid = p["id"]
+
+        events = []
+        done = threading.Event()
+        snapshots = []
+
+        def fake_post(endpoint, payload, ua):
+            events.append(payload)
+            snapshots.append(self.call("")[0])
+            done.set()
+            return 200
+
+        with patch.object(push, "post", side_effect=fake_post), \
+                patch.object(api, "start"), \
+                patch.object(worker, "secret", return_value="key"), \
+                patch.object(worker, "connect", return_value=adapter("s1", "ok")):
+            self.call("/" + pid + "/chat", {"prompt": "Geheimer Prompt"})
+            self.assertTrue(done.wait(5))
+
+        self.assertEqual([e["event"] for e in events], ["completed"])
+        self.assertNotIn("GeheimesProjekt", json.dumps(events))
+        self.assertNotIn("Geheimer Prompt", json.dumps(events))
+        self.assertIsNone(snapshots[0]["chats"][0]["progress"])
+        self.assertGreater(snapshots[0]["chats"][0]["completedAt"], 0)
+
+        # Archived chats do not enter Aufmerksamkeit and must not push.
+        events.clear()
+        done.clear()
+        self.call("/" + pid + "/archive", {"chatId": "main", "archived": True})
+        with patch.object(push, "post", side_effect=fake_post), \
+                patch.object(api, "start"), \
+                patch.object(worker, "secret", return_value="key"), \
+                patch.object(worker, "connect", return_value=adapter("s1", "ok")):
+            self.call("/" + pid + "/chat", {"prompt": "archived"})
+            self.assertFalse(done.wait(0.2))
+        self.assertEqual(events, [])
+
+        # Interactive question and Antigravity permission trigger question/permission pushes.
+        self.call("/" + pid + "/archive", {"chatId": "main", "archived": False})
+        for kind, expected_event in ((False, "question"), (True, "permission")):
+            events.clear()
+            done.clear()
+            snapshots.clear()
+            with api.admission:
+                api.active[(pid, "main")] = dict(step="working", started=1.0)
+            try:
+                form = dict(
+                    id="q-" + expected_event,
+                    chatId="main",
+                    permission=kind,
+                    fields={"a": {"type": "string", "title": "Frage", "_meta": {"codex": {"isSecret": False}}}},
+                )
+                with patch.object(push, "post", side_effect=fake_post):
+                    t = threading.Thread(target=api.wait_for_answer, args=(pid, "main", form, 5))
+                    t.start()
+                    self.assertTrue(done.wait(5))
+                    self.assertEqual(events[0]["event"], expected_event)
+                    self.assertEqual(snapshots[0]["chats"][0]["progress"]["question"]["id"], form["id"])
+                    self.call("/" + pid + "/answer", {"id": form["id"], "chatId": "main", "action": "cancel"})
+                    t.join(5)
+            finally:
+                with api.admission:
+                    api.active.pop((pid, "main"), None)
 
 
 class WorkerSandbox(unittest.TestCase):

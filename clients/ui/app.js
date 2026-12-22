@@ -61,7 +61,7 @@ function renderModels(p,busy){
   level.disabled=busy||!levels.length
 }
 let account={state:'disconnected'}
-let seq = 0, config, projects = [], current, files = false, usage=false, lastView = '', error = ''
+let seq = 0, config, projects = [], current, files = false, usage=false, lastView = '', error = '', notifier = null
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
 const slowLimit=1000, runningRequests=new Set()
 let timings=[]
@@ -101,7 +101,7 @@ function transport(input) {
 }
 async function request(path='',body=null,download='',credentials=config) {
   const route=path.split('?')[0].split('/').filter(Boolean)
-  const operation=(body?'POST ':'GET ')+({history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',account:'Kontostatus',models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download'}[route.at(-1)]||'Projekte')
+  const operation=(body?'POST ':'GET ')+({history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',account:'Kontostatus',models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen'}[route.at(-1)]||'Projekte')
   const entry={operation,time:Date.now(),started:performance.now()}
   if(!download)runningRequests.add(entry)
   let result='OK'
@@ -226,6 +226,7 @@ function select(id,cid) {
   usage=false
   resetView()
   $('login').hidden=true
+  if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(id,id?chatId():null,Boolean(id))
   render()
   refresh()
 }
@@ -815,7 +816,11 @@ async function refreshList(){
   listRequest=task
   try{
     const list=await request()
-    if(config===origin&&listRequest===task){projects=list;render()}
+    if(config===origin&&listRequest===task){
+      projects=list
+      if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!usage),actions})
+      render()
+    }
   }catch(e){if(config===origin){error=e.message;render()}}
   finally{if(listRequest===task)listRequest=null}
 }
@@ -1038,6 +1043,7 @@ $('verify').onclick=()=>transport({login:true})
 function selectTab(tab){
   if(tab===tabName())return
   usage=tab==='usage';files=tab==='files'
+  if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(current,current?chatId():null,Boolean(current&&!files&&!usage))
   resetView();render();refreshView()
   if(usage)loadLimits(false)
 }
@@ -1059,7 +1065,7 @@ function selectSettings(section){
   $('settingsTabs').hidden=!wideSettings.matches&&!!section
   $('settingsBack').hidden=wideSettings.matches||!section
   $('settingsDetail').hidden=!section
-  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['diagnosticsTab','diagnostics'],['versionsTab','versions']]){
+  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['versionsTab','versions']]){
     const active=panel===section
     $(tab).setAttribute('aria-pressed',String(active))
     $(panel).hidden=!active
@@ -1115,6 +1121,7 @@ $('googleAccount').onclick=()=>{
 }
 $('googleForm').onsubmit=e=>{e.preventDefault();googleAccount('confirm')}
 $('accountTab').onclick=()=>{selectSettings('accountSettings');googleAccount()}
+$('notificationsTab').onclick=()=>{selectSettings('notificationsSettings');if(typeof notifier!=='undefined'&&notifier)notifier.refreshSettings()}
 $('diagnosticsTab').onclick=()=>selectSettings('diagnostics')
 $('cancel').onclick=()=>$('connection').close()
 let saved
@@ -1126,6 +1133,7 @@ function updateTokenField(){
 $('address').oninput=updateTokenField
 $('forget').onclick=async()=>{
   try{
+    if(typeof notifier!=='undefined'&&notifier)notifier.reset()
     await transport({vault:'forget'})
     location.reload()
   }catch(e){$('problem').textContent=e.message}
@@ -1175,6 +1183,7 @@ async function connect(credentials){
     catalog={}
     models=[]
     select()
+    if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{seed:true,current,chatId:current?chatId():null,viewingChat:false,actions})
   }catch(e){$('problem').textContent=e.message}
   finally{$('join').disabled=$('forget').disabled=false;$('join').textContent='Verbinden →'}
 }
@@ -1296,6 +1305,30 @@ function poll(){
   setTimeout(poll,actions.size||projects.some(p=>p.busy)?850:2500)
 }
 setTimeout(poll,2500)
+
+notifier=typeof createNotifier==='function'?createNotifier({
+  $,transport,request,
+  isDesktop:Boolean(window.desktop),
+  isAndroid:Boolean(window.Android),
+  storage:localStorage,
+  getConfig:()=>config,
+  onOpenChat:(pid,cid)=>{
+    if($('connection').open&&config)$('connection').close()
+    select(pid,cid)
+  }
+}):null
+notifier?.bindSettings()
+window.openChat=(pid,cid)=>{
+  notifier?.requestOpenChat(pid,cid,projects)
+  if(config&&!projects.some(p=>p.id===pid))refreshList()
+}
+window.pushStatusChanged=()=>{
+  if($('connection').open&&!$('notificationsSettings').hidden)notifier?.refreshSettings()
+}
+window.desktop?.onOpenChat?.(target=>window.openChat(target?.projectId,target?.chatId))
+window.addEventListener('focus',()=>{
+  if(current&&!files&&!usage)notifier?.activeChanged(current,chatId(),true)
+})
 
 $('feed').addEventListener('click',async event=>{
   const link=event.target.closest('article a')

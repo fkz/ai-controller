@@ -166,8 +166,11 @@ article .worker-file{font: .92em/1.5 monospace;background:#eef1f4;border-radius:
 #replyStatus button{flex:1;padding:8px;font-size:14px}
 
 #chatSearch{width:100%;margin:0;min-width:0;font-size:14px}
-#archiveFilter{display:flex;align-items:center;gap:6px;margin:0;font-size:14px;cursor:pointer}
-#showArchived{margin:0;width:auto}
+#archiveFilter,.toggle{display:flex;align-items:center;gap:6px;margin:0;font-size:14px;cursor:pointer}
+#showArchived,.toggle input{margin:0;width:auto}
+#pushStatus,#desktopNotifyStatus{font-weight:600;color:var(--accent);margin-bottom:8px}
+#pushProblem{color:#b91c1c}
+.notify-actions{display:flex;flex-wrap:wrap;gap:8px}
 #replyStatus button{min-width:0;overflow-wrap:anywhere}
 #chatActions{display:contents}
 #chatActions svg{width:19px;height:19px;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
