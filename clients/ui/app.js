@@ -527,6 +527,7 @@ function render(){
   $('waiting').textContent=(progress?.queued||[]).map((text,i)=>(i+1)+'. '+text).join('\n')
   $('send').hidden=!$('turnActions').hidden
   updateTurnActions()
+  window.updateSpeechActions?.()
   $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   renderModels({...p,...(chatId()==='main'?{}:chat)},busy)
@@ -1085,7 +1086,7 @@ for(const method of ['steer','queue','interrupt']){
 }
 $('composer').onsubmit=async e=>{
   e.preventDefault()
-  if(window.cancelDictation && !$('speechBar').hidden)return $('sendSpeech').click()
+  if(window.cancelDictation && !$('speechBar').hidden)return $($('turnActions').hidden?'sendSpeech':'queueSpeech').click()
   const prompt=$('prompt').value.trim()
   if(prompt&&!$('turnActions').hidden)return $('queue').click()
   if(prompt&&!$('send').disabled){
@@ -1140,15 +1141,33 @@ $('feed').addEventListener('click',async event=>{
 
 if(window.Android || window.desktop){
   const mic=$('dictate'), field=$('prompt'), bar=$('speechBar'), status=$('speechStatus')
-  const stop=$('stopSpeech'), send=$('sendSpeech')
+  const stop=$('stopSpeech'), send=$('sendSpeech'), steer=$('steerSpeech'), queue=$('queueSpeech')
+  const controls=[stop,send,steer,queue]
   let active
   mic.hidden=false
   if(window.desktop)mic.title='Diktat · Audio wird nach Stopp oder Senden über den Controller an OpenAI übertragen'
+  function syncActions(){
+    const running=!$('turnActions').hidden
+    bar.hidden=stop.hidden=!active
+    send.hidden=!active || running
+    steer.hidden=queue.hidden=!active || !running
+  }
+  window.updateSpeechActions=syncActions
+  function setDisabled(disabled){
+    for(const button of controls)button.disabled=disabled
+  }
+  function statusLabel(action,desktop){
+    const prefix=desktop?'OpenAI transkribiert':'Transkribiere'
+    if(action==='steer')return prefix+(desktop?' und lenkt um …':' und lenke um …')
+    if(action==='queue')return prefix+(desktop?' und reiht ein …':' und reihe ein …')
+    if(action==='send')return prefix+(desktop?' und sendet …':' und sende …')
+    return prefix+' …'
+  }
   function reset(){
     clearInterval(active.timer)
     active=null
     field.readOnly=false
-    bar.hidden=stop.hidden=send.hidden=true
+    syncActions()
     $('composer').classList.remove('recording')
   }
   function insert(d,words){
@@ -1167,7 +1186,7 @@ if(window.Android || window.desktop){
     if(d.key!==draftKey())return window.cancelDictation()
     if(mode==='text')return insert(d,text.trim())
     d.ready=true
-    stop.disabled=send.disabled=false
+    setDisabled(false)
     const started=Date.now()
     const tick=()=>{
       const seconds=Math.floor((Date.now()-started)/1000)
@@ -1184,34 +1203,36 @@ if(window.Android || window.desktop){
     if(d.desktop)return d.desktop.stop(true)
     transport({stopSpeech:d.id,cancel:true}).catch(()=>{})
   }
-  stop.onclick=send.onclick=event=>{
+  stop.onclick=send.onclick=steer.onclick=queue.onclick=event=>{
     const d=active
     if(!d?.ready || d.stopping)return
     d.stopping=true
-    d.send=event.currentTarget===send
+    const button=event.currentTarget
+    d.action=button===steer?'steer':button===queue?'queue':button===send?'send':null
     clearInterval(d.timer)
-    stop.disabled=send.disabled=true
-    status.textContent=d.send?'Transkribiere und sende …':'Transkribiere …'
+    setDisabled(true)
+    status.textContent=statusLabel(d.action,false)
     if(d.desktop)return d.desktop.stop()
     transport({stopSpeech:d.id}).catch(e=>{ $('speechError').textContent=e.message })
   }
   mic.onclick=async()=>{
     if(active)return
     const d=active={key:draftKey(),before:field.value,preview:field.value,start:field.selectionStart,end:field.selectionEnd}
-    field.readOnly=stop.disabled=send.disabled=true
-    bar.hidden=stop.hidden=send.hidden=false
+    field.readOnly=true
+    setDisabled(true)
+    syncActions()
     $('composer').classList.add('recording')
     $('speechError').textContent=''
     status.textContent=window.desktop?'Mikrofon startet …':'Scrib startet …'
-    let submit=false
+    let action=null
     try{
       if(window.desktop){
         d.id=Symbol()
         d.desktop=desktopDictation(()=>window.speechProgress(d.id,'file',''),audio=>{
           if(active!==d || d.key!==draftKey())throw Error('Diktat abgebrochen.')
           clearInterval(d.timer)
-          stop.disabled=send.disabled=true
-          status.textContent=d.send?'OpenAI transkribiert und sendet …':'OpenAI transkribiert …'
+          setDisabled(true)
+          status.textContent=statusLabel(d.action,true)
           return request('/transcribe',{audio})
         })
       }
@@ -1220,15 +1241,18 @@ if(window.Android || window.desktop){
       const words=(await result)?.trim()
       if(active!==d)return
       if(!words && d.key===draftKey() && field.value===d.preview)field.value=d.before
-      submit=insert(d,words) && d.send
+      if(insert(d,words))action=d.action
     }catch(error){
       if(active===d)$('speechError').textContent=error.message
     }finally{
       if(active===d)reset()
     }
-    if(submit){
-      if($('send').disabled && $('turnActions').hidden)$('speechError').textContent='Senden gerade nicht möglich. Der Text bleibt im Entwurf.'
-      else $('composer').requestSubmit()
+    if(action){
+      const running=!$('turnActions').hidden
+      if(action==='steer' && running)$('steer').click()
+      else if(action==='queue' && running)$('queue').click()
+      else if(!$('send').disabled || running)$('composer').requestSubmit()
+      else $('speechError').textContent='Senden gerade nicht möglich. Der Text bleibt im Entwurf.'
     }
   }
 }
