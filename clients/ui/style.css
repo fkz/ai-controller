@@ -181,3 +181,6 @@ header #chatActions button,header #editChat{padding:0;width:36px;height:36px;fle
 }
 aside{overflow:auto}
 nav{min-height:110px}
+.tool-actions{display:flex;flex-wrap:wrap;column-gap:16px}
+.tool-actions details{min-width:0}
+.tool-actions details[open]{flex-basis:100%}

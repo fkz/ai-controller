@@ -65,3 +65,18 @@ test('terminal chunks survive completion and replace the terminal reference',()=
   add({status:'completed',rawOutput:'fallback'})
   assert.equal(render()[1].children[1].text,'fallback')
 })
+
+test('Guardian Review shares the answer row and keeps its own open state',()=>{
+  const rows=[
+    {sessionUpdate:'tool_call',toolCallId:'a',title:'echo hallo',status:'completed'},
+    {sessionUpdate:'tool_call',toolCallId:'b',title:'Guardian Review',rawInput:'echo hallo'},
+    {sessionUpdate:'tool_call_update',toolCallId:'b',rawOutput:'allowed'}
+  ].map((event,seq)=>({event,seq}))
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[{dataset:{key:'review1'}}]})
+  assert.equal(nodes.length,1)
+  const [answer,review]=nodes[0].children[1].children
+  assert.equal(answer.children[0].text,'Antwort')
+  assert.equal(answer.open,false)
+  assert.equal(review.open,true)
+  assert.match(review.children[1].text,/echo hallo\nallowed/)
+})

@@ -613,7 +613,14 @@ function historyNodes(data,feed){
     const output=event._meta?.terminal_output_delta??event._meta?.terminal_output
     if(typeof output?.data==='string')call.terminal+=output.data
   }
-  let start,first,answer,chunk
+  function isReview(call){
+    return /^guardian[ _-]+review\b/i.test(call.info.title||call.info.kind||'')
+  }
+  function toolOutput({info,terminal}){
+    return info.content?.map(item=>item.type==='terminal'?terminal:item.content?.text??toolText(item))
+      .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
+  }
+  let start,first,answer,chunk,previousTool
   function flush(){
     if(!chunk)return
     message(chunk.text,'agent',chunk.time)
@@ -646,10 +653,16 @@ function historyNodes(data,feed){
     }else if(['tool_call','tool_call_update'].includes(e.sessionUpdate)){
       flush()
       const node=el('div','','tool')
-      const call={info:{},node,seq,terminal:''}
+      const call={info:{},node,seq,terminal:'',reviews:[]}
       mergeTool(call,e)
       calls.set(e.toolCallId,call)
+      const previous=previousTool
+      if(previous&&previous.node===nodes.at(-1)&&!isReview(previous)&&isReview(call)){
+        previous.reviews.push(call)
+        continue
+      }
       tools.push(call)
+      previousTool=call
       nodes.push(node)
     }else if(e.permissionGranted||e.permission){
       flush()
@@ -658,6 +671,7 @@ function historyNodes(data,feed){
         allow_always:'Dauerfreigabe an Antigravity gesendet',cancelled:'Berechtigungsanfrage abgelehnt'}
       nodes.push(el('div',label[scope]||'Freigabe gesendet','tool'))
     }else if(e.stopReason){
+      previousTool=null
       flush()
       if(e.stopReason!=='end_turn')nodes.push(el('div',e.stopReason,'tool'))
       else if(start!=null&&answer===nodes.length-1){
@@ -672,22 +686,34 @@ function historyNodes(data,feed){
     }
   }
   flush()
-  for(const {info,node,seq,terminal} of tools){
-    const title=info.title||info.kind||'Werkzeug'
-    const input=toolText(info.rawInput)
-    const preview=title.replace(/\s+/g,' ').slice(0,90)
-    if(input||preview!==title){
-      const request=fold('in'+seq,preview+(preview!==title?' …':''),'')
-      request.append(el('pre',[title,input].filter(Boolean).join('\n')))
-      node.append(request)
-    }else node.append(el('div','› '+title))
-    const output=info.content?.map(item=>item.type==='terminal'?terminal:item.content?.text??toolText(item))
-      .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
-    if(output||['completed','failed'].includes(info.status)){
-      const result=fold('out'+seq,info.status==='failed'?'Fehler':'Antwort','')
-      result.append(el('pre',output||'Keine Ausgabe'))
-      node.append(result)
+  for(const call of tools){
+    const {info,node,seq,reviews}=call
+    const actions=reviews.length?el('div','','tool-actions'):node
+    if(isReview(call))reviews.unshift(call)
+    else {
+      const title=info.title||info.kind||'Werkzeug'
+      const input=toolText(info.rawInput)
+      const preview=title.replace(/\s+/g,' ').slice(0,90)
+      if(input||preview!==title){
+        const request=fold('in'+seq,preview+(preview!==title?' …':''),'')
+        request.append(el('pre',[title,input].filter(Boolean).join('\n')))
+        node.append(request)
+      }else node.append(el('div','› '+title))
+      const output=toolOutput(call)
+      if(output||['completed','failed'].includes(info.status)){
+        const result=fold('out'+seq,info.status==='failed'?'Fehler':'Antwort','')
+        result.append(el('pre',output||'Keine Ausgabe'))
+        actions.append(result)
+      }
     }
+    for(const review of reviews){
+      const {title,rawInput,status}=review.info
+      const box=fold('review'+review.seq,status==='failed'?'Guardian Review (Fehler)':'Guardian Review','')
+      const details=[title,toolText(rawInput),toolOutput(review)||status].filter(Boolean)
+      box.append(el('pre',details.join('\n')))
+      actions.append(box)
+    }
+    if(actions!==node)node.append(actions)
   }
   return nodes
 }
