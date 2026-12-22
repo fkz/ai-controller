@@ -6,7 +6,14 @@ $('permissionMode').onchange=()=>{
   modeChoices.set(draftKey(),$('permissionMode').value)
   render()
 }
-let models=[], catalog={}
+let models=[], catalog={}, agyCatalogs={}
+const agyModelRequests=new Map(), agyModelFetchedAt=new Map()
+const AGY_MODEL_RETRY_MS=30000
+function resetAntigravityModels(){
+  agyCatalogs={}
+  agyModelRequests.clear()
+  agyModelFetchedAt.clear()
+}
 const steps={
   sending:'Nachricht wird gesendet',auth:'Anmeldung wird geprüft',restore:'Sicherung wird geladen',
   start:'VM startet',setup:'Arbeitsumgebung wird eingerichtet',connect:'Agent verbindet sich',
@@ -29,6 +36,41 @@ async function loadModels(){
     if(config===origin){catalog=options;models=list;render()}
   }catch{ /* The next session also returns the worker's model list. */ }
 }
+async function loadAntigravityModels(auth,force=false){
+  if(!config||(auth!=='google'&&auth!=='gemini-api-key'))return
+  if(!force){
+    if(agyModelRequests.has(auth))return
+    const existing=agyCatalogs[auth]
+    if(existing&&Object.keys(existing).length)return
+    const last=agyModelFetchedAt.get(auth)
+    if(last&&Date.now()-last<AGY_MODEL_RETRY_MS)return
+  }
+  const origin=config, task={}
+  agyModelRequests.set(auth,task)
+  try{
+    const path='/model-options?auth='+encodeURIComponent(auth)+(force?'&refresh=1':'')
+    const options=await request(path)
+    if(config===origin&&options&&typeof options==='object'&&!Array.isArray(options)){
+      agyCatalogs[auth]=options
+      agyModelFetchedAt.set(auth,Date.now())
+    }
+  }catch{
+    if(config===origin)agyModelFetchedAt.set(auth,Date.now())
+  }finally{
+    if(agyModelRequests.get(auth)===task)agyModelRequests.delete(auth)
+    if(config===origin)render()
+  }
+}
+function syncAntigravityModels(list=projects){
+  const seen=new Set()
+  for(const p of list||[]){
+    if(p?.auth==='google'||p?.auth==='gemini-api-key')seen.add(p.auth)
+    for(const c of p?.chats||[]){
+      if(c?.auth==='google'||c?.auth==='gemini-api-key')seen.add(c.auth)
+    }
+  }
+  for(const auth of seen)loadAntigravityModels(auth)
+}
 $('model').onchange=()=>{
   choices.set(draftKey(),{model:$('model').value,effort:''})
   renderModels({...project(),...selectedChat()},false)
@@ -36,18 +78,22 @@ $('model').onchange=()=>{
 $('effort').onchange=()=>choices.set(draftKey(),{model:$('model').value,effort:$('effort').value})
 const effortNames={none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch',extra:'Extra',max:'Maximal'}
 function renderModels(p,busy){
-  const available=p.models?.length?p.models:p.agent==='antigravity'?[]:models
+  const isAgy=p.agent==='antigravity'
+  const agyCatalog=isAgy?(agyCatalogs[p.auth]||{}):null
+  const available=p.models?.length?p.models:isAgy?Object.keys(agyCatalog):models
+  const loading=isAgy&&!available.length&&agyModelRequests.has(p.auth)
   const menu=$('model')
-  const signature=JSON.stringify(available)
+  const signature=JSON.stringify([loading,available])
   if(menu.dataset.list!==signature){
     menu.dataset.list=signature
-    menu.replaceChildren(new Option('Standard',''),...available.map(m=>new Option(m,m)))
+    menu.replaceChildren(new Option(loading?'Modelle werden geladen …':'Standard',''),...available.map(m=>new Option(m,m)))
   }
   const value=choices.get(draftKey())?.model??p.model
   menu.value=available.includes(value)?value:''
   menu.disabled=busy||!available.length
   const level=$('effort')
-  const levels=p.efforts?.[menu.value]??(p.agent==='antigravity'?[]:catalog[menu.value]??[])
+  const fallbackLevels=isAgy?(agyCatalog[menu.value]??[]):(catalog[menu.value]??[])
+  const levels=p.efforts?.[menu.value]?.length?p.efforts[menu.value]:fallbackLevels
   const active=menu.value===p.model?p.sessionEffort:null
   const label=active?'Denken: Sitzung ('+(effortNames[active]||active)+')':'Denken: Sitzung'
   const key=JSON.stringify([menu.value,levels,label])
@@ -683,7 +729,8 @@ function render(){
   window.updateSpeechActions?.()
   $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
-  renderModels({...p,...(chatId()==='main'?{}:chat)},busy)
+  if(auth==='google'||auth==='gemini-api-key')loadAntigravityModels(auth)
+  renderModels({...p,...(chat||{})},busy)
   $('progress').hidden=!(progress||task?.prompt)
   $('step').textContent=progress?.question?'Rückfrage offen':steps[progress?.step]||steps.sending
   tick()
@@ -1001,6 +1048,7 @@ async function refreshList(){
     if(config===origin&&listRequest===task){
       projects=list
       if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!usage),actions})
+      syncAntigravityModels(projects)
       render()
     }
   }catch{}
@@ -1997,6 +2045,8 @@ async function googleAccount(action){
     if(origin!==config)return
     googleState=info.state
     googleUrl=info.url||''
+    if(googleState==='connected')loadAntigravityModels('google',action==='confirm')
+    else if(googleState==='disconnected'){delete agyCatalogs.google;agyModelFetchedAt.delete('google');render()}
     $('googleForm').hidden=googleState!=='pending'
     $('googleStatus').textContent={connected:'Angemeldet',pending:'Anmeldung läuft …',disconnected:'Nicht angemeldet'}[googleState]
     $('googleAccount').textContent={connected:'Google abmelden',pending:'Anmeldung abbrechen',disconnected:'Google anmelden'}[googleState]
@@ -2082,7 +2132,9 @@ async function connect(credentials){
     choices.clear();modeChoices.clear()
     catalog={}
     models=[]
+    if(typeof resetAntigravityModels==='function')resetAntigravityModels()
     select()
+    if(typeof syncAntigravityModels==='function')syncAntigravityModels(projects)
     if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{seed:true,current,chatId:current?chatId():null,viewingChat:false,actions})
     if(typeof checkSharedImages==='function')checkSharedImages()
   }catch(e){$('problem').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Verbinden',error:e,url:credentials?.url})}

@@ -1173,6 +1173,225 @@ class LimitsTests(unittest.TestCase):
             self.call("/limits")
             self.assertEqual(agy_run.call_count, 2)
 
+    def test_agy_login_models_acp(self):
+        with self.assertRaises(account.LoginRequired):
+            agy_login.models("google")
+
+        legacy, unified, marker = agy_login.credentials()
+        unified.parent.mkdir(parents=True)
+        unified.write_bytes(b"unified-secret")
+        marker.touch()
+
+        captured = {}
+
+        def fake_popen(cmd, cwd, env, **kwargs):
+            captured["cmd"] = cmd
+            captured["home"] = env["HOME"]
+            captured["has_unified"] = (
+                Path(env["HOME"]) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified"
+            ).read_bytes()
+            captured["has_marker"] = (
+                Path(env["HOME"]) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified-session"
+            ).is_file()
+            proc = Mock()
+            proc.stdin = io.StringIO()
+            proc.stdin.close = lambda: None
+            proc.wait = lambda timeout=None: 0
+            proc.stdout = io.StringIO(
+                "".join(
+                    json.dumps(msg) + "\n"
+                    for msg in [
+                        {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                        {"jsonrpc": "2.0", "method": "session/update", "params": {}},
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "result": {
+                                "sessionId": "s1",
+                                "configOptions": [
+                                    {
+                                        "id": "model",
+                                        "currentValue": "gemini-4-hydrogen",
+                                        "options": [
+                                            {"value": "gemini-4-hydrogen"},
+                                            {"value": "gemini-4-neon"},
+                                            {"value": "broken-model"},
+                                        ],
+                                    },
+                                    {
+                                        "id": "thought_level",
+                                        "currentValue": "low",
+                                        "options": [{"value": "low"}, {"value": "medium"}],
+                                    },
+                                ],
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "result": {
+                                "configOptions": [
+                                    {
+                                        "id": "thought_level",
+                                        "currentValue": "high",
+                                        "options": [
+                                            {"value": "low"},
+                                            {"value": "high"},
+                                            {"value": "xhigh"},
+                                        ],
+                                    }
+                                ]
+                            },
+                        },
+                        {"jsonrpc": "2.0", "id": 5, "error": {"code": -32001, "message": "unavailable"}},
+                    ]
+                )
+            )
+            captured["proc"] = proc
+            return proc
+
+        with patch.object(agy_login.subprocess, "Popen", side_effect=fake_popen):
+            catalog = agy_login.models("google")
+
+        self.assertEqual(
+            catalog,
+            {
+                "gemini-4-hydrogen": ["low", "medium"],
+                "gemini-4-neon": ["low", "high", "xhigh"],
+                "broken-model": [],
+            },
+        )
+        self.assertEqual(captured["cmd"], ["agy", "acp", "--disable-telemetry"])
+        self.assertEqual(captured["has_unified"], b"unified-secret")
+        self.assertTrue(captured["has_marker"])
+        self.assertNotEqual(captured["home"], str(agy_login.home()))
+        self.assertFalse(Path(captured["home"]).exists())
+        sent = [json.loads(line) for line in captured["proc"].stdin.getvalue().splitlines()]
+        self.assertEqual([m["method"] for m in sent], [
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/set_config_option",
+        ])
+
+        # Verify gemini-api-key authenticates via GEMINI_API_KEY and authenticate RPC.
+        api_captured = {}
+
+        def fake_api_popen(cmd, cwd, env, **kwargs):
+            api_captured["gemini_key"] = env.get("GEMINI_API_KEY")
+            proc = Mock()
+            proc.stdin = io.StringIO()
+            proc.stdin.close = lambda: None
+            proc.wait = lambda timeout=None: 0
+            proc.stdout = io.StringIO(
+                "".join(
+                    json.dumps(msg) + "\n"
+                    for msg in [
+                        {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                        {"jsonrpc": "2.0", "id": 2, "result": {}},
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "result": {
+                                "sessionId": "s2",
+                                "configOptions": [
+                                    {
+                                        "id": "model",
+                                        "currentValue": "gemini-4-carbon",
+                                        "options": [{"value": "gemini-4-carbon"}],
+                                    },
+                                    {
+                                        "id": "thought_level",
+                                        "currentValue": "medium",
+                                        "options": [{"value": "low"}, {"value": "medium"}],
+                                    },
+                                ],
+                            },
+                        },
+                    ]
+                )
+            )
+            api_captured["proc"] = proc
+            return proc
+
+        with patch.object(worker, "secret", return_value="gem-secret"), patch.object(
+            agy_login.subprocess, "Popen", side_effect=fake_api_popen
+        ):
+            self.assertEqual(
+                agy_login.models("gemini-api-key"),
+                {"gemini-4-carbon": ["low", "medium"]},
+            )
+        self.assertEqual(api_captured["gemini_key"], "gem-secret")
+        api_sent = [json.loads(line) for line in api_captured["proc"].stdin.getvalue().splitlines()]
+        self.assertEqual([m["method"] for m in api_sent], ["initialize", "authenticate", "session/new"])
+        self.assertEqual(api_sent[1]["params"], {"methodId": "gemini-api-key"})
+
+    def test_antigravity_model_options_and_new_chat_catalog(self):
+        self.call("/model-options?auth=bogus", code=400)
+        self.call("/models?auth=bogus", code=400)
+        # Disconnected Google account returns empty catalog without spawning agy.
+        with patch.object(agy_login, "models") as discover:
+            self.assertEqual(self.call("/model-options?auth=google"), {})
+            discover.assert_not_called()
+
+        token_file = agy_login.credentials()[0]
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text("oauth")
+
+        live_catalog = {
+            "gemini-4-neon": ["low", "high", "xhigh"],
+            "gemini-4-hydrogen": ["low", "medium"],
+        }
+        with patch.object(agy_login, "models", return_value=live_catalog) as discover:
+            self.assertEqual(self.call("/model-options?auth=google"), live_catalog)
+            self.assertEqual(self.call("/models?auth=google"), ["gemini-4-neon", "gemini-4-hydrogen"])
+            self.assertEqual(discover.call_count, 1)
+            self.call("/model-options?auth=google&refresh=1")
+            self.assertEqual(discover.call_count, 2)
+
+        # New Antigravity project and new Antigravity chat immediately inherit cached models/efforts.
+        proj = self.call("", {"name": "agy-proj", "auth": "google"}, 201)
+        self.assertEqual(proj["models"], ["gemini-4-neon", "gemini-4-hydrogen"])
+        self.assertEqual(proj["efforts"], live_catalog)
+        new_chat = self.call(f"/{proj['id']}/chats", {"auth": "google"}, 201)
+        self.assertEqual(new_chat["models"], ["gemini-4-neon", "gemini-4-hydrogen"])
+        self.assertEqual(new_chat["efforts"], live_catalog)
+
+        # Codex chats do not inherit Antigravity models.
+        codex_chat = self.call(f"/{proj['id']}/chats", {"auth": "chatgpt"}, 201)
+        self.assertEqual(codex_chat["models"], [])
+        self.assertEqual(codex_chat["efforts"], {})
+
+        # Logging out Google invalidates the Antigravity model cache.
+        self.call("/google", {"action": "logout"})
+        self.assertEqual(self.call("/model-options?auth=google"), {})
+
+        # Observed models from an earlier Antigravity chat serve as fallback if live discovery fails.
+        proc = adapter("test", "done")
+        rows = list(map(json.loads, proc.stdout))
+        rows[3]["result"]["configOptions"] = [
+            dict(
+                id="model",
+                currentValue="gemini-4-neon",
+                options=[dict(value="gemini-4-neon"), dict(value="gemini-4-carbon")],
+            ),
+            dict(id="thought_level", currentValue="high", options=[dict(value="low"), dict(value="high")]),
+        ]
+        proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
+        with patch.object(api, "start"), patch.object(agy_login, "access", return_value="token"), patch.object(
+            worker, "connect", return_value=proc
+        ):
+            self.call(f"/{proj['id']}/chat", dict(prompt="hi"))
+
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        token_file.write_text("oauth")
+        with patch.object(agy_login, "models", side_effect=RuntimeError("secret-token boom")):
+            fallback = self.call("/model-options?auth=google")
+        self.assertEqual(fallback, {"gemini-4-neon": ["low", "high"], "gemini-4-carbon": []})
+        later_chat = self.call(f"/{proj['id']}/chats", {"auth": "google"}, 201)
+        self.assertEqual(later_chat["models"], ["gemini-4-neon", "gemini-4-carbon"])
+        self.assertEqual(later_chat["efforts"], {"gemini-4-neon": ["low", "high"]})
+
 
 class ImageTests(unittest.TestCase):
     PNG = (

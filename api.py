@@ -51,11 +51,113 @@ turn = threading.local()
 LIMITS_TTL = 60
 limits_lock = threading.Lock()
 limits_cache = None
+MODEL_OPTIONS_TTL = 300
+models_lock = threading.Lock()
+antigravity_models_cache = {}
 
 
 def invalidate_limits():
     global limits_cache
     limits_cache = None
+
+
+def invalidate_models(auth=None):
+    with models_lock:
+        if auth is None:
+            antigravity_models_cache.clear()
+        else:
+            antigravity_models_cache.pop(auth, None)
+
+
+def _merge_effort_maps(base, extra):
+    merged = {k: list(v) for k, v in (base or {}).items() if isinstance(v, list)}
+    for model_id, levels in (extra or {}).items():
+        if not isinstance(levels, list):
+            continue
+        if levels or model_id not in merged:
+            merged[model_id] = list(levels)
+    return merged
+
+
+def observed_antigravity_models(auth, all_projects=None):
+    if all_projects is None:
+        all_projects = projects()
+    models_list = []
+    efforts = {}
+    for proj in all_projects.values():
+        threads = [("main", proj)] + list((proj.get("chats") or {}).items())
+        for cid, thread in threads:
+            if chat_auth(proj, cid) != auth:
+                continue
+            for model_id in thread.get("models") or []:
+                if isinstance(model_id, str) and model_id and model_id not in models_list:
+                    models_list.append(model_id)
+            efforts = _merge_effort_maps(efforts, thread.get("efforts"))
+    return models_list, efforts
+
+
+def cached_antigravity_catalog(auth, all_projects=None):
+    with models_lock:
+        entry = antigravity_models_cache.get(auth)
+        cached_catalog = {k: list(v) for k, v in entry[1].items()} if entry else {}
+    obs_models, obs_efforts = observed_antigravity_models(auth, all_projects)
+    if cached_catalog:
+        models_list = list(cached_catalog.keys())
+        efforts = _merge_effort_maps(obs_efforts, cached_catalog)
+    else:
+        models_list = obs_models
+        efforts = obs_efforts
+    return models_list, efforts
+
+
+def record_antigravity_models(auth, choices, discovered):
+    if AGENTS.get(auth) != "antigravity":
+        return
+    with models_lock:
+        entry = antigravity_models_cache.get(auth)
+        if not entry:
+            return
+        ts, catalog = entry
+        updated = {k: list(v) for k, v in catalog.items()}
+        for model_id in choices or []:
+            updated.setdefault(model_id, [])
+        for model_id, levels in (discovered or {}).items():
+            if isinstance(levels, list):
+                updated[model_id] = list(levels)
+        antigravity_models_cache[auth] = (ts, updated)
+
+
+def read_antigravity_models(auth, refresh=False):
+    if AGENTS.get(auth) != "antigravity":
+        raise ValueError("Invalid Antigravity auth")
+    now = time.monotonic()
+    with models_lock:
+        cached = antigravity_models_cache.get(auth)
+        if not refresh and cached and now - cached[0] < MODEL_OPTIONS_TTL:
+            return {k: list(v) for k, v in cached[1].items()}
+    if auth == "google" and agy_login.status()["state"] != "connected":
+        models_list, efforts = observed_antigravity_models(auth)
+        return {m: list(efforts.get(m, [])) for m in models_list}
+    try:
+        live = agy_login.models(auth)
+    except (account.LoginRequired, FileNotFoundError):
+        models_list, efforts = observed_antigravity_models(auth)
+        return {m: list(efforts.get(m, [])) for m in models_list}
+    except Exception as exc:
+        print("Antigravity models failed", type(exc).__name__, flush=True)
+        models_list, efforts = cached_antigravity_catalog(auth)
+        return {m: list(efforts.get(m, [])) for m in models_list}
+    if live:
+        obs_models, obs_efforts = observed_antigravity_models(auth)
+        merged = {
+            m: list(levels) if levels else list(obs_efforts.get(m, []))
+            for m, levels in live.items()
+        }
+        with models_lock:
+            antigravity_models_cache[auth] = (time.monotonic(), merged)
+        return {k: list(v) for k, v in merged.items()}
+    models_list, efforts = cached_antigravity_catalog(auth)
+    return {m: list(efforts.get(m, [])) for m in models_list}
 
 
 def read_limits(refresh=False):
@@ -151,6 +253,7 @@ REPLY_FILTER = """
 def init():
     global db, token, lock_file
     invalidate_limits()
+    invalidate_models()
     os.umask(0o077)
     worker.STATE.mkdir(exist_ok=True)
     lock_file = (worker.STATE / "controller.lock").open("a")
@@ -1240,6 +1343,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         if AGENTS[auth] == "antigravity":
             thread["activeMode"] = configure_mode(initial_session, thread["session"], mode, rpc)
             thread["permissionMode"] = mode
+            record_antigravity_models(auth, choices, discovered)
         persist()
         turn_id = 3
         text = prompt
@@ -1387,7 +1491,7 @@ def monitor():
         time.sleep(60)
 
 
-def public(p):
+def public(p, catalog_cache=None, all_projects=None):
     pid = p["id"]
     with admission:
         running = {
@@ -1406,20 +1510,32 @@ def public(p):
                 f"SELECT MAX(ts) FROM events WHERE project=? AND chat=? AND {REPLY_FILTER}",
                 (pid, chat_info["id"]),
             ).fetchone()
+    if catalog_cache is None:
+        catalog_cache = {}
     for chat_info in chats:
         thread = p if chat_info["id"] == "main" else p["chats"][chat_info["id"]]
         auth = chat_auth(p, chat_info["id"])
+        chat_models = list(thread.get("models", []))
+        chat_efforts = {k: list(v) for k, v in (thread.get("efforts") or {}).items()}
         if AGENTS[auth] == "antigravity":
             chat_info.update(permissionMode=thread.get("permissionMode", "auto"),
                              activeMode=thread.get("activeMode"))
-        chat_info.update(auth=auth, agent=AGENTS[auth], models=thread.get("models", []),
-                         efforts=thread.get("efforts", {}))
+            if auth not in catalog_cache:
+                catalog_cache[auth] = cached_antigravity_catalog(auth, all_projects)
+            fallback_models, fallback_efforts = catalog_cache[auth]
+            if not chat_models and fallback_models:
+                chat_models = list(fallback_models)
+            chat_efforts = _merge_effort_maps(fallback_efforts, chat_efforts)
+        chat_info.update(auth=auth, agent=AGENTS[auth], models=chat_models,
+                         efforts=chat_efforts)
         chat_info["completedAt"] = thread.get("completedAt")
         chat_info["archived"] = thread.get("archived", False)
         chat_info["savedForLater"] = thread.get("savedForLater", False)
         chat_info["readThrough"] = thread.get("readThrough")
     return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater", "archived")} | {
         "chats": chats,
+        "models": chats[0]["models"],
+        "efforts": chats[0]["efforts"],
         "secrets": sorted(p.get("secrets", [])),
         "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
@@ -1552,9 +1668,23 @@ class Handler(BaseHTTPRequestHandler):
                 refresh = urllib.parse.parse_qs(url.query).get("refresh", [""])[0] in ("1", "true")
                 return self.reply(200, read_limits(refresh=refresh))
             if not post and parts == ["projects", "model-options"]:
-                return self.reply(200, account.models(details=True))
+                qs = urllib.parse.parse_qs(url.query)
+                auth = qs.get("auth", [None])[0]
+                refresh = qs.get("refresh", [""])[0] in ("1", "true")
+                if auth is None or AGENTS.get(auth) == "codex":
+                    return self.reply(200, account.models(details=True))
+                if AGENTS.get(auth) == "antigravity":
+                    return self.reply(200, read_antigravity_models(auth, refresh=refresh))
+                return self.reply(400, {"error": "Invalid auth"})
             if not post and parts == ["projects", "models"]:
-                return self.reply(200, account.models())
+                qs = urllib.parse.parse_qs(url.query)
+                auth = qs.get("auth", [None])[0]
+                refresh = qs.get("refresh", [""])[0] in ("1", "true")
+                if auth is None or AGENTS.get(auth) == "codex":
+                    return self.reply(200, account.models())
+                if AGENTS.get(auth) == "antigravity":
+                    return self.reply(200, list(read_antigravity_models(auth, refresh=refresh).keys()))
+                return self.reply(400, {"error": "Invalid auth"})
             if parts == ["projects", "push"]:
                 if not post:
                     query_token = urllib.parse.parse_qs(url.query).get("token", [None])[0]
@@ -1615,6 +1745,7 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("action") == "logout" and active:
                     raise Conflict("Bitte laufende Aufträge abwarten.")
                 invalidate_limits()
+                invalidate_models("google")
                 return self.reply(200, agy_login.manage(body.get("action"), body.get("code")))
             if parts == ["projects", "account"]:
                 if not post:
@@ -1630,7 +1761,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "Unknown action"})
             if parts == ["projects"]:
                 if not post:
-                    return self.reply(200, [public(p) for p in projects().values() if visible(p)])
+                    all_projects = projects()
+                    catalog_cache = {}
+                    return self.reply(200, [public(p, catalog_cache, all_projects) for p in all_projects.values() if visible(p)])
                 if managed is not None:
                     return self.reply(403, {"error": "Projects are managed by Nix"})
                 name = body.get("name")
@@ -1818,8 +1951,14 @@ class Handler(BaseHTTPRequestHandler):
                             return self.reply(404, {"error": "Unknown chat"})
                         save(p, p["status"])
                     auth = chat_auth(p, cid)
+                    fallback_models, fallback_efforts = (
+                        cached_antigravity_catalog(auth)
+                        if AGENTS[auth] == "antigravity"
+                        else ([], {})
+                    )
                     return self.reply(200 if editing else 201, dict(id=cid, name=name, auth=auth, agent=AGENTS[auth],
-                                                                   models=[], efforts={}, model=None, effort=None))
+                                                                   models=fallback_models, efforts=fallback_efforts,
+                                                                   model=None, effort=None))
                 if action == "chat":
                     if cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
