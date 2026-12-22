@@ -47,7 +47,7 @@ turn = threading.local()
 def operation(pid, action, cid):
     # The first chat acquires the VM lock, the last one releases it.
     lock = locks.setdefault(pid, threading.Lock())
-    shared = action in ("chat", "chats", "read", "later")
+    shared = action in ("chat", "chats", "read", "later", "archive")
     key = (pid, cid)
     with admission:
         if action == "chat" and key in active:
@@ -844,9 +844,10 @@ def public(p):
         chat_info.update(auth=auth, agent=AGENTS[auth], models=thread.get("models", []),
                          efforts=thread.get("efforts", {}))
         chat_info["completedAt"] = thread.get("completedAt")
+        chat_info["archived"] = thread.get("archived", False)
         chat_info["savedForLater"] = thread.get("savedForLater", False)
         chat_info["readThrough"] = thread.get("readThrough")
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater")} | {
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater", "archived")} | {
         "chats": chats,
         "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
@@ -875,7 +876,7 @@ class Handler(BaseHTTPRequestHandler):
                 action = parts[-1] if len(parts) in (2, 3) else "projects"
                 if action not in {
                     "projects", "account", "models", "history", "usage", "files",
-                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later",
+                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive",
                 }:
                     action = "unknown"
                 print(
@@ -1002,16 +1003,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True})
             with operation(pid, action, cid):
                 p = projects()[pid]
-                if action in ("read", "later"):
+                if action in ("read", "later", "archive"):
                     with writer(pid):
                         p = projects()[pid]
                         thread = p if cid == "main" else p.get("chats", {}).get(cid)
                         if thread is None:
                             return self.reply(404, {"error": "Unknown chat"})
                         stamp = thread.get("completedAt")
-                        if not stamp or body.get("completedAt") != stamp:
+                        if action == "archive":
+                            if not isinstance(body.get("archived"), bool):
+                                return self.reply(400, {"error": "Invalid archived"})
+                            thread["archived"] = body["archived"]
+                        elif not stamp or body.get("completedAt") != stamp:
                             return self.reply(409, {"error": "Chat wurde aktualisiert"})
-                        if action == "read":
+                        elif action == "read":
                             thread["readThrough"] = stamp
                             thread.pop("savedForLater", None)
                         elif isinstance(body.get("savedForLater"), bool):

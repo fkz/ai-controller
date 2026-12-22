@@ -304,6 +304,23 @@ function renderQuestion(p){
 }
 
 let byStatus=false
+$('chatSearch').oninput=renderTree
+$('showArchived').onchange=renderTree
+$('archiveChat').onclick=async()=>{
+  const chat=selectedChat(), id=current, origin=config
+  if(!chat)return
+  const archived=!chat.archived
+  $('archiveChat').disabled=true
+  try{
+    await request('/'+id+'/archive',{chatId:chat.id,archived})
+    if(config!==origin)return
+    const target=projects.find(p=>p.id===id)?.chats?.find(c=>c.id===chat.id)
+    if(target)target.archived=archived
+    if(archived&&current===id&&chatId()===chat.id)select()
+    else render()
+  }catch(e){error=e.message;render()}
+  finally{$('archiveChat').disabled=false;refreshList()}
+}
 $('markRead').onclick=()=>setReplyStatus('read')
 $('saveLater').onclick=()=>setReplyStatus('later')
 async function setReplyStatus(action){
@@ -325,6 +342,7 @@ function isUnread(c){
   return !!c?.completedAt&&c.readThrough!==c.completedAt
 }
 function chatRow(p,c){
+  if(c.archived)return {p,c,rank:4,label:'Archiviert'}
   const progress=c.progress, active=progress||actions.has(p.id+'/'+c.id)
   const unread=!active&&!c.savedForLater&&isUnread(c)
   const rank=progress?.question||unread?0:active?1:c.savedForLater?2:3
@@ -352,12 +370,21 @@ function chatButton({p,c,rank,label}){
   button.onclick=()=>select(p.id,c.id)
   return button
 }
+function visibleProjects(projects,query,showArchived){
+  return projects.map(p=>{
+    const chats=(p.chats||[{id:'main',name:'Hauptchat'}]).filter(c=>
+      (showArchived||!c.archived)&&(p.name+' '+c.name).toLowerCase().includes(query))
+    return {...p,chats}
+  }).filter(p=>!query||p.chats.length)
+}
 function renderTree(){
   const list=$('list'), summary=$('summary')
-  const ordered=byStatus?projects:[...projects].sort((a,b)=>latestReply(b)-latestReply(a))
-  const groups=ordered.map(p=>(p.chats||[{id:'main',name:'Hauptchat'}])
+  const query=$('chatSearch').value.trim().toLowerCase(), showArchived=$('showArchived').checked
+  const ordered=visibleProjects(projects,query,showArchived)
+  if(!byStatus)ordered.sort((a,b)=>latestReply(b)-latestReply(a))
+  const groups=ordered.map(p=>p.chats
     .map(c=>chatRow(p,c)).sort(compareChats))
-  const signature=JSON.stringify([byStatus,current,chatId(),[...expanded],[...actions.keys()],
+  const signature=JSON.stringify([byStatus,query,showArchived,current,chatId(),[...expanded],[...actions.keys()],
     ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>[c.id,c.name,c.agent,c.lastReplyAt,label])])])
   if(list.dataset.signature===signature)return
   list.dataset.signature=signature
@@ -365,9 +392,15 @@ function renderTree(){
   $('byStatus').setAttribute('aria-pressed',String(byStatus))
   summary.hidden=!byStatus
   summary.replaceChildren()
+  if(query&&!ordered.length){
+    list.replaceChildren(el('p','Keine Chats gefunden.'))
+    return
+  }
   if(byStatus){
     const rows=groups.flat().sort(compareChats)
-    const sections=['Aufmerksamkeit','Aktiv','Für später','Weitere'].map((title,rank)=>{
+    const titles=['Aufmerksamkeit','Aktiv','Für später','Weitere']
+    if(showArchived)titles.push('Archiviert')
+    const sections=titles.map((title,rank)=>{
       const matches=rows.filter(row=>row.rank===rank)
       const counts=new Map()
       for(const {p} of matches)counts.set(p,(counts.get(p)||0)+1)
@@ -387,7 +420,7 @@ function renderTree(){
   }
   const nodes=ordered.map((item,i)=>{
     const group=el('div','')
-    const open=expanded.has(item.id)
+    const open=!!query||expanded.has(item.id)
     const b=el('button','','project')
     const rows=groups[i]
     const attention=rows.filter(r=>r.rank===0).length
@@ -396,6 +429,7 @@ function renderTree(){
     b.append(el('b','❯'),el('i','',item.status),el('span',item.name))
     if(attention)b.append(el('time',attention+' offen','waiting'))
     if(running)b.append(el('time',running+' aktiv'))
+    b.disabled=!!query
     b.onclick=()=>{
       if(open)expanded.delete(item.id)
       else expanded.add(item.id)
@@ -437,7 +471,9 @@ function render(){
     if($(id).parentNode!==anchor.parentNode)anchor.before($(id))
   }
   renderTree()
-  $('replyStatus').hidden=files||usage||!chat?.completedAt||!!progress||actions.has(draftKey())
+  $('replyStatus').hidden=files||usage||!chat||!!progress||actions.has(draftKey())
+  $('archiveChat').textContent=chat?.archived?'Wiederherstellen':'Archivieren'
+  $('saveLater').hidden=!chat?.completedAt
   $('markRead').hidden=!isUnread(chat)&&!chat?.savedForLater
   $('saveLater').textContent=chat?.savedForLater?'Vormerkung aufheben':'Für später vormerken'
   $('editChat').hidden=!chat||files||usage
@@ -912,6 +948,8 @@ async function connect(credentials){
     current=null
     drafts.clear()
     expanded.clear()
+    $('chatSearch').value=''
+    $('showArchived').checked=false
     selectedChats.clear()
     choices.clear();modeChoices.clear()
     catalog={}

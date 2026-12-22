@@ -226,6 +226,19 @@ class Lifecycle(unittest.TestCase):
             self.assertGreater(chat["completedAt"], 0)
         self.assertFalse(self.call()[0]["busy"])
 
+    def test_archive(self):
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = "/" + pid
+        cid = self.call(path + "/chats", {"name": "Second"}, 201)["id"]
+        self.call(path + "/archive", dict(archived="false"), 400)
+        for chat in ("main", cid):
+            self.call(path + "/archive", dict(chatId=chat, archived=True))
+            api.touch(pid, chat)
+            chats = self.call()[0]["chats"]
+            self.assertEqual([c["id"] for c in chats if c["archived"]], [chat])
+            self.call(path + "/archive", dict(chatId=chat, archived=False))
+            self.assertFalse(any(c["archived"] for c in self.call()[0]["chats"]))
+
     def test_read_status(self):
         pid = self.call("", {"name": "demo"}, 201)["id"]
         path = "/" + pid

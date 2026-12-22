@@ -65,3 +65,13 @@ test('chatButton puts agent name and reply time in one muted meta line',()=>{
   assert.equal(withoutTime.children[1].text,'Codex')
   assert.deepEqual(withoutTime.children[1].children,[])
 })
+
+test('search filters chat and project names and respects archive visibility',()=>{
+  const visible=vm.runInNewContext(source.slice(source.indexOf('function visibleProjects'),source.indexOf('function renderTree'))+'visibleProjects')
+  const projects=[{name:'Berlin',chats:[{name:'Reise'},{name:'Hotel',archived:true}]}]
+  assert.equal(visible(projects,'hotel',false).length,0)
+  assert.equal(visible(projects,'hotel',true)[0].chats[0].name,'Hotel')
+  assert.equal(visible(projects,'berlin',false)[0].chats.length,1)
+  assert.equal(visible(projects,'reise',true)[0].chats.length,1)
+  assert.equal(visible(projects,'',true)[0].chats.length,2)
+})
