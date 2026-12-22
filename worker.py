@@ -24,6 +24,29 @@ ANTIGRAVITY_SETUP = """    apt-get install -y curl
     mv /usr/local/bin/antigravity /usr/local/bin/agy
     chmod 755 /usr/local/bin/agy
     rm /root/agy.tar.gz"""
+# Loaded under the installation lock before ACP starts, including on existing VMs.
+AGY_SETUP = """set -eu
+if [ ! -x /usr/local/bin/agy ]; then
+    export DEBIAN_FRONTEND=noninteractive
+""" + ANTIGRAVITY_SETUP + """
+fi
+if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] &&
+   [ ! -f /run/ai-agy-profile-loaded ]; then
+    profile=/etc/apparmor.d/ai-controller-agy
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' EXIT
+    cat > "$tmp" <<'PROFILE'
+abi <abi/4.0>,
+include <tunables/global>
+profile ai-controller-agy /usr/local/bin/agy flags=(unconfined) {
+  userns,
+}
+PROFILE
+    apparmor_parser -r "$tmp"
+    install -m 0644 "$tmp" "$profile"
+    touch /run/ai-agy-profile-loaded
+fi
+"""
 BOOT = """#cloud-config
 ssh_pwauth: false
 disable_root: false
@@ -266,10 +289,8 @@ def connect(p, access=None, chat_id="main"):
         /usr/local/bin/codex-acp
         """
     elif p.get("auth") in ("google", "gemini-api-key"):
-        # VMs created before the upgrade need the second CLI on first use.
-        install = "set -eu\nexport DEBIAN_FRONTEND=noninteractive\n" + ANTIGRAVITY_SETUP
-        subprocess.run(ssh(p, "flock /run/agy-install.lock sh -c " + shlex.quote(
-            "test -x /usr/local/bin/agy && exit 0\n" + install)), check=True, timeout=300)
+        setup = "flock /run/agy-install.lock sh -c " + shlex.quote(AGY_SETUP)
+        subprocess.run(ssh(p, setup), check=True, timeout=300)
         script = "export HOME=" + shlex.quote("/home/runner/.agy-chats/" + chat_id) + """
         set -eu
         umask 077

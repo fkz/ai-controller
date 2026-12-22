@@ -737,6 +737,31 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(cloud.call_args.args[0], "GET")
 
 
+class WorkerSandbox(unittest.TestCase):
+    def test_existing_worker_profile(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "agy").touch(mode=0o755)
+            script = worker.AGY_SETUP.replace("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "./restricted")
+            script = script.replace("/run/ai-agy-profile-loaded", "./loaded")
+            script = script.replace("/etc/apparmor.d/ai-controller-agy", "./profile")
+            script = script.replace("[ ! -x /usr/local/bin/agy ]", "[ ! -x ./agy ]")
+            script = script.replace('apparmor_parser -r "$tmp"', 'echo load >> calls; cat "$tmp" > parsed')
+            def setup(flag):
+                (root / "restricted").write_text(flag)
+                subprocess.run(["sh", "-ec", script], cwd=root, check=True)
+            setup("0")
+            self.assertFalse((root / "calls").exists())
+            setup("1")
+            setup("1")
+            self.assertEqual((root / "calls").read_text(), "load\n")
+            profile = (root / "profile").read_text()
+            self.assertEqual(profile, (root / "parsed").read_text())
+            self.assertIn("profile ai-controller-agy /usr/local/bin/agy flags=(unconfined)", profile)
+            self.assertIn("  userns,", profile)
+
+
 class WorkerKey(unittest.TestCase):
     def test_create_registers_and_reuses_controller_key(self):
         with tempfile.TemporaryDirectory() as work, patch.object(

@@ -73,6 +73,8 @@ Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.st
 
 ### Antigravity-Freigaben
 
+Auf Ubuntu-Workern mit eingeschränkten User-Namespaces lädt der Controller beim ersten Antigravity-Auftrag pro VM-Start das AppArmor-Profil `/etc/apparmor.d/ai-controller-agy`. Es erlaubt dem unter `/usr/local/bin/agy` installierten Programm, User-Namespaces für die Terminal-Sandbox anzulegen. Die systemweite Einschränkung bleibt aktiv. Das gilt auch für bereits laufende VMs nach einem Controller-Update.
+
 Unter dem Eingabefeld wählst du pro Chat den Modus. Die Auswahl gilt ab dem nächsten Auftrag. **Auto** erlaubt Änderungen und von Antigravity als sicher eingestufte Befehle. Fehlt Auto, verwendet der Controller **Änderungen erlauben**, sofern angeboten, sonst den Standardmodus **Nachfragen**. Bietet die CLI keine Modusauswahl, bleibt ihre Einstellung erhalten. Sicherheitsregeln und Rückfragen für riskante Aktionen bleiben aktiv.
 
 ### Interaktive Rückfragen
