@@ -35,7 +35,8 @@ test('settings navigate to details on mobile and retain list on desktop',()=>{
   const fields={}
   const $=id=>fields[id]??={classList:{add(){}},showModal(){this.open=true},setAttribute(){}}
   const media={matches:false,addEventListener(_,fn){this.resize=fn}}
-  vm.runInNewContext(part('const wideSettings=', 'let saved'),{$,matchMedia:()=>media,config:{},showDiagnostics(){}})
+  let shownErrors=0
+  vm.runInNewContext(part('const wideSettings=', 'let saved'),{$,matchMedia:()=>media,config:{},showDiagnostics(){},showErrors(){shownErrors++}})
   $('settings').onclick()
   assert.equal($('settingsDetail').hidden,true)
   $('versionsTab').onclick()
@@ -45,6 +46,11 @@ test('settings navigate to details on mobile and retain list on desktop',()=>{
   assert.equal($('settingsTabs').hidden,false)
   media.matches=true
   media.resize()
+  $('errorsTab').onclick()
+  assert.equal($('settingsTabs').hidden,false)
+  assert.equal($('errors').hidden,false)
+  assert.equal($('join').hidden,true)
+  assert.ok(shownErrors>0)
   $('accountTab').onclick()
   assert.equal($('settingsTabs').hidden,false)
   assert.equal($('accountSettings').hidden,false)

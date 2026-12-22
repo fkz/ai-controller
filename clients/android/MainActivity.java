@@ -1,22 +1,20 @@
 package de.fkz.aicontroller;
 
 import android.app.Activity;
-import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyProperties;
-import android.util.Base64;
-import java.security.KeyStore;
-import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
-import javax.crypto.spec.GCMParameterSpec;
+import android.content.ClipData;
 import android.content.Intent;
-
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.util.Base64;
 import android.view.WindowInsets;
 import android.webkit.*;
 import android.widget.FrameLayout;
 import java.io.*;
 import java.net.*;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.*;
 import org.json.*;
 
@@ -27,8 +25,17 @@ public class MainActivity extends Activity {
     private final ExecutorService prompts = Executors.newCachedThreadPool();
     private JSONObject saving;
     private int saveId;
+    private int pickImagesId;
     private int permissionRequest;
     private long pendingCode;
+    private int pushPermissionRequest;
+    private String pendingDistributor;
+    private String pendingProjectId;
+    private String pendingChatId;
+    private ValueCallback<Uri[]> fileChooser;
+    private ImageStore imageStore;
+    private final List<String> pendingShared = new ArrayList<>();
+    private volatile boolean pageLoaded;
 
     private void installUpdate(int id, long code) {
         pool.execute(() -> {
@@ -47,17 +54,44 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void handleNotificationIntent(Intent intent, boolean deliverNow) {
+        if (intent == null) return;
+        String pid = intent.getStringExtra("projectId");
+        if (pid == null || pid.isEmpty()) return;
+        String cid = intent.getStringExtra("chatId");
+        if (cid == null || cid.isEmpty()) cid = "main";
+        intent.removeExtra("projectId");
+        intent.removeExtra("chatId");
+        pendingProjectId = pid;
+        pendingChatId = cid;
+        if (deliverNow && ui != null && !isDestroyed()) {
+            pendingProjectId = null;
+            pendingChatId = null;
+            final String targetPid = pid;
+            final String targetCid = cid;
+            runOnUiThread(() -> {
+                if (!isDestroyed()) {
+                    ui.evaluateJavascript(
+                        "window.openChat && window.openChat(" + JSONObject.quote(targetPid) + "," + JSONObject.quote(targetCid) + ")",
+                        null
+                    );
+                }
+            });
+        }
+    }
 
     @Override public void onCreate(Bundle bundle) {
         super.onCreate(bundle);
+        handleNotificationIntent(getIntent(), false);
+        imageStore = new ImageStore(this);
         ui = new WebView(this);
-        ui.setBackgroundColor(0xff14171c);
+        ui.setBackgroundColor(0xffffffff);
         // WebView padding doesn't reliably move the HTML viewport. Resize the
         // entire WebView, including fixed elements like the project drawer.
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(0xff14171c);
+        root.setBackgroundColor(0xffffffff);
         root.addView(ui, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
+        if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
             root.setOnApplyWindowInsetsListener((view, insets) -> {
                 android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars()
@@ -67,18 +101,128 @@ public class MainActivity extends Activity {
             });
         }
         setContentView(root);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController bars = getWindow().getInsetsController();
+            if (bars != null) {
+                int light = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                bars.setSystemBarsAppearance(light, light);
+            }
+        }
         root.requestApplyInsets();
         ui.getSettings().setDomStorageEnabled(true);
         ui.getSettings().setJavaScriptEnabled(true);
-        ui.getSettings().setDomStorageEnabled(true);
         ui.getSettings().setAllowFileAccess(false);
         ui.getSettings().setAllowContentAccess(false);
         ui.getSettings().setBlockNetworkLoads(true);
         ui.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) {return true;}
+            @Override public void onPageFinished(WebView w, String url) {
+                pageLoaded = true;
+                notifySharedImages();
+            }
+        });
+        ui.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView w, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (fileChooser != null) fileChooser.onReceiveValue(null);
+                fileChooser = cb;
+                try {
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*");
+                    startActivityForResult(pick, 12);
+                    return true;
+                } catch (Exception e) {
+                    fileChooser = null;
+                    return false;
+                }
+            }
         });
         ui.addJavascriptInterface(new Bridge(), "Android");
+        Push.setUiListener(() -> runOnUiThread(() -> {
+            if (!isDestroyed() && ui != null) {
+                ui.evaluateJavascript("window.pushStatusChanged && window.pushStatusChanged()", null);
+            }
+        }));
         ui.loadUrl("file:///android_asset/index.html");
+        handleShareIntent(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleNotificationIntent(intent, true);
+        handleShareIntent(intent);
+    }
+
+    @SuppressWarnings("deprecation")
+    private List<Uri> extractSharedUris(Intent intent) {
+        List<Uri> uris = new ArrayList<>();
+        if (intent == null) return uris;
+        String action = intent.getAction();
+        String type = intent.getType();
+        if (type == null || !type.startsWith("image/")) return uris;
+        if (Intent.ACTION_SEND.equals(action)) {
+            Uri uri = Build.VERSION.SDK_INT >= 33
+                ? intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class)
+                : (Uri) intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (uri != null) uris.add(uri);
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Uri> list = Build.VERSION.SDK_INT >= 33
+                ? intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class)
+                : intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (list != null) uris.addAll(list);
+        }
+        if (uris.isEmpty() && intent.getClipData() != null) {
+            ClipData clip = intent.getClipData();
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+        }
+        return uris;
+    }
+
+    private void handleShareIntent(Intent intent) {
+        List<Uri> uris = extractSharedUris(intent);
+        if (uris.isEmpty()) return;
+        // Clear action so configuration changes or relaunches don't re-import.
+        intent.setAction(Intent.ACTION_MAIN);
+        pool.execute(() -> {
+            List<String> imported = new ArrayList<>();
+            for (Uri uri : uris) {
+                try {
+                    JSONObject item = imageStore.importUri(getContentResolver(), uri);
+                    imported.add(item.getString("id"));
+                } catch (Exception ignored) {}
+            }
+            if (imported.isEmpty()) return;
+            synchronized (pendingShared) {
+                pendingShared.addAll(imported);
+            }
+            notifySharedImages();
+        });
+    }
+
+    private void notifySharedImages() {
+        boolean hasPending;
+        synchronized (pendingShared) {
+            hasPending = !pendingShared.isEmpty();
+        }
+        if (!hasPending || !pageLoaded) return;
+        runOnUiThread(() -> {
+            if (!isDestroyed()) ui.evaluateJavascript("window.onSharedImages&&window.onSharedImages()", null);
+        });
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        Push.setForeground(true);
+    }
+
+    @Override protected void onPause() {
+        Push.setForeground(false);
+        super.onPause();
     }
 
     private void finishRequest(int id, Object result, String failure) {
@@ -90,8 +234,24 @@ public class MainActivity extends Activity {
     private int speechRequest;
     private Scrib scrib;
 
+    private void enablePush(int id, String distributor) {
+        pool.execute(() -> {
+            try { finishRequest(id, Push.enable(this, distributor), null); }
+            catch (Exception e) { finishRequest(id, null, e.getMessage() != null ? e.getMessage() : "Aktivierung fehlgeschlagen"); }
+        });
+    }
+
     @Override public void onRequestPermissionsResult(int code,String[] names,int[] grants) {
         super.onRequestPermissionsResult(code,names,grants);
+        if (code==12 && pushPermissionRequest!=0) {
+            int reqId = pushPermissionRequest;
+            String dist = pendingDistributor;
+            pushPermissionRequest = 0;
+            pendingDistributor = null;
+            if (grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED) enablePush(reqId, dist);
+            else finishRequest(reqId, null, "Benachrichtigungsberechtigung erforderlich.");
+            return;
+        }
         if (code!=11 || speechRequest==0) return;
         if (grants.length>0 && grants[0]==0) recordSpeech();
         else {
@@ -137,6 +297,55 @@ public class MainActivity extends Activity {
                         speechRequest=id;
                         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==0) recordSpeech();
                         else requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},11);
+                    } else if (msg.optBoolean("pushStatus")) {
+                        pool.execute(() -> {
+                            try { finishRequest(id, Push.status(MainActivity.this), null); }
+                            catch (Exception e) { finishRequest(id, null, e.getMessage()); }
+                        });
+                    } else if (msg.has("pushEnable")) {
+                        String distributor = msg.optString("pushEnable", "");
+                        if (Build.VERSION.SDK_INT >= 33 &&
+                            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                            pushPermissionRequest = id;
+                            pendingDistributor = distributor;
+                            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 12);
+                        } else {
+                            enablePush(id, distributor);
+                        }
+                    } else if (msg.optBoolean("pushDisable")) {
+                        pool.execute(() -> {
+                            try { finishRequest(id, Push.disable(MainActivity.this), null); }
+                            catch (Exception e) { finishRequest(id, null, e.getMessage()); }
+                        });
+                    } else if (msg.has("pushSync")) {
+                        JSONObject sync = msg.getJSONObject("pushSync");
+                        String activePid = sync.isNull("activeProject") ? null : sync.optString("activeProject", null);
+                        String activeCid = sync.isNull("activeChat") ? null : sync.optString("activeChat", null);
+                        JSONArray list = sync.optJSONArray("projects");
+                        Push.setActiveChat(MainActivity.this, activePid, activeCid);
+                        pool.execute(() -> {
+                            try {
+                                if (list != null) Push.syncProjects(MainActivity.this, list, false);
+                                Push.syncRegistration(MainActivity.this);
+                                finishRequest(id, null, null);
+                            } catch (Exception e) { finishRequest(id, null, null); }
+                        });
+                    } else if (msg.has("pushActive")) {
+                        JSONObject active = msg.getJSONObject("pushActive");
+                        String activePid = active.isNull("projectId") ? null : active.optString("projectId", null);
+                        String activeCid = active.isNull("chatId") ? null : active.optString("chatId", null);
+                        Push.setActiveChat(MainActivity.this, activePid, activeCid);
+                        finishRequest(id, null, null);
+                    } else if (msg.optBoolean("takePendingChat")) {
+                        JSONObject result = null;
+                        if (pendingProjectId != null) {
+                            result = new JSONObject()
+                                .put("projectId", pendingProjectId)
+                                .put("chatId", pendingChatId != null ? pendingChatId : "main");
+                            pendingProjectId = null;
+                            pendingChatId = null;
+                        }
+                        finishRequest(id, result, null);
                     } else if (msg.optBoolean("checkUpdate")) {
                         pool.execute(() -> {
                             try { finishRequest(id,Updates.check(),null); }
@@ -164,6 +373,57 @@ public class MainActivity extends Activity {
                     } else if (msg.optBoolean("login")) {
                         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://auth.openai.com/codex/device")));
                         finishRequest(id, null, null);
+                    } else if (msg.has("images")) {
+                        String action = msg.getString("images");
+                        if ("pick".equals(action)) {
+                            if (pickImagesId != 0) throw new IOException("Bildauswahl bereits geöffnet");
+                            pickImagesId = id;
+                            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE)
+                                .setType("image/*")
+                                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                            startActivityForResult(pick, 13);
+                        } else if ("list".equals(action)) {
+                            pool.execute(() -> {
+                                try { finishRequest(id, imageStore.list(), null); }
+                                catch (Exception e) { finishRequest(id, null, e.getMessage()); }
+                            });
+                        } else if ("pendingShared".equals(action)) {
+                            pool.execute(() -> {
+                                try {
+                                    List<String> ids;
+                                    synchronized (pendingShared) {
+                                        ids = new ArrayList<>(pendingShared);
+                                        pendingShared.clear();
+                                    }
+                                    JSONArray out = new JSONArray();
+                                    for (String itemId : ids) {
+                                        JSONObject item = imageStore.get(itemId);
+                                        if (item != null) out.put(item);
+                                    }
+                                    finishRequest(id, out, null);
+                                } catch (Exception e) { finishRequest(id, null, e.getMessage()); }
+                            });
+                        } else if ("delete".equals(action)) {
+                            String imageId = msg.getString("id");
+                            pool.execute(() -> {
+                                try {
+                                    imageStore.delete(imageId);
+                                    finishRequest(id, new JSONObject().put("ok", true), null);
+                                } catch (Exception e) { finishRequest(id, null, e.getMessage()); }
+                            });
+                        } else if ("import".equals(action)) {
+                            String data = msg.getString("data");
+                            String name = msg.optString("name", "");
+                            pool.execute(() -> {
+                                try {
+                                    byte[] raw = Base64.decode(data, Base64.DEFAULT);
+                                    finishRequest(id, imageStore.importBytes(raw, name), null);
+                                } catch (Exception e) { finishRequest(id, null, e.getMessage()); }
+                            });
+                        } else {
+                            throw new IOException("Unbekannte Bildaktion");
+                        }
                     } else if (!msg.optString("download").isEmpty()) {
                         if (saving!=null) throw new IOException("Speicherdialog bereits geöffnet");
                         saving=msg;
@@ -184,45 +444,61 @@ public class MainActivity extends Activity {
             else finishRequest(permissionRequest,null,"Installation nicht erlaubt");
             return;
         }
+        if (requestCode==12 && fileChooser!=null) {
+            Uri[] picked = (resultCode==RESULT_OK && data!=null && data.getData()!=null)
+                ? new Uri[]{data.getData()} : null;
+            fileChooser.onReceiveValue(picked);
+            fileChooser=null;
+            return;
+        }
         if (requestCode==9 && saving!=null) {
             if (resultCode==RESULT_OK && data!=null && data.getData()!=null) execute(saveId,saving,data.getData());
             else finishRequest(saveId,null,null);
             saving=null;
         }
+        if (requestCode==13 && pickImagesId!=0) {
+            int reqId = pickImagesId;
+            pickImagesId = 0;
+            if (resultCode!=RESULT_OK || data==null) {
+                finishRequest(reqId, new JSONArray(), null);
+                return;
+            }
+            List<Uri> uris = new ArrayList<>();
+            if (data.getClipData() != null) {
+                ClipData clip = data.getClipData();
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) uris.add(u);
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            pool.execute(() -> {
+                try {
+                    JSONArray imported = new JSONArray();
+                    String lastError = null;
+                    for (Uri uri : uris) {
+                        try {
+                            imported.put(imageStore.importUri(getContentResolver(), uri));
+                        } catch (Exception e) { lastError = e.getMessage(); }
+                    }
+                    if (imported.length() == 0 && lastError != null) finishRequest(reqId, null, lastError);
+                    else finishRequest(reqId, imported, null);
+                } catch (Exception e) { finishRequest(reqId, null, e.getMessage()); }
+            });
+        }
     }
 
     private synchronized JSONObject credentials(JSONObject msg) throws Exception {
         String action=msg.getString("vault");
-        android.content.SharedPreferences prefs=getSharedPreferences("controller", MODE_PRIVATE);
         if ("forget".equals(action)) {
-            if (!prefs.edit().clear().commit()) throw new IOException("Löschen fehlgeschlagen");
+            try { Push.disable(this); } catch (Exception ignored) {}
+            Vault.forget(this);
             return null;
         }
-        boolean load="load".equals(action);
-        if (load && !prefs.contains("data")) return null;
-        String alias="controller";
-        KeyStore store=KeyStore.getInstance("AndroidKeyStore");
-        store.load(null);
-        if (!load && !store.containsAlias(alias)) {
-            KeyGenerator generator=KeyGenerator.getInstance("AES","AndroidKeyStore");
-            generator.init(new KeyGenParameterSpec.Builder(alias,
-                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
-            generator.generateKey();
-        }
-        Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
-        if (load) {
-            byte[] iv=Base64.decode(prefs.getString("iv",""),Base64.NO_WRAP);
-            cipher.init(Cipher.DECRYPT_MODE,store.getKey(alias,null),new GCMParameterSpec(128,iv));
-            byte[] data=Base64.decode(prefs.getString("data",""),Base64.NO_WRAP);
-            return new JSONObject(new String(cipher.doFinal(data),"UTF-8"));
-        }
-        cipher.init(Cipher.ENCRYPT_MODE,store.getKey(alias,null));
-        byte[] data=cipher.doFinal(msg.getJSONObject("data").toString().getBytes("UTF-8"));
-        if (!prefs.edit().putString("iv",Base64.encodeToString(cipher.getIV(),Base64.NO_WRAP))
-                .putString("data",Base64.encodeToString(data,Base64.NO_WRAP)).commit())
-            throw new IOException("Speichern fehlgeschlagen");
+        if ("load".equals(action)) return Vault.load(this);
+        Vault.save(this, msg.getJSONObject("data"));
+        Push.syncRegistration(this);
         return null;
     }
 
@@ -247,7 +523,22 @@ public class MainActivity extends Activity {
                 conn.setConnectTimeout(15000);
                 conn.setReadTimeout(3600000);
                 conn.setRequestProperty("Authorization","Bearer "+msg.getString("token"));
-                if (!msg.isNull("body")) {
+                if (!msg.optString("uploadImage").isEmpty()) {
+                    String localId = msg.getString("uploadImage");
+                    JSONObject meta = imageStore.getMeta(localId);
+                    if (meta == null) throw new IOException("Bild im App-Bereich nicht gefunden");
+                    File file = imageStore.getFile(localId);
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", meta.getString("mimeType"));
+                    String encodedName = URLEncoder.encode(meta.optString("name", "bild"), "UTF-8").replace("+", "%20");
+                    conn.setRequestProperty("X-Image-Name", encodedName);
+                    conn.setFixedLengthStreamingMode(file.length());
+                    try (InputStream src = new FileInputStream(file); OutputStream out = conn.getOutputStream()) {
+                        byte[] buf = new byte[32768];
+                        int count;
+                        while ((count = src.read(buf)) != -1) out.write(buf, 0, count);
+                    }
+                } else if (!msg.isNull("body")) {
                     conn.setDoOutput(true);
                     conn.setRequestProperty("Content-Type","application/json");
                     try (OutputStream out=conn.getOutputStream()) {
@@ -255,7 +546,47 @@ public class MainActivity extends Activity {
                     }
                 }
                 int status=conn.getResponseCode();
-                if (status<200 || status>=300) throw new IOException(status==401?"Controller-Token ungültig":"HTTP "+status);
+                if (status<200 || status>=300) {
+                    String detail=null;
+                    try (InputStream err=conn.getErrorStream()) {
+                        if (err!=null) {
+                            ByteArrayOutputStream out=new ByteArrayOutputStream();
+                            byte[] buf=new byte[4096];
+                            int count;
+                            while ((count=err.read(buf))!=-1 && out.size()<8192) out.write(buf,0,count);
+                            String body=out.toString("UTF-8").trim();
+                            if (!body.isEmpty()) {
+                                try { detail=new JSONObject(body).optString("error",""); } catch (Exception ignored) {}
+                                if (detail==null || detail.isEmpty()) {
+                                    String flat=body.replaceAll("\\s+"," ");
+                                    detail=flat.length()>200?flat.substring(0,200)+"…":flat;
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                    throw new IOException(status==401?"Controller-Token ungültig":detail!=null&&!detail.isEmpty()?"HTTP "+status+" "+detail:"HTTP "+status);
+                }
+                if (msg.optBoolean("binaryDataUrl")) {
+                    String contentType = conn.getContentType();
+                    if (contentType == null) contentType = "";
+                    int semi = contentType.indexOf(';');
+                    if (semi >= 0) contentType = contentType.substring(0, semi);
+                    contentType = contentType.trim().toLowerCase();
+                    if (!contentType.startsWith("image/")) throw new IOException("Ungültiger Bildinhalt");
+                    ByteArrayOutputStream raw = new ByteArrayOutputStream();
+                    try (InputStream in = conn.getInputStream()) {
+                        byte[] buf = new byte[32768];
+                        int count, total = 0;
+                        while ((count = in.read(buf)) != -1) {
+                            total += count;
+                            if (total > ImageStore.MAX_IMAGE_BYTES) throw new IOException("Bild zu groß");
+                            raw.write(buf, 0, count);
+                        }
+                    }
+                    String b64 = Base64.encodeToString(raw.toByteArray(), Base64.NO_WRAP);
+                    finishRequest(id, new JSONObject().put("dataUrl", "data:" + contentType + ";base64," + b64), null);
+                    return;
+                }
                 ByteArrayOutputStream text=new ByteArrayOutputStream();
                 try(InputStream in=conn.getInputStream();
                     OutputStream out=target==null?text:getContentResolver().openOutputStream(target,"wt")) {
@@ -272,6 +603,9 @@ public class MainActivity extends Activity {
         });
     }
     @Override protected void onDestroy() {
+        Push.setUiListener(null);
+        Push.setForeground(false);
+        if (fileChooser!=null) { fileChooser.onReceiveValue(null); fileChooser=null; }
         prompts.shutdownNow();
         pool.shutdownNow();
         ui.destroy();

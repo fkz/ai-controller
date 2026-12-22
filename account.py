@@ -10,8 +10,24 @@ import threading
 import worker
 
 lock = threading.RLock()
+limits_lock = threading.Lock()
 pending = None
 failure = False
+
+PLAN_NAMES = {
+    "free": "Free",
+    "go": "Go",
+    "plus": "Plus",
+    "pro": "Pro",
+    "prolite": "Pro Lite",
+    "promax": "Pro Max",
+    "team": "Team",
+    "business": "Business",
+    "enterprise": "Enterprise",
+    "edu": "Edu",
+    "edu_plus": "Edu Plus",
+    "edu_pro": "Edu Pro",
+}
 
 
 def home():
@@ -215,3 +231,120 @@ def models(details=False):
             return {m["model"]: [e["reasoningEffort"] for e in m.get("supportedReasoningEfforts", [])]
                     for m in visible}
         return [m["model"] for m in visible]
+
+
+def _window_label(mins, fallback):
+    if type(mins) is not int or mins <= 0:
+        return fallback
+    if mins == 300:
+        return "5-Stunden-Fenster"
+    if mins == 10080:
+        return "Wochenfenster"
+    if mins == 1440:
+        return "Tagesfenster"
+    if mins % 1440 == 0:
+        return f"{mins // 1440}-Tage-Fenster"
+    if mins % 60 == 0:
+        return f"{mins // 60}-Stunden-Fenster"
+    return f"{mins}-Minuten-Fenster"
+
+
+def _format_plan(plan):
+    if not isinstance(plan, str) or not plan or plan == "unknown":
+        return None
+    return PLAN_NAMES.get(plan, plan.replace("_", " ").title())
+
+
+def parse_limits(result):
+    if not isinstance(result, dict):
+        raise ValueError("Invalid rate limit payload")
+    default = result.get("rateLimits")
+    by_id = result.get("rateLimitsByLimitId")
+    snapshots = []
+    if isinstance(by_id, dict) and by_id:
+        primary_id = default.get("limitId") if isinstance(default, dict) else None
+        order = []
+        for preferred in (primary_id, "codex"):
+            if preferred in by_id and preferred not in order:
+                order.append(preferred)
+        for key in sorted(by_id):
+            if key not in order:
+                order.append(key)
+        snapshots = [by_id[k] for k in order if isinstance(by_id[k], dict)]
+    elif isinstance(default, dict):
+        snapshots = [default]
+
+    plan = _format_plan(default.get("planType")) if isinstance(default, dict) else None
+    note = None
+    groups = []
+    for snap in snapshots:
+        plan = plan or _format_plan(snap.get("planType"))
+        credits = snap.get("credits")
+        if note is None and isinstance(credits, dict) and credits.get("hasCredits"):
+            if credits.get("unlimited"):
+                note = "Unbegrenzte Credits"
+            elif isinstance(credits.get("balance"), str) and credits["balance"].strip():
+                note = f"Credits: {credits['balance'].strip()}"
+        windows = []
+        for key, fallback in (("primary", "Primäres Fenster"), ("secondary", "Sekundäres Fenster")):
+            w = snap.get(key)
+            if not isinstance(w, dict):
+                continue
+            used = w.get("usedPercent")
+            if not isinstance(used, (int, float)) or isinstance(used, bool):
+                continue
+            mins = w.get("windowDurationMins") if type(w.get("windowDurationMins")) is int else None
+            raw_reset = w.get("resetsAt")
+            resets = (
+                int(raw_reset)
+                if isinstance(raw_reset, (int, float))
+                and not isinstance(raw_reset, bool)
+                and raw_reset > 0
+                else None
+            )
+            windows.append(
+                dict(
+                    label=_window_label(mins, fallback),
+                    usedPercent=max(0, min(100, round(used))),
+                    windowMins=mins,
+                    resetsAt=resets,
+                )
+            )
+        if windows:
+            limit_id = snap.get("limitId")
+            name = (snap.get("limitName") or "").strip() or (
+                "Codex" if limit_id in (None, "", "codex") else str(limit_id)
+            )
+            groups.append(dict(name=name, windows=windows))
+    out = dict(state="connected", groups=groups)
+    if plan:
+        out["plan"] = plan
+    if note:
+        out["description"] = note
+    return out
+
+
+def limits():
+    with lock:
+        if pending:
+            return dict(state="pending")
+        if not cached():
+            return dict(state="disconnected")
+    with limits_lock:
+        with lock:
+            if pending:
+                return dict(state="pending")
+            if not cached():
+                return dict(state="disconnected")
+        try:
+            with server(timeout_seconds=20) as proc:
+                result = rpc(proc, 2, "account/rateLimits/read", None)
+        except Exception as exc:
+            print("Codex limits failed", type(exc).__name__, flush=True)
+            return dict(state="error", error="ChatGPT-Kontingent konnte nicht geladen werden.")
+        with lock:
+            if pending:
+                return dict(state="pending")
+            if not cached():
+                return dict(state="disconnected")
+        return parse_limits(result)

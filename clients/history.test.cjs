@@ -65,3 +65,75 @@ test('terminal chunks survive completion and replace the terminal reference',()=
   add({status:'completed',rawOutput:'fallback'})
   assert.equal(render()[1].children[1].text,'fallback')
 })
+
+test('Guardian Review shares the answer row and keeps its own open state',()=>{
+  const rows=[
+    {sessionUpdate:'tool_call',toolCallId:'a',title:'echo hallo',status:'completed'},
+    {sessionUpdate:'tool_call',toolCallId:'b',title:'Guardian Review',rawInput:'echo hallo'},
+    {sessionUpdate:'tool_call_update',toolCallId:'b',rawOutput:'allowed'}
+  ].map((event,seq)=>({event,seq}))
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[{dataset:{key:'review1'}}]})
+  assert.equal(nodes.length,1)
+  const [answer,review]=nodes[0].children[1].children
+  assert.equal(answer.children[0].text,'Antwort')
+  assert.equal(answer.open,false)
+  assert.equal(review.open,true)
+  assert.match(review.children[1].text,/echo hallo\nallowed/)
+})
+
+test('accepted prompts are not restored into the composer after a failed chat request',async()=>{
+  const nodes={}
+  const $=id=>nodes[id]??={value:'',children:[],querySelector:()=>null,append(){},replaceChildren(){}}
+  let rejectChat, sentBody, currentKey='p/main', reqSeq=0
+  const context=require('vm').createContext({
+    $,actions:new Map(),drafts:new Map(),restored:new Map(),choices:new Map(),modeChoices:new Map(),
+    files:false,usage:false,secretsTab:false,lastView:'',error:'',performance:{now:()=>0},crypto:{getRandomValues:a=>a.fill(++reqSeq)},
+    setTimeout(){},render(){},refresh(){},updateTurnActions(){},recordTiming(){},renderMessage(){},
+    project:()=>({id:'p',name:'Demo'}),chatId:()=>currentKey.split('/')[1],draftKey:()=>currentKey,
+    el:(tag,text,cls)=>({tag,text,cls,dataset:{},append(){}}),stamp(){},historyNodes:()=>[],empty:()=>({}),
+    request:(path,body)=>{sentBody=body;return new Promise((_,reject)=>{rejectChat=reject})}
+  })
+  const part=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)))
+  require('vm').runInContext(
+    part('function show(data,p)','const tabName=')+part('async function action(method','$(\'toggle\').onclick'),
+    context)
+
+  // Case 1: History confirms requestId before the HTTP call drops -> never restore.
+  $('prompt').value='Gesprochener Text'
+  const first=context.action('chat',{prompt:'Gesprochener Text'})
+  assert.equal($('prompt').value,'')
+  context.show([{event:{role:'user',text:'Gesprochener Text',requestId:sentBody.requestId}}],{id:'p',name:'Demo'})
+  rejectChat(new Error('Socket closed'))
+  await first
+  assert.equal($('prompt').value,'')
+  assert.equal(context.drafts.size,0)
+
+  // Case 2: HTTP call drops before history arrives, then history confirms delivery -> clear restored text.
+  $('prompt').value='Zweiter Text'
+  const second=context.action('chat',{prompt:'Zweiter Text'})
+  const secondId=sentBody.requestId
+  rejectChat(new Error('Socket closed'))
+  await second
+  assert.equal($('prompt').value,'Zweiter Text')
+  context.show([{event:{role:'user',text:'Zweiter Text',requestId:secondId}}],{id:'p',name:'Demo'})
+  assert.equal($('prompt').value,'')
+  assert.equal(context.restored.size,0)
+
+  // Case 3: Genuine failure where requestId never reaches history -> keep restored draft.
+  $('prompt').value='Nicht angekommen'
+  const third=context.action('chat',{prompt:'Nicht angekommen'})
+  rejectChat(new Error('HTTP 409'))
+  await third
+  context.show([{event:{role:'user',text:'Zweiter Text',requestId:secondId}}],{id:'p',name:'Demo'})
+  assert.equal($('prompt').value,'Nicht angekommen')
+})
+
+test('user messages with images render attachment buttons',()=>{
+  const rows=[{seq:0,time:100,event:{role:'user',text:'Schau mal',images:[{id:'a'.repeat(32),name:'foto.png',mimeType:'image/png',size:42}]}}]
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,1)
+  assert.equal(nodes[0].cls,'you')
+  assert.equal(nodes[0].children[0].cls,'message-images')
+  assert.equal(nodes[0].children[0].children[0].cls,'chat-image')
+  assert.equal(nodes[0].children[0].children[0].children[0].text,'foto.png')
+})

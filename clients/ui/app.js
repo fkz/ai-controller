@@ -1,6 +1,6 @@
 'use strict'
 const $ = id => document.getElementById(id)
-const pending = new Map(), actions = new Map(), drafts = new Map()
+const pending = new Map(), actions = new Map(), drafts = new Map(), restored = new Map()
 const choices=new Map(),modeChoices=new Map()
 $('permissionMode').onchange=()=>{
   modeChoices.set(draftKey(),$('permissionMode').value)
@@ -61,12 +61,108 @@ function renderModels(p,busy){
   level.disabled=busy||!levels.length
 }
 let account={state:'disconnected'}
-let seq = 0, config, projects = [], current, files = false, usage=false, lastView = '', error = ''
+let seq = 0, config, projects = [], current, files = false, usage=false, secretsTab=false, lastView = '', notifier = null
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
 const slowLimit=1000, runningRequests=new Set()
-let timings=[]
+const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
+const routeNames={
+  history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
+  images:'Bilder',secrets:'Secrets',account:'Kontostatus',google:'Google-Konto',
+  models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',
+  chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
+  archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken',
+  steer:'Steer',queue:'Queue',interrupt:'Auftrag stoppen',transcribe:'Transkribieren'
+}
+let timings=[], errorLogs=[]
 try{timings=JSON.parse(localStorage.getItem('slowRequests')||'[]').slice(0,100)}catch{}
+try{errorLogs=JSON.parse(localStorage.getItem('errorLog')||'[]').slice(0,errorLimit)}catch{}
 const duration=ms=>ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(1)+' s'
+function cleanError(e){
+  const text=String(e?.message??e??'').trim()
+  return text
+    .replace(/^Error invoking remote method [^:]+:\s*(?:[A-Za-z0-9_$.]*Error:\s*)?/,'')
+    .replace(/^java\.io\.IOException:\s*/,'')
+    ||'Unbekannter Fehler'
+}
+function extractStatus(message){
+  const match=/\bHTTP (\d{3})\b/.exec(message)
+  if(match)return Number(match[1])
+  if(message.includes('Controller-Token ungültig'))return 401
+  return null
+}
+function updateErrorTab(){
+  const tab=$('errorsTab')
+  if(tab)tab.textContent=errorLogs.length?'Fehler ('+errorLogs.length+')':'Fehler'
+}
+function recordError({operation='Fehler',error:err,message,method='',url='',ms=null,context='',detail='',time=Date.now()}={}){
+  if(err&&typeof err==='object'){
+    if(loggedErrors.has(err))return
+    loggedErrors.add(err)
+  }
+  const text=message||cleanError(err)
+  const status=extractStatus(text)
+  const item={
+    operation,message:text,time,count:1,
+    ...(status?{status}:{}),
+    ...(method?{method}:{}),
+    ...(url?{url}:{}),
+    ...(Number.isFinite(ms)?{ms:Math.round(ms)}:{}),
+    ...(context?{context}:{}),
+    ...(detail?{detail}:{})
+  }
+  const sameIndex=errorLogs.findIndex((existing,i)=>
+    i<5&&time-existing.time<=errorGroupWindow&&
+    existing.operation===item.operation&&
+    (existing.method||'')===(item.method||'')&&
+    (existing.url||'')===(item.url||'')&&
+    (existing.status||null)===(item.status||null)&&
+    existing.message===item.message&&
+    (existing.context||'')===(item.context||'')&&
+    (existing.detail||'')===(item.detail||'')
+  )
+  if(sameIndex>=0){
+    const [existing]=errorLogs.splice(sameIndex,1)
+    existing.firstTime=existing.firstTime||existing.time
+    existing.time=time
+    existing.count=(existing.count||1)+1
+    if(item.ms!=null)existing.ms=item.ms
+    errorLogs.unshift(existing)
+  }else{
+    errorLogs.unshift(item)
+    errorLogs=errorLogs.slice(0,errorLimit)
+  }
+  try{localStorage.setItem('errorLog',JSON.stringify(errorLogs))}catch{}
+  console.error('Fehler',item.operation,item.message,item.url||'')
+  updateErrorTab()
+  showErrors()
+}
+function showErrors(){
+  if(!$('connection')?.open||$('errors')?.hidden)return
+  $('errorList').replaceChildren(...errorLogs.map(r=>{
+    const row=el('div','','error-entry')
+    row.append(el('strong',r.operation||'Fehler'),el('b',r.status?'HTTP '+r.status:'Fehler'),el('p',r.message||''))
+    const meta=el('div','','error-meta')
+    if(r.url)meta.append(el('code',(r.method?r.method+' ':'')+r.url))
+    const parts=[]
+    if(r.context)parts.push(r.context)
+    if(Number.isFinite(r.ms))parts.push('Dauer: '+duration(r.ms))
+    if(r.detail)parts.push(r.detail)
+    if(parts.length)meta.append(el('span',parts.join(' · ')))
+    if(r.url||parts.length)row.append(meta)
+    const at=new Date(r.time)
+    let when=at.toLocaleString('de-DE')
+    if(r.count>1){
+      const first=new Date(r.firstTime||r.time)
+      const since=first.toDateString()===at.toDateString()?first.toLocaleTimeString('de-DE'):first.toLocaleString('de-DE')
+      when+=' · '+r.count+'× (seit '+since+')'
+    }
+    const stampNode=el('time',when)
+    stampNode.dateTime=at.toISOString()
+    row.append(stampNode)
+    return row
+  }))
+  $('noErrors').hidden=errorLogs.length>0
+}
 function recordTiming(entry){
   if(entry.ms<slowLimit)return
   timings.unshift(entry)
@@ -86,30 +182,58 @@ function showDiagnostics(){
   $('noTimings').hidden=rows.length>0
 }
 $('clearTimings').onclick=()=>{timings=[];try{localStorage.removeItem('slowRequests')}catch{};showDiagnostics()}
+$('clearErrors').onclick=()=>{errorLogs=[];try{localStorage.removeItem('errorLog')}catch{};updateErrorTab();showErrors()}
+updateErrorTab()
+window.addEventListener?.('error',e=>recordError({operation:'App-Fehler',error:e.error||e.message,detail:e.filename?e.filename+':'+e.lineno+':'+e.colno:''}))
+window.addEventListener?.('unhandledrejection',e=>recordError({operation:'Unbehandelter Fehler',error:e.reason}))
 setInterval(()=>{updateLoading();showDiagnostics()},250)
 window.receive = (id, result, failure) => {
   const callback = pending.get(id)
   pending.delete(id)
-  if (callback) failure ? callback.reject(new Error(failure)) : callback.resolve(result)
+  if (callback) failure ? callback.reject(new Error(cleanError(failure))) : callback.resolve(result)
 }
 function transport(input) {
-  if (window.desktop) return window.desktop.request(input)
+  if (window.desktop) return window.desktop.request(input).catch(e=>{throw new Error(cleanError(e))})
   return new Promise((resolve,reject) => {
     pending.set(++seq,{resolve,reject})
     window.Android.request(seq,JSON.stringify(input))
   })
 }
-async function request(path='',body=null,download='',credentials=config) {
-  const route=path.split('?')[0].split('/').filter(Boolean)
-  const operation=(body?'POST ':'GET ')+({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien',account:'Kontostatus',models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download'}[route.at(-1)]||'Projekte')
+function requestContext(route,queryString,body){
+  if(route.length<2)return ''
+  const proj=projects.find(p=>p.id===route[0])
+  if(!proj)return ''
+  const cid=body?.chatId||new URLSearchParams(queryString).get('chatId')
+  const endpoint=route.at(-1)
+  const chat=cid?proj.chats?.find(c=>c.id===cid):
+    ['history','chat','steer','queue','interrupt','answer','archive','read','later'].includes(endpoint)?proj.chats?.find(c=>c.id==='main'):null
+  return chat?'Projekt: '+proj.name+' · Chat: '+chat.name:'Projekt: '+proj.name
+}
+async function request(path='',body=null,download='',credentials=config,extra=null) {
+  const [cleanPath,queryString='']=path.split('?')
+  const route=cleanPath.split('/').filter(Boolean)
+  const labelKey=route[1]==='images'?'images':route.at(-1)
+  const method=(body||extra?.uploadImage)?'POST':'GET'
+  const operation=method+' '+(routeNames[labelKey]||(body&&!route.length?'Projekt anlegen':'Projekte'))
+  const fullPath='/projects'+path
+  const url=(credentials?.url||'')+fullPath
   const entry={operation,time:Date.now(),started:performance.now()}
-  if(!download)runningRequests.add(entry)
+  if(!download&&!extra?.binaryDataUrl)runningRequests.add(entry)
   let result='OK'
-  try{return await transport({...credentials,path:'/projects'+path,body,download})}
-  catch(e){result='Fehler';throw e}
+  try{return await transport({...credentials,path:fullPath,body,download,...(extra||{})})}
+  catch(e){
+    result='Fehler'
+    recordError({
+      operation,error:e,method,url,
+      ms:(download||extra?.binaryDataUrl)?null:performance.now()-entry.started,
+      context:requestContext(route,queryString,body),
+      detail:download?'Datei: '+download:''
+    })
+    throw e
+  }
   finally{
     runningRequests.delete(entry)
-    if(!download)recordTiming({operation,time:entry.time,ms:performance.now()-entry.started,result})
+    if(!download&&!extra?.binaryDataUrl)recordTiming({operation,time:entry.time,ms:performance.now()-entry.started,result})
     showDiagnostics()
   }
 }
@@ -132,7 +256,7 @@ if(window.Android){
         $('updateStatus').textContent=title+' verfügbar. Android fragt beim ersten Mal nach der Installation aus dieser Quelle.'
         $('installUpdate').hidden=$('updateNotice').hidden=false
       }else $('updateStatus').textContent='Die App ist aktuell.'
-    }catch(e){$('updateStatus').textContent=e.message}
+    }catch(e){$('updateStatus').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Update-Prüfung',error:e})}
     finally{$('checkUpdate').disabled=false}
   }
   $('installUpdate').onclick=async()=>{
@@ -141,7 +265,7 @@ if(window.Android){
     try{
       await transport({installUpdate:available})
       $('updateStatus').textContent='Bestätige die Installation in Android.'
-    }catch(e){$('updateStatus').textContent=e.message}
+    }catch(e){$('updateStatus').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Update installieren',error:e})}
     finally{$('checkUpdate').disabled=$('installUpdate').disabled=false}
   }
   $('checkUpdate').onclick=checkUpdate
@@ -177,7 +301,7 @@ function newChat(id){
   $('chatMethod').value=projects.find(p=>p.id===id).auth
   $('newChatDialog').showModal()
 }
-$('cancelChat').onclick=()=>$('newChatDialog').close()
+$('cancelNewChat').onclick=()=>$('newChatDialog').close()
 $('newChatForm').onsubmit=async e=>{
   e.preventDefault()
   const id=newChatProject,button=$('createChat')
@@ -221,17 +345,19 @@ function select(id,cid) {
   if(id)expanded.add(id)
   if(cid)selectedChats.set(id,cid)
   $('prompt').value=drafts.get(draftKey())||''
-  error=''
   files=false
   usage=false
+  secretsTab=false
+  resetFileBrowser()
   resetView()
   $('login').hidden=true
+  if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(id,id?chatId():null,Boolean(id))
   render()
   refresh()
 }
 function renderQuestion(p){
   const form=$('questionForm'), q=selectedChat()?.progress?.question
-  form.hidden=!q||q.chatId!==chatId()||files||usage
+  form.hidden=!q||q.chatId!==chatId()||files||usage||secretsTab
   if(!q){
     form.replaceChildren()
     delete form.dataset.id
@@ -240,6 +366,10 @@ function renderQuestion(p){
   if(form.hidden||form.dataset.id===q.id)return
   form.dataset.id=q.id
   const agent=selectedChat()?.agent==='antigravity'?'Antigravity':'Codex'
+  if(q.secretRequest){
+    renderSecretQuestion(form,p,q,agent)
+    return
+  }
   form.replaceChildren(el('strong',q.permission?agent+' bittet um Freigabe':'Rückfrage von '+agent))
   const entries=Object.entries(q.fields)
   const controls=new Map()
@@ -304,8 +434,31 @@ function renderQuestion(p){
 }
 
 let byStatus=false
-$('chatSearch').oninput=renderTree
-$('showArchived').onchange=renderTree
+function syncSearchButton(){
+  const btn=$('toggleSearch')
+  const filtered=!!$('chatSearch').value.trim()||$('showArchived').checked
+  btn.classList?.toggle('filtered',filtered)
+}
+function setSearchOpen(open){
+  $('searchPanel').hidden=!open
+  $('toggleSearch').setAttribute?.('aria-expanded',String(open))
+  syncSearchButton()
+  if(open)$('chatSearch').focus?.()
+}
+$('toggleSearch').onclick=()=>setSearchOpen($('searchPanel').hidden)
+$('chatSearch').oninput=()=>{syncSearchButton();renderTree()}
+$('chatSearch').onkeydown=e=>{
+  if(e.key!=='Escape')return
+  if($('chatSearch').value){
+    $('chatSearch').value=''
+    syncSearchButton()
+    renderTree()
+  }else{
+    setSearchOpen(false)
+    $('toggleSearch').focus?.()
+  }
+}
+$('showArchived').onchange=()=>{syncSearchButton();renderTree()}
 $('archiveChat').onclick=async()=>{
   const chat=selectedChat(), id=current, origin=config
   if(!chat)return
@@ -318,7 +471,7 @@ $('archiveChat').onclick=async()=>{
     if(target)target.archived=archived
     if(archived&&current===id&&chatId()===chat.id)select()
     else render()
-  }catch(e){error=e.message;render()}
+  }catch{render()}
   finally{$('archiveChat').disabled=false;refreshList()}
 }
 $('markRead').onclick=()=>setReplyStatus('read')
@@ -331,8 +484,7 @@ async function setReplyStatus(action){
   $('markRead').disabled=$('saveLater').disabled=true
   try{
     await request('/'+current+'/'+action,body)
-    error=''
-  }catch(e){error=e.message;render()}
+  }catch{render()}
   finally{
     await refreshList()
     $('markRead').disabled=$('saveLater').disabled=false
@@ -457,11 +609,32 @@ function renderTree(){
 }
 
 function updateTurnActions(){
-  const hasText=!!$('prompt').value.trim()
-  $('interrupt').hidden=hasText
-  $('queue').hidden=$('steer').hidden=!hasText
+  const hasInput=!!$('prompt').value.trim()||(typeof currentDraftImages==='function'&&currentDraftImages().length>0)
+  $('interrupt').hidden=hasInput
+  $('queue').hidden=$('steer').hidden=!hasInput
 }
 $('prompt').oninput=updateTurnActions
+
+function renderChatActions(chat,hidden){
+  const bar=$('replyStatus'), buttons=$('chatActions')
+  const below=!hidden&&(isUnread(chat)||chat.savedForLater)
+  bar.hidden=!below
+  buttons.hidden=hidden
+  if(hidden)return
+  if(below&&buttons.parentNode!==bar)bar.append(buttons)
+  if(!below&&buttons.parentNode===bar)$('editChat').after(buttons)
+  $('saveLater').hidden=!chat.completedAt
+  $('saveLater').setAttribute('aria-pressed',String(!!chat.savedForLater))
+  $('archiveArrow').setAttribute('transform',chat.archived?'rotate(180 12 14.5)':'rotate(0)')
+  for(const [button,label] of [
+    [$('saveLater'),chat.savedForLater?'Vormerkung aufheben':'Für später vormerken'],
+    [$('archiveChat'),chat.archived?'Wiederherstellen':'Archivieren']
+  ]){
+    button.title=label
+    button.setAttribute('aria-label',label)
+    button.querySelector('span').textContent=label
+  }
+}
 
 function render(){
   const p=project(), chat=selectedChat(), progress=chat?.progress
@@ -471,29 +644,25 @@ function render(){
     if($(id).parentNode!==anchor.parentNode)anchor.before($(id))
   }
   renderTree()
-  $('replyStatus').hidden=files||usage||!chat||!!progress||actions.has(draftKey())
-  $('archiveChat').textContent=chat?.archived?'Wiederherstellen':'Archivieren'
-  $('saveLater').hidden=!chat?.completedAt
-  $('markRead').hidden=!isUnread(chat)&&!chat?.savedForLater
-  $('saveLater').textContent=chat?.savedForLater?'Vormerkung aufheben':'Für später vormerken'
-  $('editChat').hidden=!chat||files||usage
-  $('title').textContent=p&&!files&&!usage&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
+  if(typeof renderShareTarget==='function')renderShareTarget()
+  if(typeof renderAttachments==='function')renderAttachments()
+  const inChat=!files&&!usage&&!secretsTab
+  renderChatActions(chat,!inChat||!chat||!!progress||actions.has(draftKey()))
+  $('editChat').hidden=!chat||!inChat
+  $('title').textContent=p&&inChat&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p
   $('feed').dataset.agent=chat?.agent||p?.agent||'codex'
+  $('feed').classList.toggle('files-mode',!!p&&files)
   renderQuestion(p)
-  $('composer').hidden=!p||files||usage||!$('questionForm').hidden
+  $('composer').hidden=!p||!inChat||!$('questionForm').hidden
   $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
-  $('warning').textContent=error||(p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':'')
+  $('warning').textContent=p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':account.state==='error'?'ChatGPT-Anmeldung prüfen und erneut verbinden.':''
   $('warning').hidden=!$('warning').textContent
   $('account').textContent=account.state==='connected'?'ChatGPT abmelden':account.state==='pending'?'Anmeldung läuft …':account.state==='checking'?'Kontostatus wird geprüft …':'ChatGPT anmelden'
   $('account').disabled=account.state==='pending'||account.state==='checking'||!!accountRequest?.manual
   $('accountStatus').textContent=({connected:'Angemeldet',pending:'Anmeldung läuft …',checking:'Kontostatus wird geprüft …',error:'Anmeldung fehlgeschlagen',disconnected:'Nicht angemeldet'})[account.state]||''
   $('login').hidden=!account.code
   $('code').textContent=account.code||''
-  if(account.state==='error'&&!error){
-    $('warning').textContent='ChatGPT-Anmeldung prüfen und erneut verbinden.'
-    $('warning').hidden=false
-  }
   if(!p){
     $('feed').replaceChildren(empty('Dein erstes Projekt','Lege ein Projekt an, um mit dem Agenten zu arbeiten.',true))
     return
@@ -501,8 +670,9 @@ function render(){
   const auth=chat?.auth||p.auth
   $('auth').textContent=Array.from($('method').options).find(o=>o.value===auth)?.text||auth
   $('usageTab').classList.toggle('selected',usage)
-  $('chatTab').classList.toggle('selected',!files&&!usage)
+  $('chatTab').classList.toggle('selected',inChat)
   $('filesTab').classList.toggle('selected',files)
+  $('secretsTab').classList.toggle('selected',secretsTab)
   const task=actions.get(draftKey())||actions.get(current)
   const busy=!!(progress||task||(p.exclusive??p.busy))
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
@@ -510,6 +680,7 @@ function render(){
   $('waiting').textContent=(progress?.queued||[]).map((text,i)=>(i+1)+'. '+text).join('\n')
   $('send').hidden=!$('turnActions').hidden
   updateTurnActions()
+  window.updateSpeechActions?.()
   $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   renderModels({...p,...(chatId()==='main'?{}:chat)},busy)
@@ -585,9 +756,21 @@ function historyNodes(data,feed){
     box.append(el('summary',title))
     return box
   }
-  function message(text,cls,time){
-    const node=el('article',text,cls)
-    renderMessage(node)
+  function message(text,cls,time,images){
+    const node=el('article',text||'',cls)
+    if(text)renderMessage(node)
+    if(images?.length){
+      const strip=el('div','','message-images')
+      for(const img of images){
+        const btn=el('button','','chat-image')
+        btn.type='button'
+        btn.title=img.name||'Bild'
+        btn.append(el('span',img.name||'Bild','chat-image-label'))
+        if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:true})
+        strip.append(btn)
+      }
+      node.append(strip)
+    }
     stamp(node,time)
     nodes.push(node)
   }
@@ -596,7 +779,14 @@ function historyNodes(data,feed){
     const output=event._meta?.terminal_output_delta??event._meta?.terminal_output
     if(typeof output?.data==='string')call.terminal+=output.data
   }
-  let start,first,answer,chunk
+  function isReview(call){
+    return /^guardian[ _-]+review\b/i.test(call.info.title||call.info.kind||'')
+  }
+  function toolOutput({info,terminal}){
+    return info.content?.map(item=>item.type==='terminal'?terminal:item.content?.text??toolText(item))
+      .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
+  }
+  let start,first,answer,chunk,previousTool
   function flush(){
     if(!chunk)return
     message(chunk.text,'agent',chunk.time)
@@ -615,7 +805,7 @@ function historyNodes(data,feed){
     }
     if(e.role==='user'){
       flush()
-      message(e.text,'you',time)
+      message(e.text,'you',time,e.images)
       start=time
       first=nodes.length
       answer=undefined
@@ -629,10 +819,16 @@ function historyNodes(data,feed){
     }else if(['tool_call','tool_call_update'].includes(e.sessionUpdate)){
       flush()
       const node=el('div','','tool')
-      const call={info:{},node,seq,terminal:''}
+      const call={info:{},node,seq,terminal:'',reviews:[]}
       mergeTool(call,e)
       calls.set(e.toolCallId,call)
+      const previous=previousTool
+      if(previous&&previous.node===nodes.at(-1)&&!isReview(previous)&&isReview(call)){
+        previous.reviews.push(call)
+        continue
+      }
       tools.push(call)
+      previousTool=call
       nodes.push(node)
     }else if(e.permissionGranted||e.permission){
       flush()
@@ -640,7 +836,15 @@ function historyNodes(data,feed){
       const label={allow_once:'Einmalige Freigabe erteilt',task:'Für diesen Auftrag freigegeben',
         allow_always:'Dauerfreigabe an Antigravity gesendet',cancelled:'Berechtigungsanfrage abgelehnt'}
       nodes.push(el('div',label[scope]||'Freigabe gesendet','tool'))
+    }else if(e.secretDecision){
+      flush()
+      const name=e.secretName||''
+      const label=e.secretDecision==='granted'
+        ?'Secret „'+name+'“ freigegeben (/home/runner/.secrets/'+name+')'
+        :'Secret-Anfrage für „'+name+'“ abgelehnt'
+      nodes.push(el('div',label,'tool'))
     }else if(e.stopReason){
+      previousTool=null
       flush()
       if(e.stopReason!=='end_turn')nodes.push(el('div',e.stopReason,'tool'))
       else if(start!=null&&answer===nodes.length-1){
@@ -655,36 +859,72 @@ function historyNodes(data,feed){
     }
   }
   flush()
-  for(const {info,node,seq,terminal} of tools){
-    const title=info.title||info.kind||'Werkzeug'
-    const input=toolText(info.rawInput)
-    const preview=title.replace(/\s+/g,' ').slice(0,90)
-    if(input||preview!==title){
-      const request=fold('in'+seq,preview+(preview!==title?' …':''),'')
-      request.append(el('pre',[title,input].filter(Boolean).join('\n')))
-      node.append(request)
-    }else node.append(el('div','› '+title))
-    const output=info.content?.map(item=>item.type==='terminal'?terminal:item.content?.text??toolText(item))
-      .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
-    if(output||['completed','failed'].includes(info.status)){
-      const result=fold('out'+seq,info.status==='failed'?'Fehler':'Antwort','')
-      result.append(el('pre',output||'Keine Ausgabe'))
-      node.append(result)
+  for(const call of tools){
+    const {info,node,seq,reviews}=call
+    const actions=reviews.length?el('div','','tool-actions'):node
+    if(isReview(call))reviews.unshift(call)
+    else {
+      const title=info.title||info.kind||'Werkzeug'
+      const input=toolText(info.rawInput)
+      const preview=title.replace(/\s+/g,' ').slice(0,90)
+      if(input||preview!==title){
+        const request=fold('in'+seq,preview+(preview!==title?' …':''),'')
+        request.append(el('pre',[title,input].filter(Boolean).join('\n')))
+        node.append(request)
+      }else node.append(el('div','› '+title))
+      const output=toolOutput(call)
+      if(output||['completed','failed'].includes(info.status)){
+        const result=fold('out'+seq,info.status==='failed'?'Fehler':'Antwort','')
+        result.append(el('pre',output||'Keine Ausgabe'))
+        actions.append(result)
+      }
     }
+    for(const review of reviews){
+      const {title,rawInput,status}=review.info
+      const box=fold('review'+review.seq,status==='failed'?'Guardian Review (Fehler)':'Guardian Review','')
+      const details=[title,toolText(rawInput),toolOutput(review)||status].filter(Boolean)
+      box.append(el('pre',details.join('\n')))
+      actions.append(box)
+    }
+    if(actions!==node)node.append(actions)
   }
   return nodes
 }
 
 function show(data,p) {
   const started=performance.now()
-  const task=actions.get(draftKey())
-  const signature=JSON.stringify([draftKey(),files,usage,data,task?.requestId])
+  const key=draftKey(), task=actions.get(key)
+  if(!files&&!usage&&!secretsTab&&Array.isArray(data)){
+    if(task?.requestId&&data.some(row=>row.event.requestId===task.requestId))task.accepted=true
+    const entry=restored.get(key)
+    if(entry&&data.some(row=>row.event.requestId===entry.requestId)){
+      restored.delete(key)
+      if(entry.text&&drafts.get(key)===entry.text)drafts.delete(key)
+      if(entry.text&&$('prompt').value===entry.text){$('prompt').value='';updateTurnActions()}
+      if(entry.hadImages&&typeof setDraftImages==='function'){setDraftImages(key,[]);renderAttachments();updateTurnActions()}
+    }
+  }
+  const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
+  const signature=JSON.stringify([key,files,usage,secretsTab,data,task?.requestId,limitsSnap])
   if(signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
   lastView=signature
+  if(usage)lastUsageData=data
+  if(files){
+    renderFilesView(data,p,feed)
+    recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
+    return
+  }
+  if(secretsTab){
+    renderProjectSecretsView(data,p,feed)
+    if(scroll)feed.scrollTop=0
+    recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
+    return
+  }
   const nodes=[]
   if(usage) {
+    nodes.push(...limitsNodes(()=>loadLimits(true),true))
     const fmt=n=>n==null?'–':n.toLocaleString('de-DE')
     const row=(label,n)=>{
       const line=el('div','','file metric')
@@ -706,38 +946,38 @@ function show(data,p) {
     for(const entry of [...data.prompts].reverse()){
       row(new Date(entry.time*1000).toLocaleString('de-DE')+' · '+(entry.model||'Standardmodell'),entry.usage?fmt(entry.usage.totalTokens)+' Token':'Keine Messung')
     }
-  } else if(files) {
-    for(const [path,item] of Object.entries(data)){
-      const b=el('button','','file')
-      b.append(el('span',path),el('time',item.size.toLocaleString('de-DE')+' B'),el('b','↓'))
-      b.onclick=async()=>{
-        b.disabled=true
-        try{await request('/'+p.id+'/download?path='+encodeURIComponent(path),null,path.split('/').pop())}
-        catch(e){error=e.message;render()}finally{b.disabled=false}
-      }
-      nodes.push(b)
-    }
-    if(!nodes.length)nodes.push(empty('Keine gesicherten Dateien','Beim Stoppen wird der Arbeitsordner gesichert.'))
-    else nodes.unshift(el('small','LETZTE SICHERUNG'))
   } else {
     nodes.push(...historyNodes(data,feed))
-    if(task?.prompt&&!data.some(row=>row.event.requestId===task.requestId)){
-      const pending=el('article',task.prompt,'you pending')
-      renderMessage(pending)
+    if((task?.prompt||task?.previewImages?.length)&&!data.some(row=>row.event.requestId===task.requestId)){
+      const pending=el('article',task.prompt||'','you pending')
+      if(task.prompt)renderMessage(pending)
+      if(task.previewImages?.length){
+        const strip=el('div','','message-images')
+        for(const img of task.previewImages){
+          const btn=el('button','','chat-image')
+          btn.type='button'
+          btn.title=img.name||'Bild'
+          btn.append(el('span',img.name||'Bild','chat-image-label'))
+          if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:false})
+          strip.append(btn)
+        }
+        pending.append(strip)
+      }
       stamp(pending,task.started)
       nodes.push(pending)
     }
     if(!nodes.length)nodes.push(empty('Woran arbeiten wir?','Sende die erste Aufgabe für „'+p.name+'“.'))
   }
   feed.replaceChildren(...nodes)
-  if(scroll)feed.scrollTop=(files||usage)?0:feed.scrollHeight
+  if(scroll)feed.scrollTop=usage?0:feed.scrollHeight
   recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
 }
-const tabName=()=>usage?'usage':files?'files':'history'
-const viewKey=()=>current?current+'/'+tabName()+(tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
+const tabName=()=>usage?'usage':files?'files':secretsTab?'secrets':'history'
+const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1':tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
 function resetView(){
   lastView=''
   loadedView=''
+  lastUsageData=null
   viewFailed=false
   $('feed').replaceChildren()
   updateLoading()
@@ -748,7 +988,7 @@ function updateLoading(){
   $('loading').hidden=!loading
   $('feed').setAttribute('aria-busy',String(loading))
   if(loading){
-    $('loadingText').textContent=({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien'})[tabName()]+' wird geladen …'
+    $('loadingText').textContent=({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien',secrets:'Secrets'})[tabName()]+' wird geladen …'
     $('loadingElapsed').textContent=task?duration(performance.now()-task.started):''
   }
 }
@@ -758,8 +998,12 @@ async function refreshList(){
   listRequest=task
   try{
     const list=await request()
-    if(config===origin&&listRequest===task){projects=list;render()}
-  }catch(e){if(config===origin){error=e.message;render()}}
+    if(config===origin&&listRequest===task){
+      projects=list
+      if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!usage),actions})
+      render()
+    }
+  }catch{}
   finally{if(listRequest===task)listRequest=null}
 }
 async function refreshAccount(){
@@ -773,7 +1017,7 @@ async function refreshAccount(){
     account=info
     $('serverVersion').textContent=account.serverVersion||'unbekannt'
     render()
-  }catch(e){if(config===origin&&accountRequest===task){if(account.state==='checking')account={state:'error'};error=e.message;render()}}
+  }catch{if(config===origin&&accountRequest===task&&account.state==='checking'){account={state:'error'};render()}}
   finally{if(accountRequest===task)accountRequest=null}
 }
 async function refreshView(){
@@ -790,7 +1034,7 @@ async function refreshView(){
       loadedView=key
       viewFailed=false
     }
-  }catch(e){if(config===origin&&viewRequests===requests&&viewKey()===key){viewFailed=true;error=e.message;render()}}
+  }catch{if(config===origin&&viewRequests===requests&&viewKey()===key){viewFailed=true;render()}}
   finally{requests.delete(key);updateLoading()}
 }
 function refresh(){
@@ -798,6 +1042,165 @@ function refresh(){
   refreshList()
   refreshAccount()
 }
+let limitsData=null, limitsError='', limitsLoading=false, limitsOrigin=null, limitsLoadedAt=0, limitsRequest=null, lastUsageData=null
+function formatReset(resetsAt,now=Date.now()){
+  if(!Number.isFinite(resetsAt)||resetsAt<=0)return ''
+  const diff=Math.round(resetsAt-now/1000)
+  const date=new Date(resetsAt*1000)
+  const clock=date.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})
+  if(diff<=0)return 'Reset in Kürze'
+  if(diff<3600){
+    const mins=Math.max(1,Math.round(diff/60))
+    return 'Reset in '+mins+' Min. ('+clock+')'
+  }
+  if(diff<86400){
+    const hrs=Math.floor(diff/3600)
+    let mins=Math.round((diff%3600)/60)
+    const rel=mins===60?(hrs+1)+' Std.':mins?hrs+' Std. '+mins+' Min.':hrs+' Std.'
+    return 'Reset in '+rel+' ('+clock+')'
+  }
+  const days=Math.round(diff/86400)
+  const dayStr=date.toLocaleDateString('de-DE',{weekday:'short',day:'2-digit',month:'2-digit'})
+  return 'Reset '+dayStr+', '+clock+' (in '+(days===1?'1 Tag':days+' Tagen')+')'
+}
+function providerCard(title,info,now=Date.now()){
+  const card=el('div','','quota-card')
+  const head=el('div','','quota-head')
+  head.append(el('strong',title))
+  if(info?.plan)head.append(el('span',info.plan,'quota-badge'))
+  card.append(head)
+  if(!info||info.state==='disconnected'){
+    card.append(el('p','Nicht angemeldet. Unter Einstellungen → Konten anmelden.','quota-note'))
+    return card
+  }
+  if(info.state==='pending'){
+    card.append(el('p','Anmeldung läuft …','quota-note'))
+    return card
+  }
+  if(info.state==='error'){
+    card.append(el('p',info.error||'Kontingent konnte nicht geladen werden.','quota-error'))
+    return card
+  }
+  if(info.description)card.append(el('p',info.description,'quota-note'))
+  const groups=info.groups||[]
+  const showGroupTitles=groups.length>1||(groups.length===1&&groups[0].name&&groups[0].name!=='Codex'&&groups[0].name!=='Antigravity')
+  for(const group of groups){
+    const box=el('div','','quota-group')
+    if(showGroupTitles&&group.name)box.append(el('div',group.name,'quota-group-title'))
+    if(group.description)box.append(el('p',group.description,'quota-note'))
+    for(const win of group.windows||[]){
+      const item=el('div','','quota-window')
+      const row=el('div','','quota-row')
+      row.append(el('span',win.label||'Kontingent'))
+      const pct=Number.isFinite(win.usedPercent)?Math.max(0,Math.min(100,Math.round(win.usedPercent))):null
+      const level=pct==null?'':pct>=90?'high':pct>=70?'warn':''
+      const value=win.disabled?'Deaktiviert':pct!=null?pct+' % verbraucht':win.remainingAmount!=null?win.remainingAmount.toLocaleString('de-DE')+' übrig':'–'
+      row.append(el('b',value,level))
+      item.append(row)
+      if(pct!=null&&!win.disabled){
+        const bar=el('div','','quota-bar')
+        const fill=el('div','','quota-fill'+(level?' '+level:''))
+        fill.style.width=pct+'%'
+        bar.append(fill)
+        item.append(bar)
+      }
+      const reset=formatReset(win.resetsAt,now)
+      if(reset)item.append(el('time',reset))
+      if(win.description)item.append(el('p',win.description,'quota-note'))
+      box.append(item)
+    }
+    card.append(box)
+  }
+  if(!groups.length&&!info.description)card.append(el('p','Keine Kontingentdaten verfügbar.','quota-note'))
+  return card
+}
+function limitsNodes(onRefresh,withHeading=false,now=Date.now()){
+  const currentData=limitsOrigin===config?limitsData:null
+  const currentError=limitsOrigin===config?limitsError:''
+  const section=el('div','','quota-section')
+  if(withHeading){
+    const header=el('div','','quota-header')
+    header.append(el('small','ABO-KONTINGENTE'))
+    const btn=el('button',limitsLoading?'Wird geladen …':'Aktualisieren')
+    btn.type='button'
+    btn.disabled=limitsLoading
+    btn.onclick=onRefresh
+    header.append(btn)
+    section.append(header)
+  }
+  if(currentError)section.append(el('p',currentError,'quota-error'))
+  if(!currentData){
+    if(limitsLoading)section.append(el('p','Kontingente werden geladen …','quota-note'))
+    else if(!currentError)section.append(el('p','Noch nicht geladen.','quota-note'))
+    return [section]
+  }
+  section.append(
+    providerCard('ChatGPT (Codex)',currentData.chatgpt,now),
+    providerCard('Antigravity (Google)',currentData.antigravity,now)
+  )
+  if(Number.isFinite(currentData.fetchedAt)){
+    section.append(el('time','Stand: '+new Date(currentData.fetchedAt*1000).toLocaleTimeString('de-DE')))
+  }
+  return [section]
+}
+function renderLimitsDialog(){
+  const dialog=$('limitsDialog')
+  if(!dialog)return
+  if($('refreshLimits')){
+    $('refreshLimits').disabled=limitsLoading
+    $('refreshLimits').textContent=limitsLoading?'Wird geladen …':'Aktualisieren'
+  }
+  if(dialog.open)$('limitsContent').replaceChildren(...limitsNodes(()=>loadLimits(true),false))
+}
+function resetLimitsCache(){
+  limitsLoadedAt=0
+  limitsData=null
+  limitsError=''
+}
+async function loadLimits(force=false){
+  if(!config)return
+  if(limitsOrigin!==config){
+    limitsOrigin=config
+    resetLimitsCache()
+    limitsRequest=null
+  }
+  if(limitsRequest&&!force)return
+  if(!force&&limitsData&&Date.now()-limitsLoadedAt<60000){
+    renderLimitsDialog()
+    return
+  }
+  const origin=config, task={}
+  limitsRequest=task
+  limitsLoading=true
+  limitsError=''
+  renderLimitsDialog()
+  if(usage&&current&&lastUsageData)show(lastUsageData,project())
+  try{
+    const data=await request('/limits'+(force?'?refresh=1':''))
+    if(config!==origin||limitsRequest!==task)return
+    limitsData=data
+    limitsLoadedAt=Date.now()
+    limitsError=''
+  }catch(e){
+    if(config!==origin||limitsRequest!==task)return
+    limitsError=e.message
+  }finally{
+    if(limitsRequest===task){
+      limitsRequest=null
+      limitsLoading=false
+      renderLimitsDialog()
+      if(usage&&current&&lastUsageData)show(lastUsageData,project())
+    }
+  }
+}
+$('limits').onclick=()=>{
+  if(!config)return
+  $('limitsDialog').showModal()
+  renderLimitsDialog()
+  loadLimits(false)
+}
+$('refreshLimits').onclick=()=>loadLimits(true)
+$('closeLimits').onclick=()=>$('limitsDialog').close()
 async function manageLogin(){
   const origin=config
   const logout=account.state==='connected'
@@ -805,27 +1208,741 @@ async function manageLogin(){
   const task={manual:true}
   accountRequest=task
   $('account').disabled=true
-  error=''
   $('accountProblem').hidden=true
   try{
     const info=await request('/account',{action:logout?'logout':'login'})
+    resetLimitsCache()
     if(config===origin){
       account=info
       if(!logout&&info.state==='pending')$('connection').close()
     }
-  }catch(e){if(config===origin){error=e.message;$('accountProblem').textContent=e.message;$('accountProblem').hidden=false}}
+  }catch(e){if(config===origin){$('accountProblem').textContent=e.message;$('accountProblem').hidden=false}}
   finally{if(accountRequest===task)accountRequest=null;render()}
 }
 $('account').onclick=manageLogin
 $('verify').onclick=()=>transport({login:true})
 function selectTab(tab){
   if(tab===tabName())return
-  usage=tab==='usage';files=tab==='files'
+  usage=tab==='usage';files=tab==='files';secretsTab=tab==='secrets'
+  if(files)resetFileBrowser()
+  if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(current,current?chatId():null,Boolean(current&&!files&&!usage&&!secretsTab))
   resetView();render();refreshView()
+  if(usage)loadLimits(false)
 }
 $('usageTab').onclick=()=>selectTab('usage')
 $('chatTab').onclick=()=>selectTab('history')
 $('filesTab').onclick=()=>selectTab('files')
+$('secretsTab').onclick=()=>selectTab('secrets')
+
+function formatBytes(bytes){
+  if(!Number.isFinite(bytes))return '–'
+  if(bytes<1024)return bytes+' B'
+  if(bytes<1048576)return (bytes/1024).toFixed(bytes<10240?1:0).replace('.',',')+' KB'
+  return (bytes/1048576).toFixed(1).replace('.',',')+' MB'
+}
+function fileBadge(path){
+  const name=path.split('/').pop()||''
+  const dot=name.lastIndexOf('.')
+  const ext=dot>0?name.slice(dot+1).toLowerCase():''
+  if(['png','jpg','jpeg','gif','webp','bmp','ico'].includes(ext))return 'IMG'
+  if(['md','markdown','mdx'].includes(ext))return 'MD'
+  if(ext&&ext.length<=4)return ext.toUpperCase()
+  return 'FILE'
+}
+function buildFileTree(filesObj,query=''){
+  const needle=query.trim().toLowerCase()
+  const root={name:'',path:'',dirs:new Map(),files:[],count:0}
+  for(const [path,item] of Object.entries(filesObj||{})){
+    if(needle&&!path.toLowerCase().includes(needle))continue
+    const parts=path.split('/')
+    let node=root
+    node.count++
+    for(let i=0;i<parts.length-1;i++){
+      const part=parts[i]
+      const dirPath=node.path?node.path+'/'+part:part
+      if(!node.dirs.has(part))node.dirs.set(part,{name:part,path:dirPath,dirs:new Map(),files:[],count:0})
+      node=node.dirs.get(part)
+      node.count++
+    }
+    node.files.push({name:parts.at(-1),path,size:item.size||0,mtime:item.mtime})
+  }
+  const sortNode=node=>{
+    const dirs=[...node.dirs.values()].sort((a,b)=>a.name.localeCompare(b.name,'de'))
+    dirs.forEach(sortNode)
+    node.sortedDirs=dirs
+    node.files.sort((a,b)=>a.name.localeCompare(b.name,'de'))
+    return node
+  }
+  return sortNode(root)
+}
+let fileBrowser={query:'',selectedPath:null,source:'snapshot',files:{},truncated:false,preview:null,openDirs:new Set(),initializedDirs:false,previewSeq:0}
+function resetFileBrowser(){
+  fileBrowser={query:'',selectedPath:null,source:'snapshot',files:{},truncated:false,preview:null,openDirs:new Set(),initializedDirs:false,previewSeq:0}
+}
+function readFileAsBase64(file){
+  return new Promise((resolve,reject)=>{
+    if(!file)return reject(Error('Bitte eine Datei auswählen.'))
+    if(file.size===0)return reject(Error('Die gewählte Datei ist leer.'))
+    if(file.size>512*1024)return reject(Error('Datei ist zu groß (maximal 512 KB).'))
+    const reader=new FileReader()
+    reader.onload=()=>{
+      const result=String(reader.result||'')
+      const idx=result.indexOf(',')
+      resolve(idx>=0?result.slice(idx+1):'')
+    }
+    reader.onerror=()=>reject(Error('Datei konnte nicht gelesen werden.'))
+    reader.readAsDataURL(file)
+  })
+}
+async function downloadProjectFile(p,path,source,button){
+  if(button)button.disabled=true
+  try{
+    const qs='path='+encodeURIComponent(path)+(source==='live'?'&source=live':'')
+    await request('/'+p.id+'/download?'+qs,null,path.split('/').pop())
+  }catch{}
+  finally{if(button)button.disabled=false}
+}
+async function openFilePreview(p,path,source){
+  const seqId=++fileBrowser.previewSeq
+  fileBrowser.selectedPath=path
+  fileBrowser.preview={path,source,loading:true,error:'',data:null,rawMode:false}
+  paintFilesView(p,$('feed'))
+  try{
+    const data=await request('/'+p.id+'/file?path='+encodeURIComponent(path)+'&source='+encodeURIComponent(source))
+    if(fileBrowser.previewSeq!==seqId||current!==p.id||!files)return
+    fileBrowser.preview={path,source,loading:false,error:'',data,rawMode:false}
+    paintFilesView(p,$('feed'))
+  }catch(e){
+    if(fileBrowser.previewSeq!==seqId||current!==p.id||!files)return
+    fileBrowser.preview={path,source,loading:false,error:e.message,data:null,rawMode:false}
+    paintFilesView(p,$('feed'))
+  }
+}
+function renderFilesView(raw,p,feed){
+  const wrapped=raw&&typeof raw==='object'&&'files' in raw&&typeof raw.files==='object'
+  fileBrowser.source=wrapped?raw.source:'snapshot'
+  fileBrowser.files=wrapped?raw.files:(raw||{})
+  fileBrowser.truncated=wrapped?!!raw.truncated:false
+  if(!fileBrowser.initializedDirs){
+    fileBrowser.initializedDirs=true
+    const topDirs=new Set(Object.keys(fileBrowser.files).filter(k=>k.includes('/')).map(k=>k.split('/')[0]))
+    if(topDirs.size<=3){
+      for(const d of topDirs)if(d!=='node_modules')fileBrowser.openDirs.add(d)
+    }
+  }
+  if(fileBrowser.selectedPath&&!(fileBrowser.selectedPath in fileBrowser.files)){
+    fileBrowser.selectedPath=null
+    fileBrowser.preview=null
+  }
+  paintFilesView(p,feed)
+}
+function paintFilesView(p,feed){
+  const entries=Object.entries(fileBrowser.files)
+  if(!entries.length){
+    const title=fileBrowser.source==='live'?'Noch keine Dateien im Workspace':'Keine gesicherten Dateien'
+    const desc=fileBrowser.source==='live'?'Sobald der Agent Dateien erstellt, erscheinen sie hier live.':'Starte die VM oder sichere das Projekt beim Stoppen.'
+    feed.replaceChildren(empty(title,desc))
+    return
+  }
+  const totalBytes=entries.reduce((sum,[,item])=>sum+(item.size||0),0)
+  const toolbar=el('div','','files-toolbar')
+  const badge=el('span',fileBrowser.source==='live'?'Live auf der VM':'Letzte Sicherung','source-badge'+(fileBrowser.source==='live'?' live':''))
+  const summary=el('span',entries.length.toLocaleString('de-DE')+' '+(entries.length===1?'Datei':'Dateien')+' · '+formatBytes(totalBytes)+(fileBrowser.truncated?' (begrenzt)':''),'files-summary')
+  const search=el('input','','files-search')
+  search.type='search'
+  search.placeholder='Dateien filtern …'
+  search.setAttribute('aria-label','Dateien filtern')
+  search.value=fileBrowser.query
+  const reloadBtn=el('button','↻','icon-btn')
+  reloadBtn.type='button'
+  reloadBtn.title='Dateiliste aktualisieren'
+  reloadBtn.setAttribute('aria-label','Dateiliste aktualisieren')
+  reloadBtn.onclick=()=>{lastView='';refreshView()}
+  toolbar.append(badge,summary,search,reloadBtn)
+
+  const split=el('div','','files-split'+(fileBrowser.selectedPath?' has-preview':''))
+  const treePane=el('div','','files-tree')
+  const treeScroll=el('div','','files-tree-scroll')
+  treePane.append(treeScroll)
+  const previewPane=el('div','','files-preview')
+  split.append(treePane,previewPane)
+
+  function renderTreeNodes(){
+    const tree=buildFileTree(fileBrowser.files,fileBrowser.query)
+    if(!tree.count){
+      treeScroll.replaceChildren(el('p','Keine passenden Dateien gefunden.','muted-note'))
+      return
+    }
+    const searching=!!fileBrowser.query.trim()
+    function buildBranch(node){
+      const frag=document.createDocumentFragment()
+      for(const dir of node.sortedDirs){
+        const open=searching||fileBrowser.openDirs.has(dir.path)
+        const wrap=el('div','','tree-dir')
+        const btn=el('button','','tree-dir-btn')
+        btn.type='button'
+        btn.setAttribute('aria-expanded',String(open))
+        btn.append(el('span',open?'▾':'▸','chev'),el('span',dir.name,'folder-name'),el('span',String(dir.count),'folder-count'))
+        btn.onclick=()=>{
+          if(fileBrowser.openDirs.has(dir.path))fileBrowser.openDirs.delete(dir.path)
+          else fileBrowser.openDirs.add(dir.path)
+          renderTreeNodes()
+        }
+        wrap.append(btn)
+        if(open){
+          const kids=el('div','','tree-children')
+          kids.append(buildBranch(dir))
+          wrap.append(kids)
+        }
+        frag.append(wrap)
+      }
+      for(const file of node.files){
+        const row=el('div','','tree-file-row'+(fileBrowser.selectedPath===file.path?' active':''))
+        const openBtn=el('button','','tree-file-open')
+        openBtn.type='button'
+        openBtn.title=file.path
+        openBtn.append(el('span',fileBadge(file.path),'file-badge'),el('span',file.name,'file-name'),el('span',formatBytes(file.size),'file-size'))
+        openBtn.onclick=()=>openFilePreview(p,file.path,fileBrowser.source)
+        const dlBtn=el('button','↓','tree-dl')
+        dlBtn.type='button'
+        dlBtn.title='Herunterladen'
+        dlBtn.setAttribute('aria-label',file.name+' herunterladen')
+        dlBtn.onclick=e=>{e.stopPropagation();downloadProjectFile(p,file.path,fileBrowser.source,dlBtn)}
+        row.append(openBtn,dlBtn)
+        frag.append(row)
+      }
+      return frag
+    }
+    treeScroll.replaceChildren(buildBranch(tree))
+  }
+  search.oninput=()=>{fileBrowser.query=search.value;renderTreeNodes()}
+  renderTreeNodes()
+
+  const pv=fileBrowser.preview
+  if(!pv){
+    const ph=el('div','','preview-placeholder')
+    ph.append(el('h3','Dateivorschau'),el('p','Wähle links eine Datei aus, um Text, Code, Markdown oder Bilder direkt anzuzeigen.'))
+    previewPane.replaceChildren(ph)
+  }else{
+    const head=el('div','','preview-head')
+    const backBtn=el('button','← Liste','preview-back')
+    backBtn.type='button'
+    backBtn.onclick=()=>{fileBrowser.selectedPath=null;fileBrowser.preview=null;paintFilesView(p,feed)}
+    const pathLabel=el('span',pv.path,'preview-path')
+    const actionsRow=el('div','','preview-actions')
+    const dl=el('button','↓ Herunterladen')
+    dl.type='button'
+    dl.onclick=()=>downloadProjectFile(p,pv.path,pv.source,dl)
+    head.append(backBtn,pathLabel)
+    if(pv.data){
+      const lines=pv.data.encoding==='utf8'?pv.data.content.split('\n').length:null
+      head.append(el('span',formatBytes(pv.data.size)+(lines?' · '+lines.toLocaleString('de-DE')+' Zeilen':''),'preview-meta'))
+      if(pv.data.kind==='markdown'){
+        const toggle=el('button',pv.rawMode?'Vorschau':'Quelltext')
+        toggle.type='button'
+        toggle.onclick=()=>{pv.rawMode=!pv.rawMode;paintFilesView(p,feed)}
+        actionsRow.append(toggle)
+      }
+      if(pv.data.encoding==='utf8'&&navigator.clipboard?.writeText){
+        const copy=el('button','Kopieren')
+        copy.type='button'
+        copy.onclick=async()=>{
+          try{await navigator.clipboard.writeText(pv.data.content);copy.textContent='Kopiert ✓';setTimeout(()=>{copy.textContent='Kopieren'},1500)}
+          catch{}
+        }
+        actionsRow.append(copy)
+      }
+    }
+    actionsRow.append(dl)
+    head.append(actionsRow)
+
+    const body=el('div','','preview-body')
+    if(pv.loading){
+      body.append(el('p','Datei wird geladen …','muted-note'))
+    }else if(pv.error){
+      body.append(el('div',pv.error,'inline-error'))
+    }else if(pv.data){
+      if(pv.data.truncated){
+        body.append(el('div','Vorschau gekürzt (erste 256 KB). Für die vollständige Datei herunterladen.','preview-notice'))
+      }
+      if(pv.data.kind==='image'){
+        const wrap=el('div','','preview-image-wrap')
+        const img=el('img','','preview-image')
+        img.src='data:'+pv.data.mime+';base64,'+pv.data.content
+        img.alt=pv.path
+        wrap.append(img)
+        body.append(wrap)
+      }else if(pv.data.kind==='markdown'&&!pv.rawMode){
+        const art=el('article',pv.data.content,'preview-markdown')
+        renderMessage(art)
+        body.append(art)
+      }else if(pv.data.encoding==='utf8'){
+        const pre=el('pre','','code-view')
+        const lines=pv.data.content.split('\n')
+        const frag=document.createDocumentFragment()
+        for(let i=0;i<lines.length;i++){
+          const row=el('div','','code-line')
+          row.append(el('span',String(i+1),'code-ln'),el('span',lines[i]||' ','code-txt'))
+          frag.append(row)
+        }
+        pre.append(frag)
+        body.append(pre)
+      }else{
+        const ph=el('div','','preview-placeholder')
+        ph.append(
+          el('h3',pv.data.kind==='too_large'?'Datei zu groß für die Vorschau':'Binärdatei'),
+          el('p',pv.data.mime+' · '+formatBytes(pv.data.size)),
+        )
+        const bigDl=el('button','↓ Datei herunterladen','primary')
+        bigDl.type='button'
+        bigDl.onclick=()=>downloadProjectFile(p,pv.path,pv.source,bigDl)
+        ph.append(bigDl)
+        body.append(ph)
+      }
+    }
+    previewPane.replaceChildren(head,body)
+  }
+  const focused=document.activeElement?.classList?.contains('files-search')
+  const pos=focused?document.activeElement.selectionStart:null
+  feed.replaceChildren(toolbar,split)
+  if(focused){search.focus();if(pos!=null)search.setSelectionRange(pos,pos)}
+}
+
+function renderProjectSecretsView(data,p,feed){
+  const wrap=el('div','','secrets-view')
+  const dir=data.directory||'/home/runner/.secrets'
+  const grantedSet=new Set(data.granted||[])
+  const available=data.available||[]
+  const byName=new Map(available.map(item=>[item.name,item]))
+
+  const banner=el('div','','secrets-banner')
+  const info=el('p','')
+  info.append('Freigegebene Secrets liegen auf der VM unter ',el('code',dir+'/<name>'),' (0600) – nie im Chatverlauf und nie in der Storage Box.')
+  const pill=el('span',data.vmRunning?'VM aktiv · Sofort synchronisiert':'VM aus · Übertragung beim Start','source-badge'+(data.vmRunning?' live':''))
+  banner.append(info,pill)
+  wrap.append(banner)
+
+  const grantedSec=el('section','','secrets-section')
+  grantedSec.append(el('h3','Für dieses Projekt freigegeben ('+grantedSet.size+')'))
+  if(!grantedSet.size){
+    grantedSec.append(el('p','Noch keine Secrets für dieses Projekt freigegeben.','muted-note'))
+  }else{
+    for(const name of data.granted){
+      const item=byName.get(name)
+      const row=el('div','','secret-row')
+      const col=el('div','','secret-info')
+      const title=el('div','','secret-title')
+      title.append(el('strong',name),el('span','Freigegeben','secret-pill granted'))
+      if(item?.readonly)title.append(el('span','Server','secret-pill'))
+      col.append(title)
+      if(item?.description)col.append(el('div',item.description,'secret-desc'))
+      const meta=el('div','','secret-meta')
+      meta.append(el('code',dir+'/'+name))
+      if(item)meta.append(el('span',formatBytes(item.size)))
+      else meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
+      col.append(meta)
+      const acts=el('div','','secret-actions')
+      if(navigator.clipboard?.writeText){
+        const cp=el('button','Pfad kopieren')
+        cp.type='button'
+        cp.onclick=async()=>{
+          try{await navigator.clipboard.writeText(dir+'/'+name);cp.textContent='Kopiert ✓';setTimeout(()=>{cp.textContent='Pfad kopieren'},1400)}
+          catch{}
+        }
+        acts.append(cp)
+      }
+      const revoke=el('button','Entziehen','danger-btn')
+      revoke.type='button'
+      revoke.onclick=async()=>{
+        revoke.disabled=true
+        try{
+          await request('/'+p.id+'/secrets',{action:'revoke',name})
+          lastView=''
+          refresh()
+        }catch{revoke.disabled=false}
+      }
+      acts.append(revoke)
+      row.append(col,acts)
+      grantedSec.append(row)
+    }
+  }
+  wrap.append(grantedSec)
+
+  const ungranted=available.filter(item=>!grantedSet.has(item.name))
+  const availSec=el('section','','secrets-section')
+  availSec.append(el('h3','Weitere Server-Secrets ('+ungranted.length+')'))
+  if(!ungranted.length){
+    const note=el('p',available.length?'Alle Server-Secrets sind bereits für dieses Projekt freigegeben.':'Noch keine zentralen Server-Secrets hinterlegt.','muted-note')
+    availSec.append(note)
+  }else{
+    for(const item of ungranted){
+      const row=el('div','','secret-row')
+      const col=el('div','','secret-info')
+      const title=el('div','','secret-title')
+      title.append(el('strong',item.name))
+      if(item.readonly)title.append(el('span','Server','secret-pill'))
+      col.append(title)
+      if(item.description)col.append(el('div',item.description,'secret-desc'))
+      col.append(el('div',formatBytes(item.size),'secret-meta'))
+      const grant=el('button','Freigeben','primary')
+      grant.type='button'
+      grant.onclick=async()=>{
+        grant.disabled=true
+        try{
+          await request('/'+p.id+'/secrets',{action:'grant',name:item.name})
+          lastView=''
+          refresh()
+        }catch{grant.disabled=false}
+      }
+      row.append(col,el('div','','secret-actions'))
+      row.lastChild.append(grant)
+      availSec.append(row)
+    }
+  }
+  const manageBtn=el('button','Server-Secrets in den Einstellungen verwalten')
+  manageBtn.type='button'
+  manageBtn.onclick=()=>{openSettings('secretsSettings');loadServerSecrets()}
+  availSec.append(manageBtn)
+  wrap.append(availSec)
+
+  const form=el('form','','secret-form')
+  form.append(el('h3','Neues Secret hinzufügen & für dieses Projekt freigeben'))
+  const errBox=el('div','','inline-error')
+  errBox.setAttribute('role','alert')
+  errBox.hidden=true
+  const nameLabel=el('label','Name')
+  const nameInput=el('input','')
+  nameInput.required=true
+  nameInput.maxLength=128
+  nameInput.pattern='[A-Za-z0-9][A-Za-z0-9._-]*'
+  nameInput.placeholder='github-token oder deploy.env'
+  nameInput.autocomplete='off'
+  nameLabel.append(nameInput)
+
+  const descLabel=el('label','Beschreibung (optional)')
+  const descInput=el('input','')
+  descInput.maxLength=256
+  descInput.placeholder='Kurzbeschreibung für dich und den Agenten'
+  descInput.autocomplete='off'
+  descLabel.append(descInput)
+
+  let fileMode=false
+  const switcher=el('div','','mode-switch')
+  const textBtn=el('button','Text / Schlüssel'), fileBtn=el('button','Datei hochladen')
+  textBtn.type=fileBtn.type='button'
+  textBtn.setAttribute('aria-pressed','true')
+  fileBtn.setAttribute('aria-pressed','false')
+  switcher.append(textBtn,fileBtn)
+
+  const textWrap=el('div','')
+  const headRow=el('div','','secret-input-head')
+  const valLabel=el('label','Wert')
+  const revealBtn=el('button','Anzeigen','ghost-btn')
+  revealBtn.type='button'
+  headRow.append(valLabel,revealBtn)
+  const valArea=el('textarea','','secret-masked')
+  valArea.rows=3
+  valArea.autocomplete='off'
+  valArea.spellcheck=false
+  valArea.placeholder='Geheimen Wert eingeben'
+  revealBtn.onclick=()=>{
+    const masked=valArea.classList.toggle('secret-masked')
+    revealBtn.textContent=masked?'Anzeigen':'Verbergen'
+  }
+  textWrap.append(headRow,valArea)
+
+  const fileWrap=el('div','')
+  fileWrap.hidden=true
+  const fLabel=el('label','Secret-Datei (max. 512 KB)')
+  const fInput=el('input','')
+  fInput.type='file'
+  const fInfo=el('div','','muted-note')
+  fInput.onchange=()=>{
+    const f=fInput.files?.[0]
+    fInfo.textContent=f?f.name+' ('+formatBytes(f.size)+')':''
+    if(f&&!nameInput.value.trim()){
+      const clean=f.name.replace(/[^A-Za-z0-9._-]/g,'-').replace(/^[.-]+/,'').slice(0,128)
+      if(clean)nameInput.value=clean
+    }
+  }
+  fLabel.append(fInput)
+  fileWrap.append(fLabel,fInfo)
+
+  textBtn.onclick=()=>{fileMode=false;textBtn.setAttribute('aria-pressed','true');fileBtn.setAttribute('aria-pressed','false');textWrap.hidden=false;fileWrap.hidden=true}
+  fileBtn.onclick=()=>{fileMode=true;textBtn.setAttribute('aria-pressed','false');fileBtn.setAttribute('aria-pressed','true');textWrap.hidden=true;fileWrap.hidden=false}
+
+  const actionsDiv=el('div','','secret-form-actions')
+  const submit=el('button','Speichern & freigeben','primary')
+  actionsDiv.append(submit)
+
+  form.append(errBox,nameLabel,descLabel,switcher,textWrap,fileWrap,actionsDiv)
+  form.onsubmit=async e=>{
+    e.preventDefault()
+    errBox.hidden=true
+    submit.disabled=true
+    try{
+      const name=nameInput.value.trim()
+      const description=descInput.value.trim()
+      let content, encoding='utf8'
+      if(fileMode){
+        content=await readFileAsBase64(fInput.files?.[0])
+        encoding='base64'
+      }else{
+        content=valArea.value
+        if(!content)throw Error('Bitte einen Wert eingeben.')
+      }
+      await request('/'+p.id+'/secrets',{action:'create_and_grant',name,description,content,encoding})
+      valArea.value=''
+      fInput.value=''
+      lastView=''
+      refresh()
+    }catch(err){
+      errBox.textContent=err.message
+      errBox.hidden=false
+      submit.disabled=false
+    }
+  }
+  wrap.append(form)
+  feed.replaceChildren(wrap)
+}
+
+function renderSecretQuestion(form,p,q,agent){
+  const req=q.secretRequest
+  form.replaceChildren(el('strong',agent+' fragt ein Secret an'))
+  const card=el('div','','secret-request-card')
+  const row1=el('p','')
+  row1.append('Angefragtes Secret: ',el('code',req.name))
+  const row2=el('p','Begründung: '+req.reason)
+  const row3=el('p','')
+  row3.append('Ziel auf der VM: ',el('code',req.targetPath),' (0600)')
+  const note=el('small','Der Wert wird nicht im Chatverlauf gespeichert. Der Agent erhält nur den Dateipfad.')
+  card.append(row1,row2)
+  if(req.exists&&req.description)card.append(el('p','Server-Beschreibung: '+req.description))
+  card.append(row3,note)
+  form.append(card)
+
+  const fieldsWrap=el('div','','secret-form-fields')
+  let mode=req.exists?'grant_existing':'create_and_grant'
+  let existingSelect=null, nameInput=null, descInput=null, valArea=null, fInput=null, fileMode=false
+
+  if(!req.exists){
+    fieldsWrap.append(el('p','„'+req.name+'“ ist noch nicht auf dem Controller hinterlegt. Du kannst es hier direkt sicher anlegen oder ein vorhandenes Secret zuordnen.'))
+    const hasExisting=(req.available||[]).length>0
+    const existingWrap=el('div','')
+    const createWrap=el('div','')
+    if(hasExisting){
+      const modeSwitch=el('div','','mode-switch')
+      const createBtn=el('button','Neu anlegen & freigeben')
+      const pickBtn=el('button','Vorhandenes zuordnen')
+      createBtn.type=pickBtn.type='button'
+      createBtn.setAttribute('aria-pressed','true')
+      pickBtn.setAttribute('aria-pressed','false')
+      modeSwitch.append(createBtn,pickBtn)
+      fieldsWrap.append(modeSwitch)
+      existingWrap.hidden=true
+      const selLabel=el('label','Vorhandenes Server-Secret')
+      existingSelect=el('select','')
+      for(const s of req.available){
+        existingSelect.append(new Option(s.description?s.name+' – '+s.description:s.name,s.name))
+      }
+      selLabel.append(existingSelect)
+      existingWrap.append(selLabel)
+      createBtn.onclick=()=>{mode='create_and_grant';createBtn.setAttribute('aria-pressed','true');pickBtn.setAttribute('aria-pressed','false');createWrap.hidden=false;existingWrap.hidden=true;submit.textContent='Speichern & freigeben'}
+      pickBtn.onclick=()=>{mode='grant_existing';createBtn.setAttribute('aria-pressed','false');pickBtn.setAttribute('aria-pressed','true');createWrap.hidden=true;existingWrap.hidden=false;submit.textContent='Freigeben'}
+    }
+    const nLabel=el('label','Secret-Name')
+    nameInput=el('input','')
+    nameInput.type='text'
+    nameInput.value=req.name
+    nameInput.maxLength=128
+    nameInput.pattern='[A-Za-z0-9][A-Za-z0-9._-]*'
+    nLabel.append(nameInput)
+
+    const dLabel=el('label','Beschreibung (optional)')
+    descInput=el('input','')
+    descInput.type='text'
+    descInput.maxLength=256
+    descInput.placeholder='Kurzbeschreibung'
+    dLabel.append(descInput)
+
+    const srcSwitch=el('div','','mode-switch')
+    const txtBtn=el('button','Text / Schlüssel'), flBtn=el('button','Datei hochladen')
+    txtBtn.type=flBtn.type='button'
+    txtBtn.setAttribute('aria-pressed','true')
+    flBtn.setAttribute('aria-pressed','false')
+    srcSwitch.append(txtBtn,flBtn)
+
+    const txtWrap=el('div','')
+    const hRow=el('div','','secret-input-head')
+    const vLabel=el('label','Geheimer Wert')
+    const revBtn=el('button','Anzeigen','ghost-btn')
+    revBtn.type='button'
+    hRow.append(vLabel,revBtn)
+    valArea=el('textarea','','secret-masked')
+    valArea.rows=3
+    valArea.autocomplete='off'
+    valArea.spellcheck=false
+    valArea.placeholder='Wert eingeben (landet nur im Controller-Speicher & /home/runner/.secrets)'
+    revBtn.onclick=()=>{
+      const masked=valArea.classList.toggle('secret-masked')
+      revBtn.textContent=masked?'Anzeigen':'Verbergen'
+    }
+    txtWrap.append(hRow,valArea)
+
+    const flWrap=el('div','')
+    flWrap.hidden=true
+    const flLabel=el('label','Secret-Datei (max. 512 KB)')
+    fInput=el('input','')
+    fInput.type='file'
+    const flInfo=el('div','','muted-note')
+    fInput.onchange=()=>{const f=fInput.files?.[0];flInfo.textContent=f?f.name+' ('+formatBytes(f.size)+')':''}
+    flLabel.append(fInput)
+    flWrap.append(flLabel,flInfo)
+
+    txtBtn.onclick=()=>{fileMode=false;txtBtn.setAttribute('aria-pressed','true');flBtn.setAttribute('aria-pressed','false');txtWrap.hidden=false;flWrap.hidden=true}
+    flBtn.onclick=()=>{fileMode=true;txtBtn.setAttribute('aria-pressed','false');flBtn.setAttribute('aria-pressed','true');txtWrap.hidden=true;flWrap.hidden=false}
+
+    createWrap.append(nLabel,dLabel,srcSwitch,txtWrap,flWrap)
+    fieldsWrap.append(createWrap,existingWrap)
+    form.append(fieldsWrap)
+  }
+
+  const cancel=el('button','Ablehnen')
+  cancel.type='button'
+  const submit=el('button',req.exists?'Für dieses Projekt freigeben':'Speichern & freigeben','primary')
+  const warning=el('div','','questionError')
+  warning.setAttribute('role','alert')
+  form.append(warning,cancel,submit)
+
+  async function respond(action){
+    if(submit.disabled)return
+    warning.textContent=''
+    let content={}
+    if(action==='accept'){
+      try{
+        if(mode==='grant_existing'){
+          content={mode:'grant_existing',name:existingSelect?existingSelect.value:req.name}
+        }else{
+          const name=nameInput.value.trim()
+          if(!name)throw Error('Bitte einen Secret-Namen angeben.')
+          const description=descInput.value.trim()
+          let value, encoding='utf8'
+          if(fileMode){
+            value=await readFileAsBase64(fInput.files?.[0])
+            encoding='base64'
+          }else{
+            value=valArea.value
+            if(!value)throw Error('Bitte einen Secret-Wert eingeben.')
+          }
+          content={mode:'create_and_grant',name,description,content:value,encoding}
+        }
+      }catch(e){
+        warning.textContent=e.message
+        return
+      }
+    }
+    cancel.disabled=submit.disabled=true
+    try{
+      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content})
+      if(valArea)valArea.value=''
+      refresh()
+    }catch(e){
+      warning.textContent=e.message
+      cancel.disabled=submit.disabled=false
+    }
+  }
+  cancel.onclick=()=>respond('cancel')
+  form.onsubmit=e=>{e.preventDefault();respond('accept')}
+}
+
+let serverSecrets=[], editingServerSecret=null, serverSecretFileMode=false
+function resetServerSecretForm(){
+  editingServerSecret=null
+  $('serverSecretHeading').textContent='Neues Secret anlegen'
+  $('serverSecretName').value=''
+  $('serverSecretName').readOnly=false
+  $('serverSecretDesc').value=''
+  $('serverSecretValue').value=''
+  $('serverSecretValue').placeholder='Geheimen Wert eingeben (wird nicht wieder angezeigt)'
+  $('serverSecretFile').value=''
+  $('serverSecretFileInfo').textContent=''
+  $('serverSecretCancel').hidden=true
+  $('serverSecretSubmit').textContent='Secret speichern'
+}
+function renderServerSecrets(){
+  const list=$('serverSecretsList')
+  if(!serverSecrets.length){
+    list.replaceChildren(el('p','Noch keine Server-Secrets angelegt.','muted-note'))
+    return
+  }
+  list.replaceChildren(...serverSecrets.map(item=>{
+    const row=el('div','','secret-row')
+    const col=el('div','','secret-info')
+    const title=el('div','','secret-title')
+    title.append(el('strong',item.name))
+    if(item.readonly)title.append(el('span','Server','secret-pill'))
+    col.append(title)
+    if(item.description)col.append(el('div',item.description,'secret-desc'))
+    const used=(item.projects||[]).map(pr=>pr.name).join(', ')
+    const meta=el('div',formatBytes(item.size)+(used?' · Freigegeben für: '+used:' · Noch keinem Projekt freigegeben'),'secret-meta')
+    col.append(meta)
+    const acts=el('div','','secret-actions')
+    if(!item.readonly){
+      const edit=el('button','Aktualisieren')
+      edit.type='button'
+      edit.onclick=()=>{
+        editingServerSecret=item.name
+        $('serverSecretHeading').textContent='Secret „'+item.name+'“ aktualisieren'
+        $('serverSecretName').value=item.name
+        $('serverSecretName').readOnly=true
+        $('serverSecretDesc').value=item.description||''
+        $('serverSecretValue').value=''
+        $('serverSecretValue').placeholder='Leer lassen, um nur die Beschreibung zu ändern'
+        $('serverSecretFile').value=''
+        $('serverSecretFileInfo').textContent=''
+        $('serverSecretCancel').hidden=false
+        $('serverSecretSubmit').textContent='Änderungen speichern'
+        $('serverSecretDesc').focus()
+      }
+      const del=el('button','Löschen','danger-btn')
+      del.type='button'
+      del.onclick=async()=>{
+        if(!confirm('Secret „'+item.name+'“ wirklich vom Controller löschen und allen Projekten entziehen?'))return
+        del.disabled=true
+        $('secretsSettingsError').hidden=true
+        try{
+          await request('/secrets',{action:'delete',name:item.name})
+          if(editingServerSecret===item.name)resetServerSecretForm()
+          await loadServerSecrets()
+          lastView=''
+          refresh()
+        }catch(e){
+          $('secretsSettingsError').textContent=e.message
+          $('secretsSettingsError').hidden=false
+          del.disabled=false
+        }
+      }
+      acts.append(edit,del)
+    }
+    row.append(col,acts)
+    return row
+  }))
+}
+async function loadServerSecrets(){
+  const origin=config
+  $('secretsSettingsError').hidden=true
+  try{
+    const list=await request('/secrets')
+    if(config!==origin)return
+    serverSecrets=Array.isArray(list)?list:[]
+    renderServerSecrets()
+  }catch(e){
+    if(config===origin){
+      $('secretsSettingsError').textContent=e.message
+      $('secretsSettingsError').hidden=false
+    }
+  }
+}
 const wideSettings=matchMedia('(min-width: 760px)')
 let settingsSection
 $('connection').oncancel=e=>{
@@ -841,7 +1958,7 @@ function selectSettings(section){
   $('settingsTabs').hidden=!wideSettings.matches&&!!section
   $('settingsBack').hidden=wideSettings.matches||!section
   $('settingsDetail').hidden=!section
-  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['diagnosticsTab','diagnostics'],['versionsTab','versions']]){
+  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['secretsSettingsTab','secretsSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
     const active=panel===section
     $(tab).setAttribute('aria-pressed',String(active))
     $(panel).hidden=!active
@@ -849,6 +1966,7 @@ function selectSettings(section){
   $('join').hidden=section!=='connect'
   $('connection').scrollTop=0
   showDiagnostics()
+  showErrors()
 }
 function openSettings(section){
   if(!config)return
@@ -875,6 +1993,7 @@ async function googleAccount(action){
   $('googleAccount').disabled=true
   try{
     const info=await request('/google',action?{action,code:action==='confirm'?code:undefined}:null)
+    if(action)resetLimitsCache()
     if(origin!==config)return
     googleState=info.state
     googleUrl=info.url||''
@@ -896,7 +2015,10 @@ $('googleAccount').onclick=()=>{
 }
 $('googleForm').onsubmit=e=>{e.preventDefault();googleAccount('confirm')}
 $('accountTab').onclick=()=>{selectSettings('accountSettings');googleAccount()}
+$('secretsSettingsTab').onclick=()=>{selectSettings('secretsSettings');loadServerSecrets()}
+$('notificationsTab').onclick=()=>{selectSettings('notificationsSettings');if(typeof notifier!=='undefined'&&notifier)notifier.refreshSettings()}
 $('diagnosticsTab').onclick=()=>selectSettings('diagnostics')
+$('errorsTab').onclick=()=>selectSettings('errors')
 $('cancel').onclick=()=>$('connection').close()
 let saved
 function updateTokenField(){
@@ -907,9 +2029,10 @@ function updateTokenField(){
 $('address').oninput=updateTokenField
 $('forget').onclick=async()=>{
   try{
+    if(typeof notifier!=='undefined'&&notifier)notifier.reset()
     await transport({vault:'forget'})
     location.reload()
-  }catch(e){$('problem').textContent=e.message}
+  }catch(e){$('problem').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Verbindung löschen',error:e})}
 }
 $('connect').onsubmit=e=>{
   e.preventDefault()
@@ -947,15 +2070,22 @@ async function connect(credentials){
     $('connection').close()
     current=null
     drafts.clear()
+    restored.clear()
+    if(typeof draftImages!=='undefined')draftImages.clear()
+    if(typeof uploadedImages!=='undefined')uploadedImages.clear()
+    if(typeof remoteImageCache!=='undefined')remoteImageCache.clear()
     expanded.clear()
     $('chatSearch').value=''
     $('showArchived').checked=false
+    if(typeof setSearchOpen==='function')setSearchOpen(false)
     selectedChats.clear()
     choices.clear();modeChoices.clear()
     catalog={}
     models=[]
     select()
-  }catch(e){$('problem').textContent=e.message}
+    if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{seed:true,current,chatId:current?chatId():null,viewingChat:false,actions})
+    if(typeof checkSharedImages==='function')checkSharedImages()
+  }catch(e){$('problem').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Verbinden',error:e,url:credentials?.url})}
   finally{$('join').disabled=$('forget').disabled=false;$('join').textContent='Verbinden →'}
 }
 $('newProject').onclick=()=>{$('create').showModal();$('name').focus()}
@@ -970,26 +2100,41 @@ $('projectForm').onsubmit=async e=>{
     $('name').value=''
     projects.push(p)
     select(p.id)
-  }catch(e){error=e.message;render()}
+  }catch{}
 }
-async function action(method,body={}){
+async function action(method,body={},localImages=[]){
   const p=project()
   if(!p)return
-  const actionKey=body.prompt?draftKey():p.id
+  const isChat=method==='chat'
+  const actionKey=isChat?draftKey():p.id
   if(actions.has(actionKey))return
-  error=''
   const task={started:Date.now()/1000,label:{stop:'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
   const key=draftKey()
-  if(body.prompt){
+  if(isChat){
     body.supportsQuestions=true
     body.chatId=chatId()
     drafts.delete(key)
+    restored.delete(key)
+    if(typeof setDraftImages==='function')setDraftImages(key,[])
     body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
-    Object.assign(task,body)
+    Object.assign(task,body,{previewImages:localImages})
     $('prompt').value=''
     const feed=$('feed')
     feed.querySelector('.empty')?.remove()
-    const pending=el('article',body.prompt,'you pending')
+    const pending=el('article',body.prompt||'','you pending')
+    if(body.prompt)renderMessage(pending)
+    if(localImages.length){
+      const strip=el('div','','message-images')
+      for(const img of localImages){
+        const btn=el('button','','chat-image')
+        btn.type='button'
+        btn.title=img.name||'Bild'
+        btn.append(el('span',img.name||'Bild','chat-image-label'))
+        if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:false})
+        strip.append(btn)
+      }
+      pending.append(strip)
+    }
     stamp(pending,task.started)
     feed.append(pending)
     feed.scrollTop=feed.scrollHeight
@@ -998,40 +2143,54 @@ async function action(method,body={}){
   setTimeout(refresh,350)
   render()
   try{
-    await request('/'+p.id+'/'+method,body)
-    if(body.prompt){choices.delete(key);modeChoices.delete(key)}
-  }
-  catch(e){
-    if(key!==draftKey()&&body.prompt&&!drafts.get(key))drafts.set(key,body.prompt)
-    if(key===draftKey()){
-      error=e.message.replace(/^Error invoking remote method .*?Error: /,'')
-      if(body.prompt&&!$('prompt').value)$('prompt').value=body.prompt
+    if(isChat&&localImages.length){
+      body.images=await uploadDraftImages(p.id,localImages)
     }
-  }finally{actions.delete(actionKey);render();refresh()}
+    await request('/'+p.id+'/'+method,body)
+    if(isChat){choices.delete(key);modeChoices.delete(key)}
+  }
+  catch{
+    if(isChat&&!task.accepted){
+      let saved=false
+      if(body.prompt){
+        if(key!==draftKey()&&!drafts.get(key)){drafts.set(key,body.prompt);saved=true}
+        if(key===draftKey()&&!$('prompt').value){$('prompt').value=body.prompt;saved=true}
+      }
+      if(localImages.length&&typeof setDraftImages==='function'){
+        if(key!==draftKey()&&!draftImages.get(key)?.length){setDraftImages(key,localImages);saved=true}
+        if(key===draftKey()&&!currentDraftImages().length){setDraftImages(key,localImages);saved=true}
+      }
+      if(saved)restored.set(key,{requestId:body.requestId,text:body.prompt||'',hadImages:localImages.length>0})
+    }
+  }finally{if(isChat)limitsLoadedAt=0;actions.delete(actionKey);render();refresh()}
 }
 $('toggle').onclick=()=>action(project().status==='off'?'start':'stop')
 for(const method of ['steer','queue','interrupt']){
   $(method).onclick=async()=>{
     const key=draftKey(), input=$('prompt'), original=input.value
     const prompt=method==='interrupt'?'':original.trim()
-    if(!prompt&&method!=='interrupt')return input.focus()
+    const attached=method==='interrupt'||typeof currentDraftImages!=='function'?[]:[...currentDraftImages()]
+    if(!prompt&&!attached.length&&method!=='interrupt')return input.focus()
     const button=$(method)
     button.disabled=true
-    error=''
     try{
-      await request('/'+current+'/'+method,{chatId:chatId(),prompt})
+      const payload={chatId:chatId(),prompt}
+      if(attached.length)payload.images=await uploadDraftImages(current,attached)
+      await request('/'+current+'/'+method,payload)
       if(prompt&&drafts.get(key)===original)drafts.delete(key)
       if(prompt&&key===draftKey()&&input.value===original)input.value=''
-    }catch(e){if(key===draftKey())error=e.message}
+      if(attached.length&&typeof setDraftImages==='function')setDraftImages(key,[])
+    }catch{}
     finally{button.disabled=false;render();refresh()}
   }
 }
 $('composer').onsubmit=async e=>{
   e.preventDefault()
-  if(window.cancelDictation && !$('speechBar').hidden)return $('sendSpeech').click()
+  if(window.cancelDictation && !$('speechBar').hidden)return $($('turnActions').hidden?'sendSpeech':'queueSpeech').click()
   const prompt=$('prompt').value.trim()
-  if(prompt&&!$('turnActions').hidden)return $('queue').click()
-  if(prompt&&!$('send').disabled){
+  const attached=typeof currentDraftImages==='function'?[...currentDraftImages()]:[]
+  if((prompt||attached.length)&&!$('turnActions').hidden)return $('queue').click()
+  if((prompt||attached.length)&&!$('send').disabled){
     const auth=selectedChat()?.auth||project().auth
     if(auth==='google'){
       const key=draftKey()
@@ -1044,7 +2203,7 @@ $('composer').onsubmit=async e=>{
       return
     }
     if(auth==='chatgpt'&&account.state!=='connected')return manageLogin()
-    action('chat',{prompt,permissionMode:$('permissionMode').hidden?undefined:$('permissionMode').value,model:$('model').value||null,effort:$('effort').value||null})
+    action('chat',{prompt,permissionMode:$('permissionMode').hidden?undefined:$('permissionMode').value,model:$('model').value||null,effort:$('effort').value||null},attached)
   }
 }
 $('prompt').onkeydown=e=>{
@@ -1060,9 +2219,10 @@ async function restore(){
       updateTokenField()
       await connect(saved)
     }
-  }catch{
+  }catch(e){
     $('forget').hidden=false
     $('problem').textContent='Gespeicherte Anmeldung konnte nicht geladen werden.'
+    if(typeof recordError==='function')recordError({operation:'Gespeicherte Anmeldung laden',error:e})
   }
   if(!config)$('connection').showModal()
 }
@@ -1073,25 +2233,130 @@ function poll(){
 }
 setTimeout(poll,2500)
 
+notifier=typeof createNotifier==='function'?createNotifier({
+  $,transport,request,
+  isDesktop:Boolean(window.desktop),
+  isAndroid:Boolean(window.Android),
+  storage:localStorage,
+  getConfig:()=>config,
+  onOpenChat:(pid,cid)=>{
+    if($('connection').open&&config)$('connection').close()
+    select(pid,cid)
+  }
+}):null
+notifier?.bindSettings()
+window.openChat=(pid,cid)=>{
+  notifier?.requestOpenChat(pid,cid,projects)
+  if(config&&!projects.some(p=>p.id===pid))refreshList()
+}
+window.pushStatusChanged=()=>{
+  if($('connection').open&&!$('notificationsSettings').hidden)notifier?.refreshSettings()
+}
+window.desktop?.onOpenChat?.(target=>window.openChat(target?.projectId,target?.chatId))
+window.addEventListener('focus',()=>{
+  if(current&&!files&&!usage)notifier?.activeChanged(current,chatId(),true)
+})
+
 $('feed').addEventListener('click',async event=>{
   const link=event.target.closest('article a')
   if(!link)return
   event.preventDefault()
   try{await transport({external:link.href})}
-  catch(e){error=e.message;render()}
+  catch(e){recordError({operation:'Link öffnen',error:e,url:link.href})}
 })
+
+$('serverSecretModeText').onclick=()=>{
+  serverSecretFileMode=false
+  $('serverSecretModeText').setAttribute('aria-pressed','true')
+  $('serverSecretModeFile').setAttribute('aria-pressed','false')
+  $('serverSecretTextWrap').hidden=false
+  $('serverSecretFileWrap').hidden=true
+}
+$('serverSecretModeFile').onclick=()=>{
+  serverSecretFileMode=true
+  $('serverSecretModeText').setAttribute('aria-pressed','false')
+  $('serverSecretModeFile').setAttribute('aria-pressed','true')
+  $('serverSecretTextWrap').hidden=true
+  $('serverSecretFileWrap').hidden=false
+}
+$('serverSecretReveal').onclick=()=>{
+  const masked=$('serverSecretValue').classList.toggle('secret-masked')
+  $('serverSecretReveal').textContent=masked?'Anzeigen':'Verbergen'
+}
+$('serverSecretFile').onchange=()=>{
+  const f=$('serverSecretFile').files?.[0]
+  $('serverSecretFileInfo').textContent=f?f.name+' ('+formatBytes(f.size)+')':''
+  if(f&&!editingServerSecret&&!$('serverSecretName').value.trim()){
+    const clean=f.name.replace(/[^A-Za-z0-9._-]/g,'-').replace(/^[.-]+/,'').slice(0,128)
+    if(clean)$('serverSecretName').value=clean
+  }
+}
+$('serverSecretCancel').onclick=resetServerSecretForm
+$('serverSecretForm').onsubmit=async e=>{
+  e.preventDefault()
+  $('secretsSettingsError').hidden=true
+  $('serverSecretSubmit').disabled=true
+  try{
+    const name=$('serverSecretName').value.trim()
+    const description=$('serverSecretDesc').value.trim()
+    const body={action:'set',name,description}
+    if(serverSecretFileMode){
+      const file=$('serverSecretFile').files?.[0]
+      if(file){
+        body.content=await readFileAsBase64(file)
+        body.encoding='base64'
+      }else if(!editingServerSecret){
+        throw Error('Bitte eine Datei auswählen.')
+      }
+    }else{
+      const val=$('serverSecretValue').value
+      if(val){
+        body.content=val
+        body.encoding='utf8'
+      }else if(!editingServerSecret){
+        throw Error('Bitte einen Wert eingeben.')
+      }
+    }
+    await request('/secrets',body)
+    resetServerSecretForm()
+    await loadServerSecrets()
+    lastView=''
+    refresh()
+  }catch(err){
+    $('secretsSettingsError').textContent=err.message
+    $('secretsSettingsError').hidden=false
+  }finally{$('serverSecretSubmit').disabled=false}
+}
 
 if(window.Android || window.desktop){
   const mic=$('dictate'), field=$('prompt'), bar=$('speechBar'), status=$('speechStatus')
-  const stop=$('stopSpeech'), send=$('sendSpeech')
+  const stop=$('stopSpeech'), send=$('sendSpeech'), steer=$('steerSpeech'), queue=$('queueSpeech')
+  const controls=[stop,send,steer,queue]
   let active
   mic.hidden=false
   if(window.desktop)mic.title='Diktat · Audio wird nach Stopp oder Senden über den Controller an OpenAI übertragen'
+  function syncActions(){
+    const running=!$('turnActions').hidden
+    bar.hidden=stop.hidden=!active
+    send.hidden=!active || running
+    steer.hidden=queue.hidden=!active || !running
+  }
+  window.updateSpeechActions=syncActions
+  function setDisabled(disabled){
+    for(const button of controls)button.disabled=disabled
+  }
+  function statusLabel(action,desktop){
+    const prefix=desktop?'OpenAI transkribiert':'Transkribiere'
+    if(action==='steer')return prefix+(desktop?' und lenkt um …':' und lenke um …')
+    if(action==='queue')return prefix+(desktop?' und reiht ein …':' und reihe ein …')
+    if(action==='send')return prefix+(desktop?' und sendet …':' und sende …')
+    return prefix+' …'
+  }
   function reset(){
     clearInterval(active.timer)
     active=null
     field.readOnly=false
-    bar.hidden=stop.hidden=send.hidden=true
+    syncActions()
     $('composer').classList.remove('recording')
   }
   function insert(d,words){
@@ -1110,7 +2375,7 @@ if(window.Android || window.desktop){
     if(d.key!==draftKey())return window.cancelDictation()
     if(mode==='text')return insert(d,text.trim())
     d.ready=true
-    stop.disabled=send.disabled=false
+    setDisabled(false)
     const started=Date.now()
     const tick=()=>{
       const seconds=Math.floor((Date.now()-started)/1000)
@@ -1127,34 +2392,39 @@ if(window.Android || window.desktop){
     if(d.desktop)return d.desktop.stop(true)
     transport({stopSpeech:d.id,cancel:true}).catch(()=>{})
   }
-  stop.onclick=send.onclick=event=>{
+  stop.onclick=send.onclick=steer.onclick=queue.onclick=event=>{
     const d=active
     if(!d?.ready || d.stopping)return
     d.stopping=true
-    d.send=event.currentTarget===send
+    const button=event.currentTarget
+    d.action=button===steer?'steer':button===queue?'queue':button===send?'send':null
     clearInterval(d.timer)
-    stop.disabled=send.disabled=true
-    status.textContent=d.send?'Transkribiere und sende …':'Transkribiere …'
+    setDisabled(true)
+    status.textContent=statusLabel(d.action,false)
     if(d.desktop)return d.desktop.stop()
-    transport({stopSpeech:d.id}).catch(e=>{ $('speechError').textContent=e.message })
+    transport({stopSpeech:d.id}).catch(e=>{
+      $('speechError').textContent=e.message
+      if(typeof recordError==='function')recordError({operation:'Spracheingabe',error:e})
+    })
   }
   mic.onclick=async()=>{
     if(active)return
     const d=active={key:draftKey(),before:field.value,preview:field.value,start:field.selectionStart,end:field.selectionEnd}
-    field.readOnly=stop.disabled=send.disabled=true
-    bar.hidden=stop.hidden=send.hidden=false
+    field.readOnly=true
+    setDisabled(true)
+    syncActions()
     $('composer').classList.add('recording')
     $('speechError').textContent=''
     status.textContent=window.desktop?'Mikrofon startet …':'Scrib startet …'
-    let submit=false
+    let action=null
     try{
       if(window.desktop){
         d.id=Symbol()
         d.desktop=desktopDictation(()=>window.speechProgress(d.id,'file',''),audio=>{
           if(active!==d || d.key!==draftKey())throw Error('Diktat abgebrochen.')
           clearInterval(d.timer)
-          stop.disabled=send.disabled=true
-          status.textContent=d.send?'OpenAI transkribiert und sendet …':'OpenAI transkribiert …'
+          setDisabled(true)
+          status.textContent=statusLabel(d.action,true)
           return request('/transcribe',{audio})
         })
       }
@@ -1163,15 +2433,19 @@ if(window.Android || window.desktop){
       const words=(await result)?.trim()
       if(active!==d)return
       if(!words && d.key===draftKey() && field.value===d.preview)field.value=d.before
-      submit=insert(d,words) && d.send
+      if(insert(d,words))action=d.action
     }catch(error){
       if(active===d)$('speechError').textContent=error.message
+      if(typeof recordError==='function')recordError({operation:'Spracheingabe',error})
     }finally{
       if(active===d)reset()
     }
-    if(submit){
-      if($('send').disabled && $('turnActions').hidden)$('speechError').textContent='Senden gerade nicht möglich. Der Text bleibt im Entwurf.'
-      else $('composer').requestSubmit()
+    if(action){
+      const running=!$('turnActions').hidden
+      if(action==='steer' && running)$('steer').click()
+      else if(action==='queue' && running)$('queue').click()
+      else if(!$('send').disabled || running)$('composer').requestSubmit()
+      else $('speechError').textContent='Senden gerade nicht möglich. Der Text bleibt im Entwurf.'
     }
   }
 }

@@ -73,6 +73,8 @@ Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.st
 
 ### Antigravity-Freigaben
 
+Auf Ubuntu-Workern mit eingeschränkten User-Namespaces lädt der Controller beim ersten Antigravity-Auftrag pro VM-Start das AppArmor-Profil `/etc/apparmor.d/ai-controller-agy`. Es erlaubt dem unter `/usr/local/bin/agy` installierten Programm, User-Namespaces für die Terminal-Sandbox anzulegen. Die systemweite Einschränkung bleibt aktiv. Das gilt auch für bereits laufende VMs nach einem Controller-Update.
+
 Unter dem Eingabefeld wählst du pro Chat den Modus. Die Auswahl gilt ab dem nächsten Auftrag. **Auto** erlaubt Änderungen und von Antigravity als sicher eingestufte Befehle. Fehlt Auto, verwendet der Controller **Änderungen erlauben**, sofern angeboten, sonst den Standardmodus **Nachfragen**. Bietet die CLI keine Modusauswahl, bleibt ihre Einstellung erhalten. Sicherheitsregeln und Rückfragen für riskante Aktionen bleiben aktiv.
 
 ### Interaktive Rückfragen
@@ -97,13 +99,40 @@ Alle ChatGPT-Chats verwenden dieselbe Anmeldung. Codex verwaltet sie im privaten
 
 `POST /projects/account` mit `{"action":"login"}` startet die Geräteanmeldung. `GET /projects/account` liefert den Zustand und während der Anmeldung den Code. Den Code nicht weitergeben oder protokollieren. `POST /projects/account` mit `{"action":"logout"}` meldet das Konto ab.
 
-### Antwortzeiten
+### Bilder im Chat und Teilen (Android & Desktop)
 
-Beim Öffnen eines Projekts oder Reiters zeigt die App den Ladevorgang und die verstrichene Zeit. Der Chatverlauf wird unabhängig von Projektliste und Kontostatus abgefragt. Unter **Einstellungen → Antwortzeiten** stehen laufende Anfragen sowie die letzten 100 Vorgänge ab einer Sekunde (einschließlich fehlgeschlagener Anfragen und langsamer Darstellung). Die Messwerte verbleiben im lokalen App-Speicher. Sie können dort gelöscht werden. Der Controller schreibt zusätzlich langsame HTTP-Anfragen ab einer Sekunde mit HTTP-Methode, Endpunktname, Status und Dauer in sein Dienstprotokoll. Zugangsdaten, Nachrichten und Projekt-IDs werden in diesen Zeitprotokollen nicht erfasst.
+Beide Apps verwalten Bilder zunächst lokal im privaten App-Bereich, ohne breite Galerie-Berechtigungen anzufordern. Unter Android können ein oder mehrere Bilder aus anderen Apps über das Teilen-Menü direkt an **AI Controller** gesendet werden. Die App speichert die Bilder im App-Bereich und öffnet eine Chat-Auswahl (inklusive **＋ Neuer Chat**), um die Bilder sofort anzuhängen.
 
-### Verbrauch
+Im Chat öffnet **＋** neben dem Eingabefeld die Bilder im App-Bereich zur Mehrfachauswahl (sowie zum Löschen oder Hinzufügen weiterer Bilder über die System-Dateiauswahl; am Desktop zusätzlich per Einfügen oder Drag-and-Drop). Beim Senden überträgt der Client angehängte Bilder per `POST /projects/{id}/images` an den Controller (PNG, JPEG, WebP oder GIF bis 10 MB) und referenziert sie im Feld `images` von `POST /projects/{id}/chat` (sowie `steer` und `queue`). Der Controller übergibt sie als ACP-Bildinhalt an Codex und Antigravity und liefert gespeicherte Bilder über `GET /projects/{id}/images/{imageId}` für den Chatverlauf aus.
 
-Der Reiter **Verbrauch** zeigt pro Projekt die gemessenen Token und Einzelaufträge aus `GET /projects/{id}/usage`. Die Summen verwenden jeweils nur die abschließende ACP-Messung, ersatzweise die gleichwertige Quota-Angabe. Kontextfenster-Updates werden nicht summiert. Fehlende Messungen, etwa bei einem abgebrochenen Auftrag, bleiben als solche kenntlich. Reasoning und Cache sind zusätzliche Aufschlüsselungen. Aus Token kann kein verlässlicher Anteil am gemeinsamen ChatGPT-Abolimit berechnet werden. VM-Laufzeit und je VM aufgerundete Stunden basieren auf den erfassten Start- und Löschereignissen. Die Werte sind keine Rechnung. Für ältere VMs ohne erfasste Ereignisse gibt es keine rückwirkende Messung.
+### Antwortzeiten und Fehlerprotokoll
+
+Beim Öffnen eines Projekts oder Reiters zeigt die App den Ladevorgang und die verstrichene Zeit. Der Chatverlauf wird unabhängig von Projektliste und Kontostatus abgefragt. Unter **Einstellungen → Antwortzeiten** stehen laufende Anfragen sowie die letzten 100 Vorgänge ab einer Sekunde (einschließlich fehlgeschlagener Anfragen und langsamer Darstellung). Unter **Einstellungen → Fehler** protokolliert die App die letzten 100 Fehler mit Zeitpunkt, Meldung und Details wie HTTP-Methode, Zieladresse, HTTP-Status, Projekt-/Chat-Kontext und Dauer (wiederholte identische Fehler innerhalb einer Minute werden gebündelt). Beide Protokolle verbleiben im lokalen App-Speicher und können dort gelöscht werden. Der Controller schreibt zusätzlich langsame HTTP-Anfragen ab einer Sekunde mit HTTP-Methode, Endpunktname, Status und Dauer in sein Dienstprotokoll. Zugangsdaten und Nachrichten werden nicht erfasst.
+
+### Verbrauch und Kontingente
+
+Über **Kontingente** in der Seitenleiste sowie oben im Reiter **Verbrauch** fragt die App `GET /projects/limits` ab und zeigt für die verbundenen Abos (ChatGPT/Codex über `codex app-server` und Antigravity/Google über `agy usage --json`) den verbrauchten Prozentanteil der jeweiligen Zeitfenster (etwa 5-Stunden- und Wochenfenster) samt Reset-Zeitpunkt an. Der Controller puffert die Abfrage kurzzeitig (60 Sekunden) und ruft externe Kontingente nur auf Nutzerwunsch oder über **Aktualisieren** (`?refresh=1`) ab, nicht im Hintergrund-Polling.
+
+Der Reiter **Verbrauch** zeigt zusätzlich pro Projekt die gemessenen Token und Einzelaufträge aus `GET /projects/{id}/usage`. Die Summen verwenden jeweils nur die abschließende ACP-Messung, ersatzweise die gleichwertige Quota-Angabe. Kontextfenster-Updates werden nicht summiert. Fehlende Messungen, etwa bei einem abgebrochenen Auftrag, bleiben als solche kenntlich. Reasoning und Cache sind zusätzliche Aufschlüsselungen. Aus Token kann kein verlässlicher Anteil am gemeinsamen ChatGPT-Abolimit berechnet werden. VM-Laufzeit und je VM aufgerundete Stunden basieren auf den erfassten Start- und Löschereignissen. Die Werte sind keine Rechnung. Für ältere VMs ohne erfasste Ereignisse gibt es keine rückwirkende Messung.
+
+### Benachrichtigungen
+
+Beide Apps benachrichtigen unter **Einstellungen → Benachrichtigungen**, sobald ein nicht archivierter Chat in den Bereich **Aufmerksamkeit** wechselt – also fertig und ungelesen ist oder auf eine Rückfrage bzw. Freigabe wartet. Ein Klick bzw. Tippen auf die Benachrichtigung öffnet direkt den jeweiligen Chat.
+
+- **Desktop**: Solange die Desktop-App läuft (auch minimiert oder im Hintergrund), zeigt sie native Systembenachrichtigungen. Ist genau der betroffene Chat im fokussierten Fenster bereits geöffnet, wird die Meldung unterdrückt.
+- **Android (UnifiedPush)**: Die App nutzt einen installierten UnifiedPush-Distributor (z. B. ntfy, NextPush oder Sunup) und registriert den HTTPS-Endpunkt über `POST /projects/push` auf dem Controller. Der Controller sendet an den Push-Server ausschließlich ein minimales Wake-up-Signal ohne Projekt- oder Chatnamen; die Android-App lädt die Details anschließend direkt vom Controller (mit generischem Fallback, falls der Controller gerade nicht erreichbar ist). Abgelaufene Endpunkte (HTTP 404/410) entfernt der Controller automatisch.
+
+### Dateien und Dateivorschau
+
+Der Reiter **Dateien** zeigt eine durchsuchbare Ordneransicht mit integrierter Dateivorschau für Text, Code (mit Zeilennummern und Kopierfunktion), Markdown (gerendert oder als Quelltext) sowie Rasterbilder (PNG, JPEG, GIF, WebP). Bei laufender VM liest der Controller den aktuellen Stand direkt über SSH (`GET /projects/{id}/files?live=1`, `GET /projects/{id}/file`, `GET /projects/{id}/download?source=live`); bei gestoppter VM zeigt er die letzte Sicherung von der Storage Box.
+
+### Projekt-Secrets und Agent-Anfragen
+
+Secrets müssen nicht in den Chat geschrieben werden. Unter **Einstellungen → Secrets** sowie im Projekt-Reiter **Secrets** lassen sich Secrets als Text oder Datei (bis 512 KB) direkt auf dem Controller unter `.state/secrets/` (Dateirechte `0600`) speichern und gezielt für einzelne Projekte freigeben. Optional bietet `PROJECT_SECRETS_DIRECTORY` (NixOS: `services.ai-controller.projectSecretsDir`) schreibgeschützte Server-Secrets zur Freigabe an.
+
+- Freigegebene Secrets werden beim VM-Start sowie bei laufender VM sofort über SSH-Standardeingabe nach `/home/runner/.secrets/<name>` (`0600`, außerhalb von `workspace/` und `worktrees/`) synchronisiert. Sie werden weder im Chatverlauf noch in der Storage Box gesichert.
+- Während eines Chat-Auftrags stellt der Controller dem Agenten über einen pro Turn authentifizierten SSH-Reverse-Tunnel einen lokalen HTTP-MCP-Server (`secrets`) mit den Werkzeugen `list_secrets` (Namen und Beschreibungen, niemals Werte) und `request_secret` bereit.
+- Ruft der Agent `request_secret` auf, erscheint im Chat eine interaktive Rückfrage. Erst nach deiner Bestätigung (Freigabe eines vorhandenen Secrets oder sicheres Neuanlegen per Text/Datei direkt im Dialog) überträgt der Controller das Secret nach `/home/runner/.secrets/<name>` und gibt dem Agenten ausschließlich den Dateipfad zurück. Im Chatverlauf wird nur der Secret-Name und die Entscheidung protokolliert.
 
 ## Automatischer Stopp
 
@@ -138,7 +167,7 @@ Die Beispiele benötigen Bash, curl und jq. Mit `POST /projects/{id}/start` läs
 
 ## Arbeitsverzeichnisse
 
-Der Hauptchat behält das bisherige Arbeitsverzeichnis. Beim ersten Auftrag eines weiteren Chats erzeugt der Worker unter `/home/runner/worktrees/<Chat-ID>` einen Git-Worktree mit Branch `chat/<Chat-ID>` vom aktuellen HEAD des Hauptverzeichnisses. Das gilt auch für direkt darunter geklonte Repositories. Fehlt im Hauptverzeichnis eine Git-Historie, legt der Worker einen leeren Startcommit an. Eigene Dateien vor dem Abzweigen committen. Ungesicherte Änderungen älterer Chats bleiben im Hauptverzeichnis. Die Worktrees bleiben über Aufträge hinweg erhalten. Änderungen bei Bedarf per Git zusammenführen.
+Der Hauptchat behält das bisherige Arbeitsverzeichnis. Beim ersten Auftrag eines weiteren Chats erzeugt der Worker unter `/home/runner/worktrees/<Chat-ID>` einen Git-Worktree mit Branch `chat/<Chat-ID>`. Hat der aktuelle Branch des Hauptverzeichnisses einen konfigurierten Upstream-Branch (z. B. `origin/main`), ruft der Worker diesen bestmöglich per `git fetch` ab und zweigt vom Upstream ab, sofern der lokale `HEAD` darin enthalten ist; andernfalls zweigt er vom aktuellen `HEAD` ab. Das gilt auch für direkt darunter geklonte Repositories. Fehlt im Hauptverzeichnis eine Git-Historie, legt der Worker einen leeren Startcommit an. Eigene Dateien vor dem Abzweigen committen. Ungesicherte Änderungen älterer Chats bleiben im Hauptverzeichnis. Die Worktrees bleiben über Aufträge hinweg erhalten. Änderungen bei Bedarf per Git zusammenführen.
 
 Die Verzeichnisse trennen Dateiänderungen. Alle Chats verwenden denselben Unix-Benutzer, dieselbe VM und gemeinsame Git-Referenzen. Sie können auf die anderen Verzeichnisse zugreifen. Stoppen und Sichern ist erst nach Abschluss aller Aufträge möglich.
 
@@ -219,7 +248,7 @@ Nach dem Deployment liest der Dienst die Liste beim Start ein. Mit einer Liste i
 
 Beim ersten Agentenstart klont der Runner fehlende Repositories in Unterordner des Hauptarbeitsbereichs. Für Ordnernamen gelten dieselben Regeln wie für IDs. Ohne branch gilt der Standardbranch des Remotes. Bestehende Checkouts werden weder aktualisiert noch zurückgesetzt. Nur öffentlich erreichbare HTTPS-URLs ohne Zugangsdaten eintragen, da die Konfiguration im Nix-Store liegt.
 
-Neue Chats erhalten standardmäßig Git-Worktrees vom jeweiligen lokalen HEAD ohne uncommittete Änderungen. Mit `newChat = "empty"` beginnen sie in einem leeren Git-Repository. Der Modus wird beim Anlegen gespeichert. VM-Typ, Standort und zusätzliche Ubuntu-Pakete gelten ab der nächsten VM-Erstellung.
+Neue Chats erhalten standardmäßig Git-Worktrees vom aktuellen Upstream bei möglichem Fast-Forward, sonst vom lokalen HEAD ohne uncommittete Änderungen. Mit `newChat = "empty"` beginnen sie in einem leeren Git-Repository. Der Modus wird beim Anlegen gespeichert. VM-Typ, Standort und zusätzliche Ubuntu-Pakete gelten ab der nächsten VM-Erstellung.
 
 ### NixOS-Worker mit öffentlicher IPv4
 

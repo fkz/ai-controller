@@ -138,3 +138,13 @@ def download(snapshot, name, output):
         path = fetch(Path(work), snapshot["path"] + "/" + sha, sha, sha)
         with path.open("rb") as src:
             output(src, item["size"])
+
+
+def read_file(snapshot, name, max_bytes=None):
+    item = snapshot["files"][name]
+    sha = item["sha256"]
+    with tempfile.TemporaryDirectory() as work:
+        path = fetch(Path(work), snapshot["path"] + "/" + sha, sha, sha)
+        with path.open("rb") as src:
+            data = src.read() if max_bytes is None else src.read(max_bytes)
+        return data, item["size"]

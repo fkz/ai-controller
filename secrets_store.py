@@ -1,0 +1,276 @@
+"""Controller-side project secret storage. Secret values stay on the controller and synced VMs."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+
+import worker
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MAX_SECRET_SIZE = 512 * 1024
+MAX_DESCRIPTION = 256
+VM_SECRETS_DIR = "/home/runner/.secrets"
+
+lock = threading.Lock()
+
+
+def validate_name(name):
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or ".." in name:
+        raise ValueError(
+            "Ungültiger Secret-Name (erlaubt: Buchstaben, Ziffern, Punkt, Unterstrich, Bindestrich)."
+        )
+    return name
+
+
+def validate_description(description):
+    if description is None:
+        return ""
+    if not isinstance(description, str):
+        raise ValueError("Ungültige Beschreibung.")
+    cleaned = " ".join(description.split())
+    if len(cleaned) > MAX_DESCRIPTION:
+        raise ValueError(f"Beschreibung darf höchstens {MAX_DESCRIPTION} Zeichen haben.")
+    return cleaned
+
+
+def decode_payload(content, encoding="utf8"):
+    if not isinstance(content, str):
+        raise ValueError("Secret-Inhalt fehlt.")
+    if encoding == "utf8":
+        data = content.encode("utf-8")
+    elif encoding == "base64":
+        try:
+            data = base64.b64decode(content, validate=True)
+        except Exception:
+            raise ValueError("Ungültige Base64-Daten.") from None
+    else:
+        raise ValueError("Ungültige Kodierung.")
+    if not data:
+        raise ValueError("Secret darf nicht leer sein.")
+    if len(data) > MAX_SECRET_SIZE:
+        raise ValueError("Secret ist zu groß (maximal 512 KB).")
+    return data
+
+
+def _store_dir():
+    return worker.STATE / "secrets"
+
+
+def _meta_file():
+    return worker.STATE / "secrets.json"
+
+
+def _readonly_dir():
+    raw = os.getenv("PROJECT_SECRETS_DIRECTORY", "").strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    return path if path.is_dir() else None
+
+
+def _load_meta():
+    path = _meta_file()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_meta(meta):
+    path = _meta_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".secrets.json.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(meta, handle, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _readonly_entries():
+    root = _readonly_dir()
+    if not root:
+        return {}
+    entries = {}
+    try:
+        for item in root.iterdir():
+            if not NAME_RE.fullmatch(item.name) or ".." in item.name:
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            if not item.is_file() or st.st_size <= 0 or st.st_size > MAX_SECRET_SIZE:
+                continue
+            entries[item.name] = {
+                "name": item.name,
+                "description": "Vom Server bereitgestellt",
+                "size": st.st_size,
+                "updatedAt": st.st_mtime,
+                "readonly": True,
+                "_path": item,
+            }
+    except OSError:
+        return {}
+    return entries
+
+
+def _all_entries():
+    entries = _readonly_entries()
+    root = _store_dir()
+    meta = _load_meta()
+    if root.is_dir():
+        for item in root.iterdir():
+            if not NAME_RE.fullmatch(item.name) or ".." in item.name:
+                continue
+            if item.name in entries or not item.is_file() or item.is_symlink():
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            info = meta.get(item.name, {})
+            entries[item.name] = {
+                "name": item.name,
+                "description": info.get("description", ""),
+                "size": st.st_size,
+                "updatedAt": info.get("updatedAt", st.st_mtime),
+                "readonly": False,
+                "_path": item,
+            }
+    return entries
+
+
+def _public_entry(entry):
+    return {
+        "name": entry["name"],
+        "description": entry["description"],
+        "size": entry["size"],
+        "updatedAt": entry["updatedAt"],
+        "readonly": entry["readonly"],
+    }
+
+
+def list_metadata():
+    with lock:
+        entries = _all_entries()
+        return [_public_entry(entries[name]) for name in sorted(entries)]
+
+
+def get_metadata(name):
+    validate_name(name)
+    with lock:
+        entry = _all_entries().get(name)
+        return _public_entry(entry) if entry else None
+
+
+def exists(name):
+    try:
+        validate_name(name)
+    except ValueError:
+        return False
+    with lock:
+        return name in _all_entries()
+
+
+def get_bytes(name):
+    validate_name(name)
+    with lock:
+        entry = _all_entries().get(name)
+        if not entry:
+            raise KeyError(name)
+        return entry["_path"].read_bytes()
+
+
+def set_secret(name, data, description=""):
+    validate_name(name)
+    desc = validate_description(description)
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ValueError("Secret darf nicht leer sein.")
+    if len(data) > MAX_SECRET_SIZE:
+        raise ValueError("Secret ist zu groß (maximal 512 KB).")
+    with lock:
+        if name in _readonly_entries():
+            raise ValueError("Dieses Server-Secret ist schreibgeschützt.")
+        root = _store_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        os.chmod(root, 0o700)
+        target = root / name
+        tmp = root / f".tmp-{name}-{os.getpid()}-{threading.get_ident()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+        meta = _load_meta()
+        now = time.time()
+        meta[name] = {"description": desc, "updatedAt": now}
+        _save_meta(meta)
+        return {
+            "name": name,
+            "description": desc,
+            "size": len(data),
+            "updatedAt": now,
+            "readonly": False,
+        }
+
+
+def update_description(name, description=""):
+    validate_name(name)
+    desc = validate_description(description)
+    with lock:
+        entry = _all_entries().get(name)
+        if not entry:
+            raise KeyError(name)
+        if entry["readonly"]:
+            raise ValueError("Dieses Server-Secret ist schreibgeschützt.")
+        meta = _load_meta()
+        now = time.time()
+        meta[name] = {"description": desc, "updatedAt": now}
+        _save_meta(meta)
+        return {
+            "name": name,
+            "description": desc,
+            "size": entry["size"],
+            "updatedAt": now,
+            "readonly": False,
+        }
+
+
+def delete_secret(name):
+    validate_name(name)
+    with lock:
+        entry = _all_entries().get(name)
+        if not entry:
+            raise KeyError(name)
+        if entry["readonly"]:
+            raise ValueError("Dieses Server-Secret ist schreibgeschützt.")
+        entry["_path"].unlink(missing_ok=True)
+        meta = _load_meta()
+        meta.pop(name, None)
+        _save_meta(meta)
+
+
+def granted_map(names):
+    with lock:
+        entries = _all_entries()
+        result = {}
+        for name in names or ():
+            if name in entries:
+                result[name] = entries[name]["_path"].read_bytes()
+        return result

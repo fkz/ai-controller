@@ -68,3 +68,96 @@ class Worktrees(unittest.TestCase):
             self.assertIn("refs/heads/base", (root / "workspace/demo/.git/HEAD").read_text())
             self.assertFalse((root / "worktrees/aaa/demo").exists())
             self.assertTrue((root / "worktrees/bbb/demo/.git").exists())
+
+    def test_upstream_fast_forward_and_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main = root / "workspace"
+            main.mkdir()
+            remote = root / "remote.git"
+            external = root / "external"
+
+            def run(*cmd, cwd=root):
+                return subprocess.check_output(cmd, cwd=cwd, text=True).strip()
+
+            def commit(repo, text, msg):
+                (repo / "file").write_text(text)
+                run("git", "add", "file", cwd=repo)
+                run("git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                    "commit", "-qm", msg, cwd=repo)
+
+            def prepare(cid):
+                run(sys.executable, "-I", "-c", worker.PREPARE, cid)
+                return root / "worktrees" / cid
+
+            run("git", "init", "--bare", "-q", "-b", "main", str(remote))
+            run("git", "clone", "-q", str(remote), str(external))
+            commit(external, "v1", "v1")
+            run("git", "push", "-q", "-u", "origin", "main", cwd=external)
+            run("git", "clone", "-q", str(remote), str(main / "demo"))
+
+            a = prepare("aaa")
+            self.assertEqual((a / "demo/file").read_text(), "v1")
+            commit(a / "demo", "v2", "v2")
+            run("git", "push", "-q", "origin", "HEAD:main", cwd=a / "demo")
+            self.assertEqual((main / "demo/file").read_text(), "v1")
+
+            # New chat starts from updated origin/main without mutating workspace.
+            b = prepare("bbb")
+            self.assertEqual((b / "demo/file").read_text(), "v2")
+            self.assertEqual((main / "demo/file").read_text(), "v1")
+            self.assertEqual(run("git", "branch", "--show-current", cwd=b / "demo"), "chat/bbb")
+            self.assertNotEqual(
+                subprocess.call(["git", "-C", b / "demo", "rev-parse", "--verify", "--quiet", "@{upstream}"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+                0,
+            )
+
+            # External push to remote is fetched automatically for the next chat.
+            run("git", "pull", "-q", "--ff-only", cwd=external)
+            commit(external, "v3", "v3")
+            run("git", "push", "-q", "origin", "main", cwd=external)
+            c = prepare("ccc")
+            self.assertEqual((c / "demo/file").read_text(), "v3")
+
+            # Offline / failing fetch still uses locally known origin/main from pushes.
+            commit(c / "demo", "v4", "v4")
+            run("git", "push", "-q", "origin", "HEAD:main", cwd=c / "demo")
+            run("git", "remote", "set-url", "origin", str(root / "missing.git"), cwd=main / "demo")
+            d = prepare("ddd")
+            self.assertEqual((d / "demo/file").read_text(), "v4")
+
+    def test_local_ahead_commits_stay_on_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main = root / "workspace"
+            main.mkdir()
+            remote = root / "remote.git"
+            external = root / "external"
+
+            def run(*cmd, cwd=root):
+                return subprocess.check_output(cmd, cwd=cwd, text=True).strip()
+
+            def commit(repo, text, msg):
+                (repo / "file").write_text(text)
+                run("git", "add", "file", cwd=repo)
+                run("git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                    "commit", "-qm", msg, cwd=repo)
+
+            def prepare(cid):
+                run(sys.executable, "-I", "-c", worker.PREPARE, cid)
+                return root / "worktrees" / cid
+
+            run("git", "init", "--bare", "-q", "-b", "main", str(remote))
+            run("git", "clone", "-q", str(remote), str(external))
+            commit(external, "v1", "v1")
+            run("git", "push", "-q", "-u", "origin", "main", cwd=external)
+            run("git", "clone", "-q", str(remote), str(main / "demo"))
+
+            # Both local main and remote advance (diverged): preserve local HEAD.
+            commit(main / "demo", "local", "local")
+            commit(external, "remote", "remote")
+            run("git", "push", "-q", "origin", "main", cwd=external)
+
+            a = prepare("aaa")
+            self.assertEqual((a / "demo/file").read_text(), "local")

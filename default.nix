@@ -30,11 +30,14 @@ let
     mkdir -p "$out"
     cp ${./agy_login.py} "$out/agy_login.py"
     cp ${./account.py} "$out/account.py"
+    cp ${./push.py} "$out/push.py"
     cp ${./usage.py} "$out/usage.py"
     cp ${./VERSION} "$out/VERSION"
     cp ${./api.py} "$out/api.py"
     cp ${./worker.py} "$out/worker.py"
     cp ${./storage.py} "$out/storage.py"
+    cp ${./secrets_store.py} "$out/secrets_store.py"
+    cp ${./mcp_secrets.py} "$out/mcp_secrets.py"
   '';
 in {
   options.services.ai-controller = {
@@ -104,6 +107,11 @@ in {
       default = "/var/secrets/storage-key";
       description = "Absolute path to the SSH private key on the server.";
     };
+    projectSecretsDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional directory with read-only server secrets that can be granted to projects.";
+    };
   };
   config.assertions = lib.optional (cfg.enable && cfg.worker.enable) {
     assertion = cfg.projects != null && lib.all (p: p.packages == []) (lib.attrValues cfg.projects);
@@ -134,10 +142,13 @@ in {
       ProtectSystem = "strict";
       NoNewPrivileges = true;
     };
-    environment.AI_PROJECTS = lib.mkIf (cfg.projects != null)
-      (toString (pkgs.writeText "projects.json" (builtins.toJSON projectConfig)));
-    environment.IDLE_MINUTES = toString cfg.idleMinutes;
-    environment.STORAGE_BOX = cfg.storageBox;
-    environment.TMPDIR = "/var/lib/ai-controller";
+    environment = {
+      AI_PROJECTS = lib.mkIf (cfg.projects != null) (toString (pkgs.writeText "projects.json" (builtins.toJSON projectConfig)));
+      IDLE_MINUTES = toString cfg.idleMinutes;
+      STORAGE_BOX = cfg.storageBox;
+      TMPDIR = "/var/lib/ai-controller";
+    } // lib.optionalAttrs (cfg.projectSecretsDir != null) {
+      PROJECT_SECRETS_DIRECTORY = cfg.projectSecretsDir;
+    };
   };
 }

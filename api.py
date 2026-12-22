@@ -1,6 +1,7 @@
 """Single-controller service. Run from a persistent, private working directory."""
 
 import base64
+import concurrent.futures
 import http.client
 import io
 import wave
@@ -9,14 +10,19 @@ import fcntl
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import mimetypes
 import os
 import re
 import queue
 from pathlib import Path
+import re
 import secrets
 from datetime import datetime
 import account
 import agy_login
+import push
+import mcp_secrets
+import secrets_store
 import usage
 import shutil
 import sqlite3
@@ -42,6 +48,55 @@ writers = {}
 boot_locks = {}
 leases = {}
 turn = threading.local()
+LIMITS_TTL = 60
+limits_lock = threading.Lock()
+limits_cache = None
+
+
+def invalidate_limits():
+    global limits_cache
+    limits_cache = None
+
+
+def read_limits(refresh=False):
+    global limits_cache
+    with limits_lock:
+        cached = limits_cache
+        if not refresh and cached and time.monotonic() - cached[0] < LIMITS_TTL:
+            return cached[1]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            chatgpt = pool.submit(account.limits)
+            antigravity = pool.submit(agy_login.limits)
+            payload = dict(
+                fetchedAt=int(time.time()),
+                chatgpt=chatgpt.result(),
+                antigravity=antigravity.result(),
+            )
+        if (
+            payload["chatgpt"].get("state") != "error"
+            and payload["antigravity"].get("state") != "error"
+        ):
+            limits_cache = (time.monotonic(), payload)
+        else:
+            limits_cache = None
+        return payload
+
+
+secret_sync_locks = {}
+secret_prompt_locks = {}
+mcp_server = mcp_secrets.SecretsMcpServer(VERSION)
+
+PREVIEW_TEXT_MAX = 256 * 1024
+PREVIEW_IMAGE_MAX = 2 * 1024 * 1024
+IMAGE_MIMES = {
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/x-icon",
+}
+MARKDOWN_EXTS = {".md", ".markdown", ".mdx"}
 
 
 @contextlib.contextmanager
@@ -95,6 +150,7 @@ REPLY_FILTER = """
 
 def init():
     global db, token, lock_file
+    invalidate_limits()
     os.umask(0o077)
     worker.STATE.mkdir(exist_ok=True)
     lock_file = (worker.STATE / "controller.lock").open("a")
@@ -116,12 +172,26 @@ def init():
         CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, body TEXT);
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, project TEXT, ts REAL, body TEXT);
         CREATE INDEX IF NOT EXISTS by_project ON events(project,seq);
+        CREATE TABLE IF NOT EXISTS images(
+            id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            name TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            ts REAL NOT NULL,
+            PRIMARY KEY(project, id)
+        );
     """
     )
 
     if "chat" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
         db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
+    push.init(db)
+
+
+def notify_push(event):
+    push.notify(db, db_lock, event, "AI-Controller/" + VERSION)
 
 
     path = os.getenv("AI_PROJECTS")
@@ -183,6 +253,112 @@ def history(p, chat_id=None):
         ]
 
 
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_CHAT_IMAGES = 10
+IMAGE_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
+
+
+def sniff_image(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def image_file(pid, image_id):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", pid) or not re.fullmatch(r"[0-9a-f]{32}", image_id):
+        raise ValueError("Ungültige Bild-ID")
+    return worker.STATE / "images" / pid / image_id
+
+
+def store_image(pid, data, name=None):
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ValueError("Leere Bilddaten")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("Bild zu groß (max. 10 MB)")
+    mime = sniff_image(data)
+    if not mime:
+        raise ValueError("Ungültiges Bildformat (PNG, JPEG, WebP oder GIF erwartet)")
+    clean = ""
+    if isinstance(name, str):
+        clean = "".join(c for c in Path(name.replace("\\", "/")).name if ord(c) >= 32).strip()[:128]
+    if not clean or clean in (".", ".."):
+        clean = "bild." + IMAGE_EXT[mime]
+    image_id = uuid.uuid4().hex
+    dest = image_file(pid, image_id)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(image_id + ".tmp." + secrets.token_hex(4))
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    with db_lock, db:
+        db.execute(
+            "INSERT INTO images(id, project, name, mime, size, ts) VALUES(?,?,?,?,?,?)",
+            (image_id, pid, clean, mime, len(data), time.time()),
+        )
+    return dict(id=image_id, name=clean, mimeType=mime, size=len(data))
+
+
+def get_image(pid, image_id):
+    try:
+        path = image_file(pid, image_id)
+    except ValueError:
+        return None
+    with db_lock:
+        row = db.execute(
+            "SELECT id, name, mime, size FROM images WHERE project=? AND id=?",
+            (pid, image_id),
+        ).fetchone()
+    if not row or not path.is_file():
+        return None
+    return dict(id=row[0], name=row[1], mimeType=row[2], size=row[3]), path
+
+
+def load_images(pid, ids):
+    if ids is None:
+        return []
+    if not isinstance(ids, list) or len(ids) > MAX_CHAT_IMAGES:
+        raise ValueError("Ungültige Bildliste")
+    items = []
+    for image_id in ids:
+        if not isinstance(image_id, str):
+            raise ValueError("Ungültige Bild-ID")
+        found = get_image(pid, image_id)
+        if not found:
+            raise ValueError("Bild nicht gefunden")
+        items.append(found[0])
+    return items
+
+
+def prompt_blocks(pid, text, images):
+    blocks = []
+    if text:
+        blocks.append(dict(type="text", text=text))
+    for img in images:
+        raw = image_file(pid, img["id"]).read_bytes()
+        blocks.append(dict(
+            type="image",
+            mimeType=img["mimeType"],
+            data=base64.b64encode(raw).decode("ascii"),
+        ))
+    return blocks
+
+
+def queue_label(text, images):
+    if not images:
+        return text
+    tag = "1 Bild" if len(images) == 1 else f"{len(images)} Bilder"
+    return f"{text} [{tag}]" if text else f"[{tag}]"
+
+
 class AgentError(Exception):
     """Only locally generated diagnostics, never raw agent messages."""
 
@@ -239,7 +415,7 @@ def start(p):
         # Creating chats stays responsive during a slow VM boot or restore.
         with writer(p["id"]):
             current = projects()[p["id"]]
-            for field in ("chats", "main_name", "last_activity"):
+            for field in ("chats", "main_name", "last_activity", "secrets"):
                 if field in current:
                     p[field] = current[field]
             save(p, status)
@@ -283,6 +459,8 @@ def start(p):
                 stop(p)
             raise
         checkpoint("running")
+        if p.get("secrets"):
+            sync_project_secrets(p)
 
 
 def stop(p):
@@ -351,6 +529,37 @@ def answer_question(pid, body):
             raise Conflict("Rückfrage nicht mehr aktuell")
         if body.get("action") == "cancel":
             result.update(action="cancel")
+        elif form.get("secretRequest"):
+            values = body.get("content")
+            if body.get("action") != "accept" or not isinstance(values, dict):
+                raise ValueError
+            req = form["secretRequest"]
+            mode = values.get("mode")
+            if mode == "grant_existing":
+                chosen = secrets_store.validate_name(values.get("name", req["name"]))
+                if not secrets_store.exists(chosen):
+                    raise ValueError("Gewähltes Secret existiert nicht.")
+                result.update(action="accept", content={"mode": "grant_existing", "name": chosen})
+            elif mode == "create_and_grant":
+                new_name = secrets_store.validate_name(values.get("name", req["name"]))
+                existing = secrets_store.get_metadata(new_name)
+                if existing and existing["readonly"]:
+                    raise ValueError("Dieses Server-Secret ist schreibgeschützt.")
+                data = secrets_store.decode_payload(
+                    values.get("content"), values.get("encoding", "utf8")
+                )
+                desc = secrets_store.validate_description(values.get("description", ""))
+                result.update(
+                    action="accept",
+                    content={
+                        "mode": "create_and_grant",
+                        "name": new_name,
+                        "data": data,
+                        "description": desc,
+                    },
+                )
+            else:
+                raise ValueError
         else:
             values = body.get("content")
             fields = form["fields"]
@@ -370,6 +579,274 @@ def answer_question(pid, body):
                     raise ValueError
             result.update(action="accept", content=values)
         ready.set()
+
+
+def sync_project_secrets(p):
+    pid = p["id"]
+    with secret_sync_locks.setdefault(pid, threading.Lock()):
+        latest = projects().get(pid)
+        if not latest or latest["status"] != "running":
+            return
+        granted = secrets_store.granted_map(latest.get("secrets", []))
+        worker.sync_secrets(latest, granted)
+
+
+def grant_project_secret(pid, name):
+    name = secrets_store.validate_name(name)
+    if not secrets_store.exists(name):
+        raise KeyError(name)
+    with writer(pid):
+        p = projects()[pid]
+        current = set(p.get("secrets", []))
+        current.add(name)
+        p["secrets"] = sorted(current)
+        save(p, p["status"])
+    if p["status"] == "running":
+        sync_project_secrets(p)
+    return p["secrets"]
+
+
+def revoke_project_secret(pid, name):
+    name = secrets_store.validate_name(name)
+    with writer(pid):
+        p = projects()[pid]
+        current = set(p.get("secrets", []))
+        current.discard(name)
+        p["secrets"] = sorted(current)
+        save(p, p["status"])
+    if p["status"] == "running":
+        sync_project_secrets(p)
+    return p["secrets"]
+
+
+def sync_running_projects_for_secret(name, *, deleted=False):
+    for pid, p in list(projects().items()):
+        if name not in p.get("secrets", []):
+            continue
+        if deleted:
+            with writer(pid):
+                latest = projects().get(pid)
+                if not latest:
+                    continue
+                current = set(latest.get("secrets", []))
+                current.discard(name)
+                latest["secrets"] = sorted(current)
+                save(latest, latest["status"])
+                p = latest
+        if p["status"] == "running":
+            try:
+                sync_project_secrets(p)
+            except Exception as exc:
+                print("Secret sync failed", pid, type(exc).__name__, flush=True)
+
+
+def list_server_secrets_public():
+    all_projects = projects()
+    usage_by_secret = {}
+    for pid, p in all_projects.items():
+        for name in p.get("secrets", []):
+            usage_by_secret.setdefault(name, []).append(
+                {"id": pid, "name": p["name"]}
+            )
+    items = secrets_store.list_metadata()
+    for item in items:
+        item["projects"] = usage_by_secret.get(item["name"], [])
+    return items
+
+
+def mcp_list_secrets(pid):
+    p = projects()[pid]
+    granted_set = set(p.get("secrets", []))
+    items = secrets_store.list_metadata()
+    return {
+        "directory": secrets_store.VM_SECRETS_DIR,
+        "granted": [
+            {
+                "name": item["name"],
+                "description": item["description"],
+                "path": f"{secrets_store.VM_SECRETS_DIR}/{item['name']}",
+                "size": item["size"],
+            }
+            for item in items
+            if item["name"] in granted_set
+        ],
+        "available": [
+            {
+                "name": item["name"],
+                "description": item["description"],
+                "size": item["size"],
+            }
+            for item in items
+            if item["name"] not in granted_set
+        ],
+    }
+
+
+def mcp_request_secret(pid, cid, forms, name, reason):
+    name = secrets_store.validate_name(name)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("Begründung fehlt.")
+    reason = " ".join(reason.split())[:500]
+    with secret_prompt_locks.setdefault((pid, cid), threading.Lock()):
+        p = projects()[pid]
+        granted_set = set(p.get("secrets", []))
+        if name in granted_set and secrets_store.exists(name):
+            if p["status"] == "running":
+                sync_project_secrets(p)
+            return {
+                "status": "already_granted",
+                "name": name,
+                "path": f"{secrets_store.VM_SECRETS_DIR}/{name}",
+            }
+        if not forms:
+            event(p, {"secretDecision": "denied", "secretName": name}, cid)
+            return {
+                "status": "denied",
+                "name": name,
+                "reason": "Client unterstützt keine interaktiven Freigaben.",
+            }
+        meta = secrets_store.get_metadata(name)
+        available = [
+            {"name": s["name"], "description": s["description"]}
+            for s in secrets_store.list_metadata()
+            if s["name"] not in granted_set
+        ]
+        form = {
+            "id": uuid.uuid4().hex,
+            "chatId": cid,
+            "secretRequest": {
+                "name": name,
+                "reason": reason,
+                "exists": meta is not None,
+                "description": meta["description"] if meta else "",
+                "readonly": meta["readonly"] if meta else False,
+                "available": available,
+                "targetPath": f"{secrets_store.VM_SECRETS_DIR}/{name}",
+            },
+            "fields": {},
+        }
+        reply = wait_for_answer(pid, cid, form, 1500)
+        if reply.get("action") != "accept":
+            event(p, {"secretDecision": "denied", "secretName": name}, cid)
+            return {"status": "denied", "name": name}
+        choice = reply["content"]
+        if choice["mode"] == "create_and_grant":
+            chosen_name = choice["name"]
+            raw = choice.pop("data")
+            try:
+                secrets_store.set_secret(chosen_name, raw, choice.get("description", ""))
+            finally:
+                del raw
+            grant_project_secret(pid, chosen_name)
+        else:
+            chosen_name = choice["name"]
+            grant_project_secret(pid, chosen_name)
+        event(p, {"secretDecision": "granted", "secretName": chosen_name}, cid)
+        return {
+            "status": "granted",
+            "name": chosen_name,
+            "path": f"{secrets_store.VM_SECRETS_DIR}/{chosen_name}",
+        }
+
+
+def validate_rel_path(rel_path):
+    if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/"):
+        raise ValueError("Ungültiger Dateipfad")
+    parts = rel_path.split("/")
+    if any(seg in ("", ".", "..", ".git") for seg in parts):
+        raise ValueError("Ungültiger Dateipfad")
+    return rel_path
+
+
+def preview_file(p, rel_path, source):
+    validate_rel_path(rel_path)
+    if source == "live":
+        if p["status"] != "running":
+            raise Conflict("VM ist nicht aktiv")
+        data, size = worker.read_workspace_file(p, rel_path, max_bytes=PREVIEW_IMAGE_MAX + 1)
+    else:
+        if not p.get("snapshot"):
+            raise KeyError(rel_path)
+        data, size = storage.read_file(p["snapshot"], rel_path, max_bytes=PREVIEW_IMAGE_MAX + 1)
+    mime = mimetypes.guess_type(rel_path)[0] or "application/octet-stream"
+    if mime in IMAGE_MIMES:
+        if size > PREVIEW_IMAGE_MAX:
+            return {
+                "path": rel_path,
+                "size": size,
+                "mime": mime,
+                "kind": "too_large",
+                "encoding": None,
+                "content": None,
+                "truncated": False,
+            }
+        return {
+            "path": rel_path,
+            "size": size,
+            "mime": mime,
+            "kind": "image",
+            "encoding": "base64",
+            "content": base64.b64encode(data).decode("ascii"),
+            "truncated": False,
+        }
+    sample = data[:8192]
+    if b"\x00" in sample:
+        return {
+            "path": rel_path,
+            "size": size,
+            "mime": mime,
+            "kind": "binary",
+            "encoding": None,
+            "content": None,
+            "truncated": False,
+        }
+    truncated = size > PREVIEW_TEXT_MAX or len(data) > PREVIEW_TEXT_MAX
+    chunk = data[:PREVIEW_TEXT_MAX]
+    try:
+        text = chunk.decode("utf-8")
+    except UnicodeDecodeError:
+        if truncated:
+            # Avoid failing just because the cutoff split a multi-byte UTF-8 sequence.
+            decoded = None
+            for trim in (1, 2, 3):
+                try:
+                    decoded = chunk[:-trim].decode("utf-8")
+                    break
+                except UnicodeDecodeError:
+                    pass
+            if decoded is not None:
+                text = decoded
+            else:
+                return {
+                    "path": rel_path,
+                    "size": size,
+                    "mime": mime,
+                    "kind": "binary",
+                    "encoding": None,
+                    "content": None,
+                    "truncated": False,
+                }
+        else:
+            return {
+                "path": rel_path,
+                "size": size,
+                "mime": mime,
+                "kind": "binary",
+                "encoding": None,
+                "content": None,
+                "truncated": False,
+            }
+    ext = Path(rel_path).suffix.lower()
+    kind = "markdown" if ext in MARKDOWN_EXTS else "text"
+    return {
+        "path": rel_path,
+        "size": size,
+        "mime": mime,
+        "kind": kind,
+        "encoding": "utf8",
+        "content": text,
+        "truncated": truncated,
+    }
 
 
 def ask(pid, cid, params):
@@ -431,6 +908,10 @@ def wait_for_answer(pid, cid, form, seconds):
     with question_lock:
         questions[pid, cid] = form, ready, result
         active[pid, cid]["question"] = form
+    p = projects().get(pid)
+    thread = (p if cid == "main" else p.get("chats", {}).get(cid)) if p else None
+    if thread and not thread.get("archived", False):
+        notify_push("permission" if form.get("permission") else "question")
     try:
         deadline = time.monotonic() + seconds
         while not ready.wait(min(.2, max(0, deadline - time.monotonic()))):
@@ -505,7 +986,7 @@ def configure_mode(session, session_id, preference, rpc):
     return target
 
 
-def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None, mode="auto"):
+def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None, mode="auto", images=None):
 
     def record(body):
         event(p, body, chat_id)
@@ -540,14 +1021,36 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     answer = []
     discovered = {}
     phase(p, "connect")
-    proc = worker.connect(dict(p, auth=auth, agent=AGENTS[auth]), access, chat_id)
-    del access
-    # Avoid a fixed wall-clock cutoff on active, long-running turns.
     progress = time.monotonic()
     finished = threading.Event()
 
+    def touch_progress():
+        nonlocal progress
+        progress = time.monotonic()
+
+    mcp_token, mcp_remote_port, mcp_local_port = mcp_server.register(
+        pid,
+        chat_id,
+        on_list=lambda: mcp_list_secrets(pid),
+        on_request=lambda name, reason: mcp_request_secret(pid, chat_id, forms, name, reason),
+        touch=touch_progress,
+    )
+    try:
+        proc = worker.connect(
+            dict(p, auth=auth, agent=AGENTS[auth], mcp_tunnel=(mcp_remote_port, mcp_local_port)),
+            access,
+            chat_id,
+        )
+    except Exception:
+        mcp_server.unregister(mcp_token)
+        raise
+    del access
+    # Avoid a fixed wall-clock cutoff on active, long-running turns.
+
     def watchdog():
         while not finished.wait(30):
+            if active.get((pid, chat_id), {}).get("question"):
+                continue
             if time.monotonic() - progress >= 1800:
                 proc.kill()
                 return
@@ -667,10 +1170,22 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
 
     try:
         capabilities = {"elicitation": {"form": {}}} if forms else {}
-        rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
+        init_result = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
         if not subscription:
             rpc(4, "authenticate", {"methodId": auth})
-        params = dict(cwd=worker.directory(chat_id), mcpServers=[])
+        agent_caps = (init_result or {}).get("agentCapabilities") or {}
+        mcp_caps = agent_caps.get("mcpCapabilities") or agent_caps.get("mcp_capabilities") or {}
+        mcp_servers = (
+            [{
+                "type": "http",
+                "name": "secrets",
+                "url": f"http://127.0.0.1:{mcp_remote_port}/mcp",
+                "headers": [{"name": "Authorization", "value": f"Bearer {mcp_token}"}],
+            }]
+            if mcp_caps.get("http")
+            else []
+        )
+        params = dict(cwd=worker.directory(chat_id), mcpServers=mcp_servers)
         phase(p, "session")
         if thread.get("session"):
             session = rpc(2, "session/load", dict(params, sessionId=thread["session"]))
@@ -728,40 +1243,49 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         persist()
         turn_id = 3
         text = prompt
+        turn_images = list(images or [])
         user_message = True
-        state.update(controllable=True, queued=[], steering=[])
+        state.update(controllable=True, queued=[], steering=[], _queued_items=[], _steering_items=[])
         while True:
             phase(p, "working")
             if user_message:
-                record(dict(role="user", text=text, model=thread["model"],
-                            effort=thread["sessionEffort"], requestId=request_id))
+                entry = dict(role="user", text=text, model=thread["model"],
+                             effort=thread["sessionEffort"], requestId=request_id)
+                if turn_images:
+                    entry["images"] = turn_images
+                record(entry)
             result = rpc(turn_id, "session/prompt", dict(
-                sessionId=thread["session"], prompt=[dict(type="text", text=text)]))
+                sessionId=thread["session"], prompt=prompt_blocks(pid, text, turn_images)))
             record(result)
             turn_id = max(10, turn_id + 1)
             request_id = None
             user_message = True
+            turn_images = []
             with admission:
                 interrupt = state.pop("interrupt", None)
                 if interrupt == "stop":
                     state["controllable"] = False
                     break
-                if state["steering"]:
-                    text = "\n".join(state["steering"])
+                if state["_steering_items"]:
+                    items = state["_steering_items"]
+                    text = "\n".join(t for t, _ in items if t)
+                    turn_images = [img for _, imgs in items for img in imgs][:MAX_CHAT_IMAGES]
                     state["steering"] = []
+                    state["_steering_items"] = []
                     followups.clear()
                 elif followups and result.get("stopReason") == "end_turn":
                     text = "\n".join(followups)
                     followups.clear()
                     user_message = False
-                elif state["queued"]:
-                    text, *state["queued"] = state["queued"]
+                elif state["_queued_items"]:
+                    (text, turn_images), *state["_queued_items"] = state["_queued_items"]
+                    state["queued"] = state["queued"][1:]
                 else:
                     state["controllable"] = False
                     break
         if answer and result.get("stopReason") == "end_turn":
             try:
-                name = suggest_name(send, incoming, prompt, "".join(answer))
+                name = suggest_name(send, incoming, prompt or "[Bild]", "".join(answer))
             except Exception:
                 name = None  # Keep the completed turn even if title generation fails.
             with writer(pid):
@@ -774,6 +1298,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         return result
     finally:
         finished.set()
+        mcp_server.unregister(mcp_token)
         with contextlib.suppress(BrokenPipeError):
             proc.stdin.close()
         try:
@@ -787,12 +1312,18 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
 def touch(pid, completed_chat=None):
     current = projects()[pid]
     current["last_activity"] = time.time()
+    should_notify = False
     if completed_chat:
         thread = current if completed_chat == "main" else current["chats"][completed_chat]
         thread.pop("savedForLater", None)
         thread["completedAt"] = current["last_activity"]
+        should_notify = (
+            not thread.get("archived", False)
+            and thread.get("readThrough") != thread["completedAt"]
+        )
     current.pop("idle_error", None)
     save(current, current["status"])
+    return should_notify
 
 
 def sweep(now=None, *, background=False):
@@ -859,7 +1390,10 @@ def monitor():
 def public(p):
     pid = p["id"]
     with admission:
-        running = {cid: state.copy() for (project, cid), state in active.items() if project == pid}
+        running = {
+            cid: {k: v for k, v in state.items() if not k.startswith("_")}
+            for (project, cid), state in active.items() if project == pid
+        }
         busy = pid in locks and locks[pid].locked()
     chats = [{"id": "main", "name": p.get("main_name", "Hauptchat"), "progress": running.get("main")}]
     for cid, item in p.get("chats", {}).items():
@@ -886,6 +1420,7 @@ def public(p):
         chat_info["readThrough"] = thread.get("readThrough")
     return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater", "archived")} | {
         "chats": chats,
+        "secrets": sorted(p.get("secrets", [])),
         "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
         "agent": p.get("agent", "codex"),
@@ -910,10 +1445,13 @@ class Handler(BaseHTTPRequestHandler):
             if elapsed >= 1:
                 parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
                 # Log only known endpoint names, never IDs, query strings or bodies.
-                action = parts[-1] if len(parts) in (2, 3) else "projects"
+                action = (
+                    parts[2] if len(parts) == 4 and parts[2] == "images"
+                    else parts[-1] if len(parts) in (2, 3) else "projects"
+                )
                 if action not in {
-                    "projects", "account", "models", "history", "usage", "files",
-                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive",
+                    "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "images", "secrets",
+                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive", "push",
                 }:
                     action = "unknown"
                 print(
@@ -940,6 +1478,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         shutil.copyfileobj(src, self.wfile)
 
+    def image(self, src, mime, size):
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        shutil.copyfileobj(src, self.wfile)
+
     def handle_api(self):
         if not hmac.compare_digest(
             self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()
@@ -949,6 +1496,43 @@ class Handler(BaseHTTPRequestHandler):
             url = urllib.parse.urlsplit(self.path)
             parts = url.path.strip("/").split("/")
             post = self.command == "POST"
+            if post and len(parts) == 3 and parts[0] == "projects" and parts[2] == "images":
+                pid = parts[1]
+                projects()[pid]
+                ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                length = int(self.headers.get("Content-Length", "0"))
+                if ctype.startswith("image/"):
+                    if not 0 < length <= MAX_IMAGE_BYTES:
+                        return self.reply(413 if length > MAX_IMAGE_BYTES else 400, {"error": "Bild zu groß (max. 10 MB)"})
+                    raw = self.rfile.read(length)
+                    raw_name = self.headers.get("X-Image-Name")
+                    name = urllib.parse.unquote(raw_name) if raw_name else None
+                else:
+                    max_json = 14 * 1024 * 1024
+                    if not 0 < length <= max_json:
+                        return self.reply(413 if length > max_json else 400, {"error": "Bild zu groß (max. 10 MB)"})
+                    payload = json.loads(self.rfile.read(length))
+                    if not isinstance(payload, dict) or not isinstance(payload.get("data"), str):
+                        return self.reply(400, {"error": "Ungültige Bilddaten"})
+                    try:
+                        raw = base64.b64decode(payload["data"], validate=True)
+                    except ValueError:
+                        return self.reply(400, {"error": "Ungültige Bilddaten"})
+                    name = payload.get("name")
+                try:
+                    meta = store_image(pid, raw, name)
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                return self.reply(201, meta)
+            if not post and len(parts) == 4 and parts[0] == "projects" and parts[2] == "images":
+                _, pid, _, image_id = parts
+                projects()[pid]
+                found = get_image(pid, image_id)
+                if not found:
+                    return self.reply(404, {"error": "Missing image"})
+                meta, path = found
+                with path.open("rb") as src:
+                    return self.image(src, meta["mimeType"], meta["size"])
             body = {}
             if post:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -964,24 +1548,84 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     return self.reply(400, {"error": "Ungültige Audiodaten"})
                 return self.reply(200, result)
+            if not post and parts == ["projects", "limits"]:
+                refresh = urllib.parse.parse_qs(url.query).get("refresh", [""])[0] in ("1", "true")
+                return self.reply(200, read_limits(refresh=refresh))
             if not post and parts == ["projects", "model-options"]:
                 return self.reply(200, account.models(details=True))
             if not post and parts == ["projects", "models"]:
                 return self.reply(200, account.models())
+            if parts == ["projects", "push"]:
+                if not post:
+                    query_token = urllib.parse.parse_qs(url.query).get("token", [None])[0]
+                    if query_token is not None and not push.validate_token(query_token):
+                        return self.reply(400, {"error": "Invalid push token"})
+                    return self.reply(200, push.status(db, db_lock, query_token))
+                action = body.get("action")
+                try:
+                    if action == "register":
+                        push.register(db, db_lock, body.get("token"), body.get("endpoint"))
+                        return self.reply(200, {"ok": True, "registered": True})
+                    if action == "unregister":
+                        push.unregister(db, db_lock, body.get("token"))
+                        return self.reply(200, {"ok": True, "registered": False})
+                    if action == "test":
+                        sent, errors, total = push.test(
+                            db, db_lock, "AI-Controller/" + VERSION, body.get("token")
+                        )
+                        if not total:
+                            raise Conflict("Kein Push-Endpunkt registriert")
+                        if not sent:
+                            raise AgentError(
+                                "Push-Zustellung fehlgeschlagen (" + ", ".join(errors) + ")"
+                            )
+                        return self.reply(200, {"ok": True, "sent": sent})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                return self.reply(400, {"error": "Unknown action"})
+            if parts == ["projects", "secrets"]:
+                if not post:
+                    return self.reply(200, list_server_secrets_public())
+                act = body.get("action", "set")
+                try:
+                    if act == "set":
+                        name = secrets_store.validate_name(body.get("name"))
+                        desc = body.get("description", "")
+                        if "content" in body and body["content"] is not None:
+                            data = secrets_store.decode_payload(
+                                body.get("content"), body.get("encoding", "utf8")
+                            )
+                            item = secrets_store.set_secret(name, data, desc)
+                            del data
+                            sync_running_projects_for_secret(name)
+                        else:
+                            item = secrets_store.update_description(name, desc)
+                        return self.reply(200, item)
+                    if act == "delete":
+                        name = secrets_store.validate_name(body.get("name"))
+                        secrets_store.delete_secret(name)
+                        sync_running_projects_for_secret(name, deleted=True)
+                        return self.reply(200, {"ok": True})
+                    return self.reply(400, {"error": "Unknown action"})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
             if parts == ["projects", "google"]:
                 if not post:
                     return self.reply(200, agy_login.status())
                 if body.get("action") == "logout" and active:
                     raise Conflict("Bitte laufende Aufträge abwarten.")
+                invalidate_limits()
                 return self.reply(200, agy_login.manage(body.get("action"), body.get("code")))
             if parts == ["projects", "account"]:
                 if not post:
                     return self.reply(200, {**account.status(), "serverVersion": VERSION})
                 if body.get("action") == "login":
+                    invalidate_limits()
                     return self.reply(200, account.login())
                 if body.get("action") == "logout":
                     if any(lock.locked() for lock in list(locks.values())):
                         raise Conflict("Project busy")
+                    invalidate_limits()
                     return self.reply(200, account.logout())
                 return self.reply(400, {"error": "Unknown action"})
             if parts == ["projects"]:
@@ -1013,35 +1657,120 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(404, {"error": "Unknown chat"})
                     return self.reply(200, history(p, cid))
                 if action == "files":
+                    qs = urllib.parse.parse_qs(url.query)
+                    if qs.get("live", [""])[0] == "1":
+                        if p["status"] == "running":
+                            live = worker.list_workspace_files(p)
+                            return self.reply(
+                                200,
+                                {
+                                    "source": "live",
+                                    "files": live["files"],
+                                    "truncated": bool(live.get("truncated")),
+                                    "hasSnapshot": bool(p.get("snapshot")),
+                                },
+                            )
+                        return self.reply(
+                            200,
+                            {
+                                "source": "snapshot",
+                                "files": p.get("snapshot", {}).get("files", {}),
+                                "truncated": False,
+                                "hasSnapshot": bool(p.get("snapshot")),
+                            },
+                        )
                     return self.reply(200, p.get("snapshot", {}).get("files", {}))
+                if action == "file":
+                    qs = urllib.parse.parse_qs(url.query)
+                    name = qs["path"][0]
+                    source = qs.get("source", ["live" if p["status"] == "running" else "snapshot"])[0]
+                    if source not in ("live", "snapshot"):
+                        return self.reply(400, {"error": "Ungültige Quelle"})
+                    try:
+                        return self.reply(200, preview_file(p, name, source))
+                    except ValueError as exc:
+                        return self.reply(400, {"error": str(exc)})
+                if action == "secrets":
+                    return self.reply(
+                        200,
+                        {
+                            "granted": sorted(p.get("secrets", [])),
+                            "available": secrets_store.list_metadata(),
+                            "vmRunning": p["status"] == "running",
+                            "directory": secrets_store.VM_SECRETS_DIR,
+                        },
+                    )
                 if action == "download":
-                    name = urllib.parse.parse_qs(url.query)["path"][0]
+                    qs = urllib.parse.parse_qs(url.query)
+                    name = qs["path"][0]
+                    source = qs.get("source", ["snapshot"])[0]
+                    if source == "live" and p["status"] == "running":
+                        try:
+                            validate_rel_path(name)
+                            return worker.download_workspace_file(p, name, self.file)
+                        except ValueError as exc:
+                            return self.reply(400, {"error": str(exc)})
                     return storage.download(p["snapshot"], name, self.file)
                 return self.reply(404, {})
+            if action == "secrets":
+                act = body.get("action")
+                try:
+                    if act == "grant":
+                        granted = grant_project_secret(pid, body.get("name"))
+                        return self.reply(200, {"granted": granted})
+                    if act == "revoke":
+                        granted = revoke_project_secret(pid, body.get("name"))
+                        return self.reply(200, {"granted": granted})
+                    if act == "create_and_grant":
+                        name = secrets_store.validate_name(body.get("name"))
+                        data = secrets_store.decode_payload(
+                            body.get("content"), body.get("encoding", "utf8")
+                        )
+                        desc = body.get("description", "")
+                        secrets_store.set_secret(name, data, desc)
+                        del data
+                        granted = grant_project_secret(pid, name)
+                        sync_running_projects_for_secret(name)
+                        return self.reply(201, {"granted": granted, "name": name})
+                    return self.reply(400, {"error": "Unknown action"})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
             if action == "answer":
                 try:
                     answer_question(pid, body)
-                except ValueError:
-                    return self.reply(400, {"error": "Antwort unvollständig oder ungültig"})
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc) or "Antwort unvollständig oder ungültig"})
                 return self.reply(200, {"ok": True})
             cid = body.get("chatId", "main")
             if not isinstance(cid, str):
                 return self.reply(400, {"error": "Invalid chat"})
             if action in ("steer", "queue", "interrupt"):
-                text = body.get("prompt")
-                if action != "interrupt" and (not isinstance(text, str) or not text.strip()):
+                text = body.get("prompt", "")
+                if not isinstance(text, str):
+                    return self.reply(400, {"error": "Missing prompt"})
+                try:
+                    turn_images = [] if action == "interrupt" else load_images(pid, body.get("images"))
+                except ValueError:
+                    return self.reply(400, {"error": "Ungültiges Bild"})
+                if action != "interrupt" and not text.strip() and not turn_images:
                     return self.reply(400, {"error": "Missing prompt"})
                 with admission:
                     state = active.get((pid, cid), {})
                     if not state.get("controllable") or state.get("interrupt") == "stop":
                         raise Conflict("Kein laufender Auftrag")
                     if action == "interrupt":
-                        state.update(interrupt="stop", queued=[], steering=[])
+                        state.update(interrupt="stop", queued=[], steering=[], _queued_items=[], _steering_items=[])
                     elif action == "steer":
-                        state.update(interrupt="steer", steering=state["steering"] + [text])
+                        state.update(
+                            interrupt="steer",
+                            steering=state["steering"] + [queue_label(text, turn_images)],
+                            _steering_items=state["_steering_items"] + [(text, turn_images)],
+                        )
                     else:
-                        state["queued"] = state["queued"] + [text]
+                        state["queued"] = state["queued"] + [queue_label(text, turn_images)]
+                        state["_queued_items"] = state["_queued_items"] + [(text, turn_images)]
                 return self.reply(200, {"ok": True})
+            notify_completed = False
             with operation(pid, action, cid):
                 p = projects()[pid]
                 if action in ("read", "later", "archive"):
@@ -1094,8 +1823,14 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "chat":
                     if cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
-                    prompt = body.get("prompt")
-                    if not isinstance(prompt, str) or not prompt.strip():
+                    prompt = body.get("prompt", "")
+                    if not isinstance(prompt, str):
+                        return self.reply(400, {"error": "Missing prompt"})
+                    try:
+                        turn_images = load_images(pid, body.get("images"))
+                    except ValueError:
+                        return self.reply(400, {"error": "Ungültiges Bild"})
+                    if not prompt.strip() and not turn_images:
                         return self.reply(400, {"error": "Missing prompt"})
                     settings = p if cid == "main" else p["chats"][cid]
                     model = body.get("model", settings.get("model"))
@@ -1119,11 +1854,12 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
                     completed = None
                     try:
-                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode)
+                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode, turn_images)
                         completed = cid
                     finally:
+                        invalidate_limits()
                         with writer(pid):
-                            touch(pid, completed)
+                            notify_completed = touch(pid, completed)
                 elif action in ("start", "stop"):
                     try:
                         (start if action == "start" else stop)(p)
@@ -1133,6 +1869,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = public(projects()[pid])
                 else:
                     return self.reply(404, {})
+            if notify_completed:
+                notify_push("completed")
             self.reply(200, result)
         except AgentError as exc:
             self.reply(502, {"error": str(exc)})

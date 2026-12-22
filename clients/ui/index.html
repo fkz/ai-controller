@@ -7,40 +7,50 @@
 <link rel="stylesheet" href="style.css">
 <body>
 <aside>
-  <div class="brand"><b class="logo">›_</b> AI Controller</div>
-  <button id="newProject" class="primary">＋ Neues Projekt</button>
+  <div class="aside-head">
+    <div class="brand"><b class="logo">›_</b><span>AI Controller</span></div>
+    <div class="aside-actions">
+      <button id="newProject" class="primary" type="button" aria-label="Neues Projekt" title="Neues Projekt"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+      <button id="toggleSearch" type="button" aria-label="Chats und Projekte suchen" title="Suchen und filtern" aria-expanded="false" aria-controls="searchPanel"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m15.6 15.6 4.4 4.4"/></svg></button>
+      <button id="limits" type="button" aria-label="Kontingente" title="Kontingente"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path class="quota-slice" d="M12 3.5A8.5 8.5 0 0 1 20.5 12H12Z"/></svg></button>
+      <button id="settings" type="button" aria-label="Einstellungen" title="Einstellungen"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+    </div>
+  </div>
   <div class="views"><button id="byProject">Projekte</button><button id="byStatus">Status</button></div>
-  <input id="chatSearch" type="search" placeholder="Chats und Projekte suchen" aria-label="Chats und Projekte suchen">
-  <label id="archiveFilter"><input type="checkbox" id="showArchived"> Archivierte Chats anzeigen</label>
+  <div id="searchPanel" hidden>
+    <input id="chatSearch" type="search" placeholder="Chats und Projekte suchen" aria-label="Chats und Projekte suchen">
+    <label id="archiveFilter"><input type="checkbox" id="showArchived"> Archivierte Chats anzeigen</label>
+  </div>
   <div id="summary" hidden></div>
   <nav id="list"></nav>
   <button id="updateNotice" hidden></button>
-  <button id="settings">⚙ &nbsp; Einstellungen</button>
 </aside>
 <main>
 <header><button id="menu" aria-label="Projekte">☰</button><h2 id="title">Projekte</h2><button hidden id="editChat" aria-label="Chat umbenennen" title="Chat umbenennen">✎</button><span id="status"></span><button id="toggle" hidden></button></header>
-<section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
+<section id="tabs" hidden><button class="selected" id="chatTab">Chat</button><button id="filesTab">Dateien</button><button id="secretsTab">Secrets</button><button id="usageTab">Verbrauch</button><span id="auth"></span></section>
 <div id="warning" hidden></div>
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
 <div id="loading" hidden role="status"><progress aria-label="Ansicht wird geladen"></progress><span id="loadingText"></span><time id="loadingElapsed"></time></div>
 <div id="feed"></div>
-<div id="replyStatus" hidden>
-<button id="markRead">✓ Als gelesen markieren</button>
-<button id="archiveChat">Archivieren</button>
-<button id="saveLater">Für später vormerken</button>
-</div>
 <form id="questionForm" hidden aria-label="Rückfrage"></form>
 <form id="composer" hidden>
 <div id="progress" hidden><span id="step" role="status"></span><time id="elapsed"></time></div>
 <div id="waiting"></div>
-<div id="speechError" role="status"></div><div id="speechBar" hidden><span id="speechStatus" role="status"></span><button type="button" id="discardSpeech" aria-label="Diktat verwerfen">×</button></div><div class="box"><textarea id="prompt" rows="2" placeholder="Aufgabe eingeben …" aria-label="Nachricht"></textarea>
+<div id="speechError" role="status"></div><div id="speechBar" hidden><span id="speechStatus" role="status"></span><button type="button" id="discardSpeech" aria-label="Diktat verwerfen">×</button></div><div id="attachments" hidden aria-label="Angehängte Bilder"></div><div class="box"><button type="button" id="attach" hidden aria-label="Bilder aus dem App-Bereich auswählen" title="Bilder aus dem App-Bereich auswählen">＋</button><textarea id="prompt" rows="2" placeholder="Aufgabe eingeben …" aria-label="Nachricht"></textarea>
 <div id="turnActions" hidden>
 <button type="button" id="interrupt" aria-label="Stop" title="Auftrag stoppen und Warteschlange leeren"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg></button>
 <button type="button" id="steer" aria-label="Steer – sofort umlenken" title="Steer – Antwort unterbrechen und mit dieser Nachricht fortfahren"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 20v-6a6 6 0 0 1 6-6h9m-5-5 5 5-5 5"/></svg></button>
 <button type="button" class="primary" id="queue" aria-label="Queue – Nachricht einreihen" title="Queue – Nachricht einreihen (Enter)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h15M3 10h10M3 15h6m8-3v9m-4.5-4.5h9"/></svg></button>
 </div>
-<button hidden type="button" id="stopSpeech" aria-label="Aufnahme stoppen und Text übernehmen">■</button><button hidden class="primary" type="button" id="sendSpeech" aria-label="Transkribieren und senden">↑</button><button hidden type="button" id="dictate" aria-label="Spracheingabe" title="Spracheingabe"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M9 22h6"/></svg></button>
+<button hidden type="button" id="stopSpeech" aria-label="Aufnahme stoppen und Text übernehmen">■</button><button hidden type="button" id="steerSpeech" aria-label="Transkribieren und sofort umlenken" title="Steer – transkribieren, Antwort unterbrechen und mit dieser Nachricht fortfahren"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 20v-6a6 6 0 0 1 6-6h9m-5-5 5 5-5 5"/></svg></button><button hidden class="primary" type="button" id="queueSpeech" aria-label="Transkribieren und einreihen" title="Queue – transkribieren und Nachricht einreihen"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h15M3 10h10M3 15h6m8-3v9m-4.5-4.5h9"/></svg></button><button hidden class="primary" type="button" id="sendSpeech" aria-label="Transkribieren und senden">↑</button><button hidden type="button" id="dictate" aria-label="Spracheingabe" title="Spracheingabe"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M9 22h6"/></svg></button>
 <button class="primary" id="send" aria-label="Senden">↑</button></div><div class="options"><select id="model" aria-label="Modell"></select><select id="effort" aria-label="Denkstufe" title="Denkstufe"></select><select id="permissionMode" hidden aria-label="Freigaben für diesen Chat" title="Freigaben für diesen Chat"><option value="auto">Auto</option><option value="accept-edits">Änderungen erlauben</option><option value="default">Nachfragen</option></select><div id="hint"></div></div></form>
+<div id="replyStatus" hidden>
+<button id="markRead">✓ Als gelesen markieren</button>
+<div id="chatActions">
+<button id="saveLater"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v17l-7-5-7 5Z"/></svg><span>Für später vormerken</span></button>
+<button id="archiveChat"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h18v5H3zM5 8v13h14V8"/><path id="archiveArrow" d="M12 11v7m-3-3 3 3 3-3"/></svg><span>Archivieren</span></button>
+</div>
+</div>
 </main>
 <dialog id="connection" aria-labelledby="settingsTitle">
 <div id="connectionBrand" class="brand"><b class="logo">›_</b> AI Controller</div>
@@ -50,7 +60,10 @@
 <div id="settingsTabs" role="group" aria-label="Einstellungsbereich" hidden>
 <button type="button" id="connectionTab" aria-pressed="true">Verbindung</button>
 <button type="button" id="accountTab" aria-pressed="false">Konten</button>
+<button type="button" id="secretsSettingsTab" aria-pressed="false">Secrets</button>
+<button type="button" id="notificationsTab" aria-pressed="false">Benachrichtigungen</button>
 <button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
+<button type="button" id="errorsTab" aria-pressed="false">Fehler</button>
 <button type="button" id="versionsTab" aria-pressed="false">Versionen</button>
 </div>
 <div id="settingsDetail">
@@ -79,11 +92,60 @@
 <button class="primary">Anmeldung abschließen</button>
 </form>
 </section>
+<section id="notificationsSettings" hidden>
+<h2>Benachrichtigungen</h2>
+<p>Benachrichtigt dich, wenn ein Chat fertig und ungelesen ist oder auf eine Rückfrage bzw. Freigabe wartet.</p>
+<div id="desktopNotify" hidden>
+<label class="toggle"><input type="checkbox" id="desktopNotifyEnabled"> Desktop-Benachrichtigungen aktivieren</label>
+<p id="desktopNotifyStatus" role="status"></p>
+<button type="button" id="desktopNotifyTest">Test-Benachrichtigung senden</button>
+</div>
+<div id="androidNotify" hidden>
+<p id="pushStatus" role="status"></p>
+<label id="pushDistributorField">UnifiedPush-Distributor<select id="pushDistributor"></select></label>
+<p id="pushHint">Verwendet einen installierten UnifiedPush-Distributor (z. B. ntfy, NextPush oder Sunup). Es werden keine Projekt- oder Chatnamen an den Push-Server übertragen.</p>
+<p id="pushProblem" role="alert" hidden></p>
+<div class="notify-actions"><button type="button" class="primary" id="pushToggle">Aktivieren</button><button type="button" id="pushTest" hidden>Test senden</button></div>
+</div>
+</section>
+<section id="secretsSettings" hidden>
+<h2>Server-Secrets</h2>
+<p>Zentrale Secrets auf dem Controller. Werte werden nie im Chatverlauf oder in der Storage Box gespeichert und können pro Projekt für <code>/home/runner/.secrets</code> freigegeben werden.</p>
+<div id="secretsSettingsError" class="inline-error" role="alert" hidden></div>
+<div id="serverSecretsList"></div>
+<form id="serverSecretForm" class="secret-form">
+<h3 id="serverSecretHeading">Neues Secret anlegen</h3>
+<label>Name<input id="serverSecretName" required maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" placeholder="github-token oder deploy.env" autocomplete="off"></label>
+<label>Beschreibung (optional)<input id="serverSecretDesc" maxlength="256" placeholder="Wofür dieses Secret gedacht ist (für dich und den Agenten)" autocomplete="off"></label>
+<div class="mode-switch" role="group" aria-label="Eingabeart">
+<button type="button" id="serverSecretModeText" aria-pressed="true">Text / Schlüssel</button>
+<button type="button" id="serverSecretModeFile" aria-pressed="false">Datei hochladen</button>
+</div>
+<div id="serverSecretTextWrap">
+<div class="secret-input-head"><label for="serverSecretValue">Wert</label><button type="button" id="serverSecretReveal" class="ghost-btn">Anzeigen</button></div>
+<textarea id="serverSecretValue" rows="3" class="secret-masked" autocomplete="off" spellcheck="false" placeholder="Geheimen Wert eingeben (wird nicht wieder angezeigt)"></textarea>
+</div>
+<div id="serverSecretFileWrap" hidden>
+<label>Secret-Datei (max. 512 KB)<input id="serverSecretFile" type="file"></label>
+<div id="serverSecretFileInfo" class="muted-note"></div>
+</div>
+<div class="secret-form-actions">
+<button type="button" id="serverSecretCancel" hidden>Abbrechen</button>
+<button type="submit" id="serverSecretSubmit" class="primary">Secret speichern</button>
+</div>
+</form>
+</section>
 <section id="diagnostics" hidden>
 <h2>Antwortzeiten</h2>
 <p>Laufende Anfragen und die letzten 100 Vorgänge ab einer Sekunde. Die Messung erfolgt in dieser App und umfasst Übertragung und Verarbeitung bis zur Antwort.</p>
 <div id="timings"></div><p id="noTimings">Noch keine langsamen Anfragen aufgezeichnet.</p>
 <button id="clearTimings">Verlauf löschen</button>
+</section>
+<section id="errors" hidden>
+<h2>Fehler</h2>
+<p>Die letzten 100 aufgetretenen Fehler mit Zeitpunkt und Details wie Zieladresse, HTTP-Status und Dauer. Einträge verbleiben lokal in dieser App.</p>
+<div id="errorList"></div><p id="noErrors">Noch keine Fehler aufgezeichnet.</p>
+<button type="button" id="clearErrors">Verlauf löschen</button>
 </section>
 <section id="versions" hidden>
 <h2>Versionen</h2>
@@ -105,15 +167,47 @@
 <footer><button id="back" type="button">Abbrechen</button><button class="primary">Anlegen</button></footer></form></dialog>
 <dialog id="newChatDialog"><form id="newChatForm"><h1>Neuer Chat</h1>
 <label>Agent und Zugang<select id="chatMethod"></select></label>
-<footer><button type="button" id="cancelChat">Abbrechen</button><button class="primary" id="createChat">Anlegen</button></footer>
+<footer><button type="button" id="cancelNewChat">Abbrechen</button><button class="primary" id="createChat">Anlegen</button></footer>
 </form></dialog>
 <dialog id="chatDialog"><form id="chatForm"><h1>Chat umbenennen</h1>
 <label>Chatname<input id="chatName" required maxlength="128" placeholder="Tests schreiben"></label>
 <div id="chatError" role="alert"></div>
 <footer><button id="cancelChat" type="button">Abbrechen</button><button id="addChat" class="primary">Speichern</button></footer>
 </form></dialog>
+<dialog id="limitsDialog" aria-labelledby="limitsTitle">
+<h1 id="limitsTitle">Kontingente</h1>
+<p>Aktueller Verbrauch deiner verbundenen Abos (5-Stunden- und Wochenfenster).</p>
+<div id="limitsContent" role="status"></div>
+<footer><button id="refreshLimits" type="button">Aktualisieren</button><button id="closeLimits" class="primary" type="button">Schließen</button></footer>
+</dialog>
+<dialog id="imagePicker" aria-labelledby="imagePickerTitle">
+<h1 id="imagePickerTitle">Bilder im App-Bereich</h1>
+<p id="imagePickerHint">Wähle Bilder aus dem App-Bereich für diesen Chat aus oder füge neue Bilder hinzu.</p>
+<div id="imagePickerError" role="alert"></div>
+<div id="imageGrid" class="image-grid"></div>
+<footer class="image-picker-footer">
+<button type="button" id="pickDeviceImages">Bild hinzufügen</button>
+<button type="button" id="closeImagePicker">Abbrechen</button>
+<button type="button" class="primary" id="applyImagePicker">Übernehmen</button>
+</footer>
+</dialog>
+<dialog id="shareTarget" aria-labelledby="shareTargetTitle">
+<h1 id="shareTargetTitle">Chat auswählen</h1>
+<p id="shareTargetHint"></p>
+<div id="sharePreview" class="share-preview"></div>
+<div id="shareError" role="alert"></div>
+<input id="shareSearch" type="search" placeholder="Chats und Projekte suchen" aria-label="Chats und Projekte suchen">
+<div id="shareList" class="share-list"></div>
+<footer><button type="button" id="keepSharedInApp">Nur im App-Bereich behalten</button></footer>
+</dialog>
+<dialog id="imagePreview" aria-label="Bildvorschau">
+<div class="image-preview-head"><span id="imagePreviewName"></span><button type="button" id="closeImagePreview" aria-label="Schließen">×</button></div>
+<img id="imagePreviewImg" alt="">
+</dialog>
 <script src="markdown-it.min.js"></script>
 <script src="markdown.js"></script>
 <script src="dictation.js"></script>
+<script src="notifications.js"></script>
 <script src="app.js"></script>
+<script src="images.js"></script>
 </body></html>

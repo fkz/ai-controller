@@ -2,13 +2,16 @@ const test=require('node:test')
 const assert=require('node:assert/strict')
 const vm=require('node:vm')
 const source=require('fs').readFileSync(__dirname+'/ui/app.js','utf8')
-function setup(){
+function setup({running=false}={}){
   const nodes={}, $=id=>nodes[id]??={classList:{add(){},remove(){}}}
+  $('turnActions').hidden=!running
   const field=$('prompt')
   Object.assign(field,{value:'Hallo',selectionStart:5,selectionEnd:5,dispatchEvent(){},
     setRangeText(text,a,b){this.value=this.value.slice(0,a)+text+this.value.slice(b)}})
-  const sent=[]
+  const sent=[], steered=[], queued=[]
   $('composer').requestSubmit=()=>sent.push(field.value)
+  $('steer').click=()=>steered.push(field.value)
+  $('queue').click=()=>queued.push(field.value)
   let resolve
   const context={window:{Android:{}},$,seq:0,Event,setInterval:()=>1,clearInterval(){},
     draftKey:()=>context.chat,chat:'a',transport(input){
@@ -19,11 +22,14 @@ function setup(){
   const done=$('dictate').onclick()
   const progress=context.window.speechProgress
   progress(1,'live','')
-  return {context,field,sent,progress,click:id=>$(id).onclick({currentTarget:$(id)}),
+  return {context,$,field,sent,steered,queued,progress,click:id=>$(id).onclick({currentTarget:$(id)}),
     finish:text=>{resolve(text);return done}}
 }
 test('live text replaces previous preview and stop keeps a draft',async()=>{
   const s=setup()
+  assert.equal(s.$('sendSpeech').hidden,false)
+  assert.equal(s.$('steerSpeech').hidden,true)
+  assert.equal(s.$('queueSpeech').hidden,true)
   s.progress(1,'text','eins')
   assert.equal(s.field.value,'Hallo eins')
   s.progress(1,'text','eins zwei')
@@ -38,6 +44,37 @@ test('send waits for final text',async()=>{
   assert.deepEqual(s.sent,[])
   await s.finish('Welt')
   assert.deepEqual(s.sent,['Hallo Welt'])
+})
+test('active turn shows steer and queue speech buttons and triggers steer or queue',async()=>{
+  const a=setup({running:true})
+  assert.equal(a.$('sendSpeech').hidden,true)
+  assert.equal(a.$('steerSpeech').hidden,false)
+  assert.equal(a.$('queueSpeech').hidden,false)
+  a.click('steerSpeech')
+  await a.finish('sofort')
+  assert.deepEqual(a.steered,['Hallo sofort'])
+  assert.deepEqual(a.queued,[])
+  assert.deepEqual(a.sent,[])
+  assert.equal(a.$('steerSpeech').hidden,true)
+  assert.equal(a.$('queueSpeech').hidden,true)
+
+  const b=setup({running:true})
+  b.click('queueSpeech')
+  await b.finish('danach')
+  assert.deepEqual(b.queued,['Hallo danach'])
+  assert.deepEqual(b.steered,[])
+  assert.deepEqual(b.sent,[])
+
+  // If the running turn finishes while transcribing, fall back to normal send.
+  const c=setup({running:true})
+  c.click('steerSpeech')
+  c.$('turnActions').hidden=true
+  c.context.window.updateSpeechActions()
+  assert.equal(c.$('sendSpeech').hidden,false)
+  assert.equal(c.$('steerSpeech').hidden,true)
+  await c.finish('fertig')
+  assert.deepEqual(c.sent,['Hallo fertig'])
+  assert.deepEqual(c.steered,[])
 })
 for(const action of ['cancel','switch','empty'])test(action+' prevents submission',async()=>{
   const s=setup()

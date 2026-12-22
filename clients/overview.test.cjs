@@ -75,3 +75,121 @@ test('search filters chat and project names and respects archive visibility',()=
   assert.equal(visible(projects,'reise',true)[0].chats.length,1)
   assert.equal(visible(projects,'',true)[0].chats.length,2)
 })
+
+test('chat actions follow the read button or move next to edit',()=>{
+  const header={}
+  const bar={append(node){node.parentNode=this}}
+  const buttons={parentNode:bar}
+  const control=()=>({setAttribute(){},querySelector(){return {}}})
+  const nodes={replyStatus:bar,chatActions:buttons,saveLater:control(),archiveChat:control(),
+    archiveArrow:control(),editChat:{after(node){node.parentNode=header}}}
+  const render=vm.runInNewContext(
+    source.slice(source.indexOf('function isUnread'),source.indexOf('function chatRow'))+
+    source.slice(source.indexOf('function renderChatActions'),source.indexOf('function render(){'))+
+    'renderChatActions',{$:id=>nodes[id]})
+  render({completedAt:1,readThrough:1},false)
+  assert.equal(bar.hidden,true)
+  assert.equal(buttons.parentNode,header)
+  render({completedAt:2,readThrough:1},false)
+  assert.equal(bar.hidden,false)
+  assert.equal(buttons.parentNode,bar)
+  render({completedAt:2,savedForLater:true},false)
+  assert.equal(nodes.saveLater.title,'Vormerkung aufheben')
+  assert.equal(buttons.parentNode,bar)
+  render({archived:true},false)
+  assert.equal(buttons.parentNode,header)
+  assert.equal(nodes.archiveChat.title,'Wiederherstellen')
+  assert.equal(nodes.saveLater.hidden,true)
+  render(null,true)
+  assert.ok(buttons.hidden&&bar.hidden)
+})
+
+test('new chat and rename dialogs have unique cancel buttons that close their dialog',()=>{
+  const html=require('node:fs').readFileSync(__dirname+'/ui/index.html','utf8')
+  const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1])
+  assert.equal(new Set(ids).size,ids.length)
+  assert.ok(html.includes('id="newChatDialog"')&&html.includes('id="cancelNewChat"'))
+  assert.ok(html.includes('id="chatDialog"')&&html.includes('id="cancelChat"'))
+  const fields={}
+  const $=id=>fields[id]??={
+    options:[],replaceChildren(){},select(){},
+    showModal(){this.open=true},close(){this.open=false}
+  }
+  const block=source.slice(source.indexOf('let chatProject'),source.indexOf('function select('))
+  const context={
+    $,Option:function(t,v){return {text:t,value:v}},
+    projects:[{id:'p1',auth:'chatgpt',chats:[{id:'main',name:'Hauptchat'}]}],
+    current:'p1',chatId:()=>'main',selectedChat:()=>({id:'main',name:'Hauptchat'}),
+    request:async()=>({}),select(){},render(){},alert(){}
+  }
+  const newChat=vm.runInNewContext(block+'newChat',context)
+  newChat('p1')
+  assert.equal($('newChatDialog').open,true)
+  $('cancelNewChat').onclick()
+  assert.equal($('newChatDialog').open,false)
+  $('editChat').onclick()
+  assert.equal($('chatDialog').open,true)
+  $('cancelChat').onclick()
+  assert.equal($('chatDialog').open,false)
+})
+
+test('overview header houses icon actions and toggles collapsible search panel',()=>{
+  const html=require('node:fs').readFileSync(__dirname+'/ui/index.html','utf8')
+  const head=html.slice(html.indexOf('<div class="aside-head">'),html.indexOf('<div class="views">'))
+  for(const id of ['newProject','toggleSearch','limits','settings']){
+    assert.ok(head.includes('id="'+id+'"'),id+' should be in aside-head')
+  }
+  const panel=html.slice(html.indexOf('<div id="searchPanel" hidden>'),html.indexOf('<div id="summary"'))
+  assert.ok(panel.includes('id="chatSearch"')&&panel.includes('id="showArchived"'))
+
+  let renders=0, focused=null
+  const makeNode=id=>{
+    const classes=new Set()
+    return {
+      id,hidden:id==='searchPanel',value:'',checked:false,attrs:{},
+      classList:{
+        toggle(name,force){if(force)classes.add(name);else classes.delete(name)},
+        contains(name){return classes.has(name)}
+      },
+      setAttribute(k,v){this.attrs[k]=v},
+      focus(){focused=id}
+    }
+  }
+  const fields={}
+  const $=id=>fields[id]??=makeNode(id)
+  const block=source.slice(source.indexOf('let byStatus=false'),source.indexOf("$('archiveChat').onclick"))
+  vm.runInNewContext(block,{$,renderTree(){renders++}})
+
+  assert.equal($('searchPanel').hidden,true)
+  $('toggleSearch').onclick()
+  assert.equal($('searchPanel').hidden,false)
+  assert.equal($('toggleSearch').attrs['aria-expanded'],'true')
+  assert.equal(focused,'chatSearch')
+
+  $('chatSearch').value='steer'
+  $('chatSearch').oninput()
+  assert.equal($('toggleSearch').classList.contains('filtered'),true)
+  assert.equal(renders,1)
+
+  // First Escape clears text while keeping panel open
+  $('chatSearch').onkeydown({key:'Escape'})
+  assert.equal($('chatSearch').value,'')
+  assert.equal($('searchPanel').hidden,false)
+  assert.equal($('toggleSearch').classList.contains('filtered'),false)
+  assert.equal(renders,2)
+
+  // Second Escape collapses search panel and returns focus to toggle button
+  $('chatSearch').onkeydown({key:'Escape'})
+  assert.equal($('searchPanel').hidden,true)
+  assert.equal($('toggleSearch').attrs['aria-expanded'],'false')
+  assert.equal(focused,'toggleSearch')
+
+  // Active archived filter keeps indicator visible even when panel is collapsed
+  $('toggleSearch').onclick()
+  $('showArchived').checked=true
+  $('showArchived').onchange()
+  assert.equal($('toggleSearch').classList.contains('filtered'),true)
+  $('toggleSearch').onclick()
+  assert.equal($('searchPanel').hidden,true)
+  assert.equal($('toggleSearch').classList.contains('filtered'),true)
+})

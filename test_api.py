@@ -11,6 +11,7 @@ import urllib.error
 import api
 import account
 import agy_login
+import push
 import usage
 import storage
 import worker
@@ -765,6 +766,129 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(cloud.call_count, 1)
             self.assertEqual(cloud.call_args.args[0], "GET")
 
+    def test_push_registration_and_delivery(self):
+        self.call("/push", token="bad", code=401)
+        self.assertEqual(self.call("/push"), {"count": 0})
+        self.assertEqual(self.call("/push?token=dev-1"), {"count": 0, "registered": False})
+        self.call("/push?token=../bad", code=400)
+        for bad in ("", "http://push.example/x", "https://user:pw@push.example/x", "https://push.example/x#f"):
+            self.call("/push", {"action": "register", "token": "dev-1", "endpoint": bad}, 400)
+        self.call("/push", {"action": "register", "token": "bad token", "endpoint": "https://push.example/x"}, 400)
+        self.call("/push", {"action": "test"}, 409)
+
+        self.assertEqual(
+            self.call("/push", {"action": "register", "token": "dev-1", "endpoint": "https://push.example/a"}),
+            {"ok": True, "registered": True},
+        )
+        self.assertEqual(self.call("/push?token=dev-1"), {"count": 1, "registered": True})
+        with patch.object(push, "post", return_value=200) as post:
+            self.assertEqual(self.call("/push", {"action": "test", "token": "dev-1"}), {"ok": True, "sent": 1})
+            endpoint, payload, ua = post.call_args.args
+            self.assertEqual(endpoint, "https://push.example/a")
+            self.assertEqual(payload["event"], "test")
+            self.assertEqual(ua, "AI-Controller/" + api.VERSION)
+
+        gone = urllib.error.HTTPError("https://push.example/a", 410, "Gone", {}, None)
+        with patch.object(push, "post", side_effect=gone):
+            self.call("/push", {"action": "test", "token": "dev-1"}, 502)
+        self.assertEqual(self.call("/push?token=dev-1"), {"count": 0, "registered": False})
+
+        self.call("/push", {"action": "register", "token": "dev-1", "endpoint": "https://push.example/b"})
+        self.call("/push", {"action": "unregister", "token": "dev-1"})
+        self.assertEqual(self.call("/push"), {"count": 0})
+
+    def test_push_triggers_on_attention_events(self):
+        self.call("/push", {"action": "register", "token": "dev-1", "endpoint": "https://push.example/up"})
+        p = self.call("", {"name": "GeheimesProjekt", "auth": "api-key"}, 201)
+        pid = p["id"]
+
+        events = []
+        done = threading.Event()
+        snapshots = []
+
+        def fake_post(endpoint, payload, ua):
+            events.append(payload)
+            snapshots.append(self.call("")[0])
+            done.set()
+            return 200
+
+        with patch.object(push, "post", side_effect=fake_post), \
+                patch.object(api, "start"), \
+                patch.object(worker, "secret", return_value="key"), \
+                patch.object(worker, "connect", return_value=adapter("s1", "ok")):
+            self.call("/" + pid + "/chat", {"prompt": "Geheimer Prompt"})
+            self.assertTrue(done.wait(5))
+
+        self.assertEqual([e["event"] for e in events], ["completed"])
+        self.assertNotIn("GeheimesProjekt", json.dumps(events))
+        self.assertNotIn("Geheimer Prompt", json.dumps(events))
+        self.assertIsNone(snapshots[0]["chats"][0]["progress"])
+        self.assertGreater(snapshots[0]["chats"][0]["completedAt"], 0)
+
+        # Archived chats do not enter Aufmerksamkeit and must not push.
+        events.clear()
+        done.clear()
+        self.call("/" + pid + "/archive", {"chatId": "main", "archived": True})
+        with patch.object(push, "post", side_effect=fake_post), \
+                patch.object(api, "start"), \
+                patch.object(worker, "secret", return_value="key"), \
+                patch.object(worker, "connect", return_value=adapter("s1", "ok")):
+            self.call("/" + pid + "/chat", {"prompt": "archived"})
+            self.assertFalse(done.wait(0.2))
+        self.assertEqual(events, [])
+
+        # Interactive question and Antigravity permission trigger question/permission pushes.
+        self.call("/" + pid + "/archive", {"chatId": "main", "archived": False})
+        for kind, expected_event in ((False, "question"), (True, "permission")):
+            events.clear()
+            done.clear()
+            snapshots.clear()
+            with api.admission:
+                api.active[(pid, "main")] = dict(step="working", started=1.0)
+            try:
+                form = dict(
+                    id="q-" + expected_event,
+                    chatId="main",
+                    permission=kind,
+                    fields={"a": {"type": "string", "title": "Frage", "_meta": {"codex": {"isSecret": False}}}},
+                )
+                with patch.object(push, "post", side_effect=fake_post):
+                    t = threading.Thread(target=api.wait_for_answer, args=(pid, "main", form, 5))
+                    t.start()
+                    self.assertTrue(done.wait(5))
+                    self.assertEqual(events[0]["event"], expected_event)
+                    self.assertEqual(snapshots[0]["chats"][0]["progress"]["question"]["id"], form["id"])
+                    self.call("/" + pid + "/answer", {"id": form["id"], "chatId": "main", "action": "cancel"})
+                    t.join(5)
+            finally:
+                with api.admission:
+                    api.active.pop((pid, "main"), None)
+
+
+class WorkerSandbox(unittest.TestCase):
+    def test_existing_worker_profile(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "agy").touch(mode=0o755)
+            script = worker.AGY_SETUP.replace("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "./restricted")
+            script = script.replace("/run/ai-agy-profile-loaded", "./loaded")
+            script = script.replace("/etc/apparmor.d/ai-controller-agy", "./profile")
+            script = script.replace("[ ! -x /usr/local/bin/agy ]", "[ ! -x ./agy ]")
+            script = script.replace('apparmor_parser -r "$tmp"', 'echo load >> calls; cat "$tmp" > parsed')
+            def setup(flag):
+                (root / "restricted").write_text(flag)
+                subprocess.run(["sh", "-ec", script], cwd=root, check=True)
+            setup("0")
+            self.assertFalse((root / "calls").exists())
+            setup("1")
+            setup("1")
+            self.assertEqual((root / "calls").read_text(), "load\n")
+            profile = (root / "profile").read_text()
+            self.assertEqual(profile, (root / "parsed").read_text())
+            self.assertIn("profile ai-controller-agy /usr/local/bin/agy flags=(unconfined)", profile)
+            self.assertIn("  userns,", profile)
+
 
 class WorkerKey(unittest.TestCase):
     def test_create_registers_and_reuses_controller_key(self):
@@ -814,3 +938,427 @@ class DictationTests(unittest.TestCase):
         for value in (None, "", "!!!", "AA=="):
             with self.assertRaises(ValueError):
                 api.transcribe(value)
+
+
+class LimitsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for key, value in dict(
+            STATE=Path(tmp.name), SSH_KEY=Path(tmp.name) / "worker"
+        ).items():
+            self.enterContext(patch.object(worker, key, value))
+        self.enterContext(patch.object(storage, "BOX", "test@host"))
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        server = api.ThreadingHTTPServer(("127.0.0.1", 0), api.Handler)
+        self.url = "http://127.0.0.1:%s/projects" % server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def call(self, path="", body=None, code=200, token=None):
+        req = urllib.request.Request(
+            self.url + path,
+            json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": "Bearer " + (token or api.token)},
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as e:
+            resp = e
+        with resp:
+            obj = json.load(resp)
+            self.assertEqual(resp.code, code, obj)
+            return obj
+
+    def test_parse_codex_limits(self):
+        parsed = account.parse_limits(
+            {
+                "rateLimits": {
+                    "limitId": "codex",
+                    "planType": "plus",
+                    "primary": {
+                        "usedPercent": 42,
+                        "windowDurationMins": 300,
+                        "resetsAt": 1766402000,
+                    },
+                    "secondary": {
+                        "usedPercent": 15,
+                        "windowDurationMins": 10080,
+                        "resetsAt": 1766900000,
+                    },
+                },
+                "rateLimitsByLimitId": {
+                    "codex": {
+                        "limitId": "codex",
+                        "planType": "plus",
+                        "primary": {
+                            "usedPercent": 42,
+                            "windowDurationMins": 300,
+                            "resetsAt": 1766402000,
+                        },
+                        "secondary": {
+                            "usedPercent": 15,
+                            "windowDurationMins": 10080,
+                            "resetsAt": 1766900000,
+                        },
+                    },
+                    "codex_spark": {
+                        "limitId": "codex_spark",
+                        "limitName": "Spark",
+                        "primary": {
+                            "usedPercent": 5,
+                            "windowDurationMins": 300,
+                            "resetsAt": 1766403000,
+                        },
+                    },
+                },
+            }
+        )
+        self.assertEqual(parsed["state"], "connected")
+        self.assertEqual(parsed["plan"], "Plus")
+        self.assertEqual([g["name"] for g in parsed["groups"]], ["Codex", "Spark"])
+        self.assertEqual(
+            [(w["label"], w["usedPercent"], w["resetsAt"]) for w in parsed["groups"][0]["windows"]],
+            [
+                ("5-Stunden-Fenster", 42, 1766402000),
+                ("Wochenfenster", 15, 1766900000),
+            ],
+        )
+
+    def test_parse_antigravity_limits(self):
+        parsed = agy_login.parse_limits(
+            {
+                "status": "success",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "description": "Personal plan",
+                        "groups": [
+                            {
+                                "name": "Gemini",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-5h",
+                                        "name": "5-hour",
+                                        "window": "5 hours",
+                                        "remaining_fraction": 0.72,
+                                        "reset_time": "2026-12-22T12:00:00Z",
+                                    },
+                                    {
+                                        "id": "gemini-weekly",
+                                        "name": "Weekly",
+                                        "window": "7 days",
+                                        "remaining_fraction": 0.0,
+                                        "reset_time": "2026-12-25T00:00:00Z",
+                                    },
+                                    {
+                                        "id": "unused",
+                                        "name": "Bonus",
+                                        "window": "5 hours",
+                                        "remaining_fraction": 1.0,
+                                        "reset_time": "1970-01-01T00:00:00Z",
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                },
+            }
+        )
+        self.assertEqual(parsed["state"], "connected")
+        self.assertEqual(parsed["description"], "Personal plan")
+        windows = parsed["groups"][0]["windows"]
+        self.assertEqual(windows[0]["label"], "5-Stunden-Fenster")
+        self.assertEqual(windows[0]["usedPercent"], 28)
+        self.assertGreater(windows[0]["resetsAt"], 0)
+        self.assertEqual(windows[1]["label"], "Wochenfenster")
+        self.assertEqual(windows[1]["usedPercent"], 100)
+        self.assertEqual(windows[2]["label"], "Bonus · 5-Stunden-Fenster")
+        self.assertEqual(windows[2]["usedPercent"], 0)
+        self.assertIsNone(windows[2]["resetsAt"])
+
+    def test_limits_endpoint_caching_and_refresh(self):
+        self.call("/limits", token="wrong", code=401)
+        # Disconnected accounts require no subprocesses.
+        initial = self.call("/limits")
+        self.assertEqual(initial["chatgpt"]["state"], "disconnected")
+        self.assertEqual(initial["antigravity"]["state"], "disconnected")
+
+        codex_reply = {
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "pro",
+                "primary": {"usedPercent": 30, "windowDurationMins": 300, "resetsAt": 1766402000},
+                "secondary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": 1766900000},
+            }
+        }
+        agy_stdout = json.dumps(
+            {
+                "status": "success",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini",
+                                "buckets": [
+                                    {
+                                        "name": "5-hour",
+                                        "remaining_fraction": 0.65,
+                                        "reset_time": "2026-12-22T12:00:00Z",
+                                    },
+                                    {
+                                        "name": "Weekly",
+                                        "remaining_fraction": 0.9,
+                                        "reset_time": "2026-12-25T00:00:00Z",
+                                    },
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+        account.home().mkdir()
+        (account.home() / "auth.json").write_text(
+            json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "tok", "account_id": "acc"}})
+        )
+        token_file = agy_login.credentials()[0]
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text("oauth")
+        api.invalidate_limits()
+
+        with patch.object(account, "server"), patch.object(
+            account, "rpc", return_value=codex_reply
+        ) as codex_rpc, patch.object(
+            agy_login.subprocess,
+            "run",
+            return_value=Mock(returncode=0, stdout=agy_stdout, stderr=""),
+        ) as agy_run:
+            first = self.call("/limits")
+            second = self.call("/limits")
+            self.assertEqual(codex_rpc.call_count, 1)
+            self.assertEqual(agy_run.call_count, 1)
+            self.assertEqual(first, second)
+            self.assertEqual(first["chatgpt"]["groups"][0]["windows"][0]["usedPercent"], 30)
+            self.assertEqual(first["antigravity"]["groups"][0]["windows"][0]["usedPercent"], 35)
+            self.assertEqual(first["antigravity"]["groups"][0]["windows"][1]["usedPercent"], 10)
+            self.call("/limits?refresh=1")
+            self.assertEqual(codex_rpc.call_count, 2)
+            self.assertEqual(agy_run.call_count, 2)
+
+    def test_limits_errors_do_not_leak_or_cache(self):
+        account.home().mkdir()
+        (account.home() / "auth.json").write_text(
+            json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "secret-tok", "account_id": "acc"}})
+        )
+        token_file = agy_login.credentials()[0]
+        token_file.parent.mkdir(parents=True)
+        token_file.write_text("secret-oauth")
+        api.invalidate_limits()
+
+        with patch.object(account, "server", side_effect=RuntimeError("secret-tok leaked")), patch.object(
+            agy_login.subprocess,
+            "run",
+            return_value=Mock(returncode=1, stdout="", stderr="secret-oauth leaked"),
+        ) as agy_run:
+            res = self.call("/limits")
+            self.assertEqual(res["chatgpt"]["state"], "error")
+            self.assertEqual(res["antigravity"]["state"], "error")
+            self.assertNotIn("secret", json.dumps(res))
+            # Errors are not cached; next call retries.
+            self.call("/limits")
+            self.assertEqual(agy_run.call_count, 2)
+
+
+class ImageTests(unittest.TestCase):
+    PNG = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for key, value in dict(
+            STATE=Path(tmp.name), SSH_KEY=Path(tmp.name) / "worker"
+        ).items():
+            self.enterContext(patch.object(worker, key, value))
+        self.enterContext(patch.object(storage, "BOX", "test@host"))
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        server = api.ThreadingHTTPServer(("127.0.0.1", 0), api.Handler)
+        self.url = "http://127.0.0.1:%s/projects" % server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def raw_call(self, path="", data=None, headers=None, code=200):
+        hdrs = {"Authorization": "Bearer " + api.token}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(self.url + path, data, headers=hdrs)
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as e:
+            resp = e
+        with resp:
+            body = resp.read()
+            self.assertEqual(resp.code, code, body)
+            return resp.headers, body
+
+    def json_call(self, path="", body=None, code=200):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else None
+        _, raw = self.raw_call(path, data, headers, code)
+        return json.loads(raw)
+
+    def test_upload_download_and_chat_blocks(self):
+        import base64
+
+        p1 = self.json_call("", {"name": "demo"}, 201)["id"]
+        p2 = self.json_call("", {"name": "other"}, 201)["id"]
+
+        # Binary upload
+        _, raw = self.raw_call(
+            f"/{p1}/images",
+            self.PNG,
+            {"Content-Type": "image/png", "X-Image-Name": "screen%201.png"},
+            201,
+        )
+        img1 = json.loads(raw)
+        self.assertEqual(img1["name"], "screen 1.png")
+        self.assertEqual(img1["mimeType"], "image/png")
+        self.assertEqual(img1["size"], len(self.PNG))
+
+        # JSON base64 upload
+        img2 = self.json_call(
+            f"/{p1}/images",
+            {"name": "../foto.jpg", "data": base64.b64encode(self.JPEG).decode()},
+            201,
+        )
+        self.assertEqual(img2["name"], "foto.jpg")
+        self.assertEqual(img2["mimeType"], "image/jpeg")
+
+        # Reject non-image bytes
+        self.raw_call(f"/{p1}/images", b"not an image at all", {"Content-Type": "image/png"}, 400)
+
+        # Download & project isolation
+        headers, downloaded = self.raw_call(f"/{p1}/images/{img1['id']}")
+        self.assertEqual(downloaded, self.PNG)
+        self.assertEqual(headers["Content-Type"], "image/png")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.raw_call(f"/{p2}/images/{img1['id']}", code=404)
+        self.raw_call(f"/{p1}/images/../../etc/passwd", code=404)
+
+        # Empty prompt without images rejected, cross-project image rejected
+        self.json_call(f"/{p1}/chat", {"prompt": "  "}, 400)
+        self.json_call(f"/{p2}/chat", {"prompt": "hi", "images": [img1["id"]]}, 400)
+
+        # Send text + image and image-only prompts
+        proc1 = adapter("s1", "ok1")
+        proc2 = adapter("s1", "ok2")
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(worker, "connect", side_effect=[proc1, proc2]):
+            self.json_call(f"/{p1}/chat", {"prompt": "Was ist das?", "images": [img1["id"]]})
+            self.json_call(f"/{p1}/chat", {"prompt": "", "images": [img2["id"]]})
+
+        calls1 = [json.loads(line) for line in proc1.stdin.getvalue().splitlines()]
+        prompt1 = next(c["params"]["prompt"] for c in calls1 if c.get("method") == "session/prompt")
+        self.assertEqual(prompt1[0], {"type": "text", "text": "Was ist das?"})
+        self.assertEqual(prompt1[1]["type"], "image")
+        self.assertEqual(prompt1[1]["mimeType"], "image/png")
+        self.assertEqual(base64.b64decode(prompt1[1]["data"]), self.PNG)
+
+        calls2 = [json.loads(line) for line in proc2.stdin.getvalue().splitlines()]
+        prompt2 = next(c["params"]["prompt"] for c in calls2 if c.get("method") == "session/prompt")
+        self.assertEqual(len(prompt2), 1)
+        self.assertEqual(prompt2[0]["type"], "image")
+        self.assertEqual(prompt2[0]["mimeType"], "image/jpeg")
+        self.assertEqual(base64.b64decode(prompt2[0]["data"]), self.JPEG)
+
+        hist = self.json_call(f"/{p1}/history")
+        users = [row["event"] for row in hist if row["event"].get("role") == "user"]
+        self.assertEqual(len(users), 2)
+        self.assertEqual(users[0]["images"][0]["id"], img1["id"])
+        self.assertNotIn("data", users[0]["images"][0])
+        self.assertEqual(users[1]["text"], "")
+        self.assertEqual(users[1]["images"][0]["id"], img2["id"])
+
+    def test_queue_with_image(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        pid = self.json_call("", {"name": "q"}, 201)["id"]
+        _, raw = self.raw_call(f"/{pid}/images", self.PNG, {"Content-Type": "image/png"}, 201)
+        img_id = json.loads(raw)["id"]
+
+        r_in, w_in = io.StringIO(), None
+        prompt_seen = threading.Event()
+        release = threading.Event()
+
+        class FakeProc:
+            def __init__(self):
+                self.lines = []
+                self.stdin = self
+                self._queue = []
+                self._r = iter(self._gen())
+
+            def write(self, data):
+                self.lines.append(data)
+                msg = json.loads(data)
+                if msg.get("method") == "session/prompt" and msg.get("id") == 3:
+                    prompt_seen.set()
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+            def wait(self, timeout=None):
+                pass
+
+            def kill(self):
+                pass
+
+            def _gen(self):
+                yield json.dumps({"id": 1, "result": {"protocolVersion": 1}}) + "\n"
+                yield json.dumps({"id": 2, "result": {"sessionId": "s"}}) + "\n"
+                release.wait(5)
+                yield json.dumps({"id": 3, "result": {"stopReason": "end_turn"}}) + "\n"
+                yield json.dumps({"id": 10, "result": {"stopReason": "end_turn"}}) + "\n"
+
+            @property
+            def stdout(self):
+                return self
+
+            def __iter__(self):
+                return self._r
+
+        proc = FakeProc()
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(worker, "connect", return_value=proc):
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(self.json_call, f"/{pid}/chat", {"prompt": "first"})
+                self.assertTrue(prompt_seen.wait(5))
+                self.json_call(f"/{pid}/queue", {"prompt": "", "images": [img_id]})
+                proj = self.json_call("")[0]
+                self.assertEqual(proj["progress"]["queued"], ["[1 Bild]"])
+                self.assertNotIn("_queued_items", proj["progress"])
+                release.set()
+                fut.result(timeout=5)
+
+        prompts = [
+            json.loads(line)["params"]["prompt"]
+            for line in proc.lines
+            if json.loads(line).get("method") == "session/prompt"
+        ]
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(prompts[1][0]["type"], "image")
+        self.assertEqual(prompts[1][0]["mimeType"], "image/png")
