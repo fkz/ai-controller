@@ -417,6 +417,13 @@ function renderTree(){
   list.replaceChildren(...nodes)
 }
 
+function updateTurnActions(){
+  const hasText=!!$('prompt').value.trim()
+  $('interrupt').hidden=hasText
+  $('queue').hidden=$('steer').hidden=!hasText
+}
+$('prompt').oninput=updateTurnActions
+
 function render(){
   const p=project(), chat=selectedChat(), progress=chat?.progress
   document.body.classList.toggle('overview',!p)
@@ -458,6 +465,7 @@ function render(){
   $('turnActions').hidden=!progress?.controllable||progress.interrupt==='stop'
   $('waiting').textContent=(progress?.queued||[]).map((text,i)=>(i+1)+'. '+text).join('\n')
   $('send').hidden=!$('turnActions').hidden
+  updateTurnActions()
   $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   renderModels({...p,...(chatId()==='main'?{}:chat)},busy)
