@@ -43,7 +43,7 @@ turn = threading.local()
 def operation(pid, action, cid):
     # The first chat acquires the VM lock, the last one releases it.
     lock = locks.setdefault(pid, threading.Lock())
-    shared = action in ("chat", "chats")
+    shared = action in ("chat", "chats", "read")
     key = (pid, cid)
     with admission:
         if action == "chat" and key in active:
@@ -800,7 +800,8 @@ def public(p):
         chat_info.update(auth=auth, agent=AGENTS[auth], models=thread.get("models", []),
                          efforts=thread.get("efforts", {}))
         chat_info["completedAt"] = thread.get("completedAt")
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt")} | {
+        chat_info["readThrough"] = thread.get("readThrough")
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough")} | {
         "chats": chats,
         "exclusive": busy and not running,
         "backed_up": bool(p.get("snapshot")),
@@ -829,7 +830,7 @@ class Handler(BaseHTTPRequestHandler):
                 action = parts[-1] if len(parts) in (2, 3) else "projects"
                 if action not in {
                     "projects", "account", "models", "history", "usage", "files",
-                    "download", "chat", "start", "stop", "model-options", "chats", "answer",
+                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read",
                 }:
                     action = "unknown"
                 print(
@@ -950,6 +951,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True})
             with operation(pid, action, cid):
                 p = projects()[pid]
+                if action == "read":
+                    with writer(pid):
+                        p = projects()[pid]
+                        thread = p if cid == "main" else p.get("chats", {}).get(cid)
+                        if thread is None:
+                            return self.reply(404, {"error": "Unknown chat"})
+                        stamp = thread.get("completedAt")
+                        if not stamp or body.get("completedAt") != stamp:
+                            return self.reply(409, {"error": "Chat wurde aktualisiert"})
+                        thread["readThrough"] = stamp
+                        save(p, p["status"])
+                    return self.reply(200, {"ok": True})
                 if action == "chats":
                     editing = "chatId" in body
                     name = body.get("name", None if editing else "Neuer Chat")

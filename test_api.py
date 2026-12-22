@@ -226,6 +226,24 @@ class Lifecycle(unittest.TestCase):
             self.assertGreater(chat["completedAt"], 0)
         self.assertFalse(self.call()[0]["busy"])
 
+    def test_read_status(self):
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = "/" + pid
+        cid = self.call(path + "/chats", {"name": "Second"}, 201)["id"]
+        for chat in ("main", cid):
+            api.touch(pid, chat)
+        main, second = self.call()[0]["chats"]
+        self.assertIsNone(main["readThrough"])
+        body = dict(chatId=cid, completedAt=second["completedAt"])
+        self.call(path + "/read", body)
+        main, second = self.call()[0]["chats"]
+        self.assertIsNone(main["readThrough"])
+        self.assertEqual(second["readThrough"], body["completedAt"])
+        api.touch(pid, cid)
+        self.call(path + "/read", body, 409)
+        second = self.call()[0]["chats"][1]
+        self.assertNotEqual(second["readThrough"], second["completedAt"])
+
     def test_interleaved_usage(self):
         p = self.call("", {"name": "demo"}, 201)
         for cid in ("main", "other"):

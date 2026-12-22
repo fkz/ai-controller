@@ -303,25 +303,22 @@ function renderQuestion(p){
 }
 
 let byStatus=false
-const seen=new Map()
-function readKey(p,c){
-  return JSON.stringify(['read',config.url,p.id,c.id])
+$('markRead').onclick=async()=>{
+  const chat=selectedChat(), button=$('markRead')
+  if(!chat?.completedAt)return
+  button.disabled=true
+  try{
+    await request('/'+current+'/read',{chatId:chat.id,completedAt:chat.completedAt})
+    error=''
+  }catch(e){error=e.message;render()}
+  finally{button.disabled=false;refreshList()}
 }
-function markRead(p,c){
-  if(!c?.completedAt||document.hidden||files||usage)return
-  const key=readKey(p,c), stamp=String(c.completedAt)
-  if(seen.get(key)===stamp)return
-  seen.set(key,stamp)
-  try{localStorage.setItem(key,stamp)}catch{}
-  renderTree()
+function isUnread(c){
+  return !!c?.completedAt&&c.readThrough!==c.completedAt
 }
 function chatRow(p,c){
   const progress=c.progress, active=progress||actions.has(p.id+'/'+c.id)
-  const key=readKey(p,c)
-  if(!seen.has(key)){
-    try{seen.set(key,localStorage.getItem(key))}catch{}
-  }
-  const unread=!active&&c.completedAt&&seen.get(key)!==String(c.completedAt)
+  const unread=!active&&isUnread(c)
   const rank=progress?.question||unread?0:active?1:2
   const label=progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:''
   return {p,c,rank,label}
@@ -432,6 +429,7 @@ function render(){
     if($(id).parentNode!==anchor.parentNode)anchor.before($(id))
   }
   renderTree()
+  $('markRead').hidden=files||usage||!isUnread(chat)||!!progress||actions.has(draftKey())
   $('editChat').hidden=!chat||files||usage
   $('title').textContent=p&&!files&&!usage&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p
@@ -736,7 +734,6 @@ async function refreshView(){
     const data=await request('/'+key)
     if(config===origin&&viewRequests===requests&&viewKey()===key){
       show(data,project()||p)
-      if(!files&&!usage)markRead(p,p.chats?.find(c=>c.id===chatId()))
       loadedView=key
       viewFailed=false
     }
