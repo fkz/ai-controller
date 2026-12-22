@@ -52,7 +52,7 @@ function request({url,token,body,path:route,download}){
 }
 app.whenReady().then(()=>{
   const win=new BrowserWindow({title:'AI Controller',width:1160,height:800,minWidth:380,minHeight:520,
-    backgroundColor:'#14171c',autoHideMenuBar:true,webPreferences:{
+    backgroundColor:'#ffffff',autoHideMenuBar:true,webPreferences:{
       preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false}})
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
   win.webContents.on('will-navigate',e=>e.preventDefault())

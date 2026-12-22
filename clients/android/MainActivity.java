@@ -51,11 +51,11 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle bundle) {
         super.onCreate(bundle);
         ui = new WebView(this);
-        ui.setBackgroundColor(0xff14171c);
+        ui.setBackgroundColor(0xffffffff);
         // WebView padding doesn't reliably move the HTML viewport. Resize the
         // entire WebView, including fixed elements like the project drawer.
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(0xff14171c);
+        root.setBackgroundColor(0xffffffff);
         root.addView(ui, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
@@ -67,6 +67,14 @@ public class MainActivity extends Activity {
             });
         }
         setContentView(root);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController bars = getWindow().getInsetsController();
+            if (bars != null) {
+                int light = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                bars.setSystemBarsAppearance(light, light);
+            }
+        }
         root.requestApplyInsets();
         ui.getSettings().setDomStorageEnabled(true);
         ui.getSettings().setJavaScriptEnabled(true);
