@@ -1,13 +1,15 @@
-{ pkgs, ... }:
+{ ... }:
 {
   networking = {
     useDHCP = false;
     useNetworkd = true;
     nameservers = [ "1.1.1.1" "9.9.9.9" ];
     nftables.enable = true;
-    # A dummy rule is used only by the sandboxed build-time syntax check.
-    nftables.checkRulesetRedirects."/var/lib/ai-controller.nft" =
-      pkgs.writeText "check-controller-rule" "ip saddr 192.0.2.1 tcp dport { 22, 2222 } accept\n";
+    # The installer writes the controller IP at boot. nft resolves includes
+    # before libredirect can intercept them, so edit only the check copy.
+    nftables.preCheckRuleset = ''
+      sed -i 's|include "/var/lib/ai-controller[.]nft"|ip saddr 192.0.2.1 tcp dport { 22, 2222 } accept|' ruleset.conf
+    '';
     nftables.tables.worker = {
       family = "inet";
       content = ''
