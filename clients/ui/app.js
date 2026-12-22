@@ -117,7 +117,8 @@ const routeNames={
   models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',
   chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
   archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken',
-  steer:'Steer',queue:'Queue',interrupt:'Auftrag stoppen',transcribe:'Transkribieren'
+  steer:'Steer',queue:'Queue',interrupt:'Auftrag stoppen',transcribe:'Transkribieren',
+  title:'Titel generieren',search:'Suche'
 }
 let timings=[], errorLogs=[]
 try{timings=JSON.parse(localStorage.getItem('slowRequests')||'[]').slice(0,100)}catch{}
@@ -252,7 +253,7 @@ function requestContext(route,queryString,body){
   const cid=body?.chatId||new URLSearchParams(queryString).get('chatId')
   const endpoint=route.at(-1)
   const chat=cid?proj.chats?.find(c=>c.id===cid):
-    ['history','chat','steer','queue','interrupt','answer','archive','read','later'].includes(endpoint)?proj.chats?.find(c=>c.id==='main'):null
+    ['history','chat','steer','queue','interrupt','answer','archive','read','later','title'].includes(endpoint)?proj.chats?.find(c=>c.id==='main'):null
   return chat?'Projekt: '+proj.name+' · Chat: '+chat.name:'Projekt: '+proj.name
 }
 async function request(path='',body=null,download='',credentials=config,extra=null) {
@@ -340,6 +341,7 @@ const draftKey=()=>current+'/'+chatId()
 const expanded=new Set()
 const selectedChat=()=>project()?.chats?.find(c=>c.id===chatId())
 let chatProject, editingChat
+const regeneratingTitles=new Set()
 let newChatProject
 function newChat(id){
   newChatProject=id
@@ -383,6 +385,25 @@ $('chatForm').onsubmit=async e=>{
     render()
   }catch(e){$('chatError').textContent=e.message}
   finally{$('addChat').disabled=false}
+}
+$('regenTitle').onclick=async()=>{
+  const id=current, cid=chatId(), chat=selectedChat(), origin=typeof config==='undefined'?null:config
+  if(!id||!chat)return
+  const key=id+'/'+cid
+  if(regeneratingTitles.has(key))return
+  regeneratingTitles.add(key)
+  render()
+  try{
+    const updated=await request('/'+id+'/title',{chatId:cid})
+    if(typeof config!=='undefined'&&config!==origin)return
+    const target=projects.find(item=>item.id===id)?.chats?.find(c=>c.id===(updated?.id||cid))
+    if(target&&updated?.name)target.name=updated.name
+  }catch(e){
+    if(typeof config==='undefined'||config===origin)alert(e.message)
+  }finally{
+    regeneratingTitles.delete(key)
+    if(typeof config==='undefined'||config===origin)render()
+  }
 }
 function select(id,cid) {
   window.cancelDictation?.()
@@ -504,13 +525,22 @@ function setSearchOpen(open){
   if(open)$('chatSearch').focus?.()
 }
 $('toggleSearch').onclick=()=>setSearchOpen($('searchPanel').hidden)
-$('chatSearch').oninput=()=>{syncSearchButton();renderTree()}
+$('chatSearch').oninput=()=>{
+  syncSearchButton()
+  if(typeof scheduleMessageSearch==='function')scheduleMessageSearch()
+  else renderTree()
+}
 $('chatSearch').onkeydown=e=>{
+  if(e.key==='Enter'){
+    if(typeof scheduleMessageSearch==='function')scheduleMessageSearch(true)
+    return
+  }
   if(e.key!=='Escape')return
   if($('chatSearch').value){
     $('chatSearch').value=''
     syncSearchButton()
-    renderTree()
+    if(typeof scheduleMessageSearch==='function')scheduleMessageSearch()
+    else renderTree()
   }else{
     setSearchOpen(false)
     $('toggleSearch').focus?.()
@@ -565,7 +595,7 @@ function compareChats(a,b){
 function latestReply(project){
   return (project.chats||[]).reduce((latest,c)=>Math.max(latest,c.lastReplyAt||0),0)
 }
-function chatButton({p,c,rank,label}){
+function chatButton({p,c,rank,label},match,query){
   const selected=p.id===current&&c.id===chatId()
   const button=el('button','',selected?'active':'')
   if(selected)button.setAttribute('aria-current','true')
@@ -576,26 +606,101 @@ function chatButton({p,c,rank,label}){
     stamp(meta,c.lastReplyAt)
   }
   button.append(meta)
+  if(match?.snippet){
+    const snippet=el('span','','search-snippet')
+    if(match.count>1)snippet.append(el('b',match.count+'×','search-count'),' ')
+    const text=match.snippet
+    const needle=(query||'').toLowerCase()
+    const idx=needle?text.toLowerCase().indexOf(needle):-1
+    if(idx>=0){
+      if(idx>0)snippet.append(text.slice(0,idx))
+      snippet.append(el('mark',text.slice(idx,idx+needle.length)))
+      if(idx+needle.length<text.length)snippet.append(text.slice(idx+needle.length))
+    }else{
+      snippet.append(text)
+    }
+    button.append(snippet)
+  }
   if(label)button.append(el('time',label,rank===0?'waiting':''))
   button.onclick=()=>select(p.id,c.id)
   return button
 }
-function visibleProjects(projects,query,showArchived){
+function visibleProjects(projects,query,showArchived,messageMatches){
   return projects.map(p=>{
     const chats=(p.chats||[{id:'main',name:'Hauptchat'}]).filter(c=>
-      (showArchived||!c.archived)&&(p.name+' '+c.name).toLowerCase().includes(query))
+      (showArchived||!c.archived)&&(
+        (p.name+' '+c.name).toLowerCase().includes(query)
+        ||Boolean(query&&messageMatches?.has(p.id+'/'+c.id))
+      ))
     return {...p,chats}
   }).filter(p=>!query||p.chats.length)
+}
+let searchState={query:'',matches:new Map(),loading:false,timer:null,seq:0}
+function resetMessageSearch(){
+  if(searchState.timer){clearTimeout(searchState.timer);searchState.timer=null}
+  searchState.seq++
+  searchState.query=''
+  searchState.matches=new Map()
+  searchState.loading=false
+}
+function scheduleMessageSearch(immediate=false){
+  const raw=$('chatSearch').value.trim()
+  const normalized=raw.toLowerCase()
+  if(searchState.timer){clearTimeout(searchState.timer);searchState.timer=null}
+  if(!normalized){
+    resetMessageSearch()
+    renderTree()
+    return
+  }
+  if(!immediate&&searchState.query===normalized&&!searchState.loading)return
+  const seq=++searchState.seq
+  const origin=config
+  const sameQuery=searchState.query===normalized
+  searchState.query=normalized
+  if(!sameQuery)searchState.matches=new Map()
+  if(!origin){
+    searchState.loading=false
+    renderTree()
+    return
+  }
+  searchState.loading=true
+  renderTree()
+  const run=async()=>{
+    searchState.timer=null
+    try{
+      const res=await request('/search?q='+encodeURIComponent(raw))
+      if(config!==origin||searchState.seq!==seq)return
+      const map=new Map()
+      for(const m of res?.matches||[]){
+        if(m?.projectId&&m?.chatId)map.set(m.projectId+'/'+m.chatId,m)
+      }
+      searchState.matches=map
+      searchState.loading=false
+      renderTree()
+    }catch{
+      if(config!==origin||searchState.seq!==seq)return
+      searchState.loading=false
+      renderTree()
+    }
+  }
+  if(immediate)run()
+  else searchState.timer=setTimeout(run,200)
 }
 function renderTree(){
   const list=$('list'), summary=$('summary')
   const query=$('chatSearch').value.trim().toLowerCase(), showArchived=$('showArchived').checked
-  const ordered=visibleProjects(projects,query,showArchived)
+  const activeMatches=query&&searchState.query===query?searchState.matches:null
+  const searching=Boolean(query&&searchState.query===query&&searchState.loading)
+  const ordered=visibleProjects(projects,query,showArchived,activeMatches)
   if(!byStatus)ordered.sort((a,b)=>latestReply(b)-latestReply(a))
   const groups=ordered.map(p=>p.chats
     .map(c=>chatRow(p,c)).sort(compareChats))
-  const signature=JSON.stringify([byStatus,query,showArchived,current,chatId(),[...expanded],[...actions.keys()],
-    ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>[c.id,c.name,c.agent,c.lastReplyAt,label])])])
+  const matchFor=(p,c)=>activeMatches?.get(p.id+'/'+c.id)||null
+  const signature=JSON.stringify([byStatus,query,showArchived,searching,current,chatId(),[...expanded],[...actions.keys()],
+    ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>{
+      const m=matchFor(p,c)
+      return [c.id,c.name,c.agent,c.lastReplyAt,label,m?.count||0,m?.snippet||'']
+    })])])
   if(list.dataset.signature===signature)return
   list.dataset.signature=signature
   $('byProject').setAttribute('aria-pressed',String(!byStatus))
@@ -603,9 +708,10 @@ function renderTree(){
   summary.hidden=!byStatus
   summary.replaceChildren()
   if(query&&!ordered.length){
-    list.replaceChildren(el('p','Keine Chats gefunden.'))
+    list.replaceChildren(el('p',searching?'Suche in Nachrichten …':'Keine Chats gefunden.'))
     return
   }
+  const renderChatButton=row=>chatButton(row,matchFor(row.p,row.c),query)
   if(byStatus){
     const rows=groups.flat().sort(compareChats)
     const titles=['Aufmerksamkeit','Aktiv','Für später','Weitere']
@@ -622,7 +728,7 @@ function renderTree(){
       jump.title=detail
       jump.onclick=()=>section.scrollIntoView({block:'start'})
       summary.append(jump)
-      section.append(el('h3',heading),...matches.map(chatButton))
+      section.append(el('h3',heading),...matches.map(renderChatButton))
       return section
     })
     list.replaceChildren(...sections)
@@ -655,7 +761,7 @@ function renderTree(){
     group.append(header)
     if(!open)return group
     const children=el('div','','children')
-    children.append(...rows.map(chatButton))
+    children.append(...rows.map(renderChatButton))
     const add=el('button','＋ Neuer Chat','add')
     add.disabled=plus.disabled
     add.onclick=plus.onclick
@@ -720,7 +826,7 @@ function renderChatActions(chat,hidden){
   buttons.hidden=hidden
   if(hidden)return
   if(below&&buttons.parentNode!==bar)bar.append(buttons)
-  if(!below&&buttons.parentNode===bar)$('editChat').after(buttons)
+  if(!below&&buttons.parentNode===bar)($('regenTitle')||$('editChat')).after(buttons)
   $('saveLater').hidden=!chat.completedAt
   $('saveLater').setAttribute('aria-pressed',String(!!chat.savedForLater))
   $('archiveArrow').setAttribute('transform',chat.archived?'rotate(180 12 14.5)':'rotate(0)')
@@ -747,6 +853,16 @@ function render(){
   const inChat=!files&&!usage&&!secretsTab&&!scriptsTab
   renderChatActions(chat,!inChat||!chat||!!progress||actions.has(draftKey()))
   $('editChat').hidden=!chat||!inChat
+  const regen=$('regenTitle')
+  if(regen){
+    const regenKey=current&&chat?current+'/'+chat.id:''
+    const regenBusy=!!regenKey&&regeneratingTitles.has(regenKey)
+    const emptyChat=!!chat&&chat.lastSeq===0&&!chat.lastReplyAt
+    regen.hidden=!chat||!inChat
+    regen.disabled=regenBusy||emptyChat
+    regen.classList?.toggle('spinning',regenBusy)
+    regen.title=regenBusy?'Titel wird generiert …':emptyChat?'Erst nach der ersten Nachricht verfügbar':'Titel neu generieren'
+  }
   $('title').textContent=p&&inChat&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p
   $('feed').dataset.agent=chat?.agent||p?.agent||'codex'
@@ -2634,6 +2750,8 @@ async function connect(credentials){
     if(typeof historyCache!=='undefined'&&historyCache)historyCache.reset()
     if(typeof resetPrefetch==='function')resetPrefetch()
     expanded.clear()
+    if(typeof regeneratingTitles!=='undefined')regeneratingTitles.clear()
+    if(typeof resetMessageSearch==='function')resetMessageSearch()
     $('chatSearch').value=''
     $('showArchived').checked=false
     if(typeof setSearchOpen==='function')setSearchOpen(false)

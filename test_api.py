@@ -1861,3 +1861,260 @@ class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
                 set(),
             )
         self.assertEqual(seen_form.get("permissionSummary"), "Run command: npm test")
+
+    def test_regenerate_chat_title_codex_and_antigravity(self):
+        proj, _ = self.call("", {"name": "TitleProj", "auth": "chatgpt"}, 201)
+        pid = proj["id"]
+        p = api.projects()[pid]
+
+        # Empty chat cannot regenerate a title yet.
+        self.call(f"/{pid}/title", {"chatId": "main"}, code=409)
+        self.call(f"/{pid}/title", {"chatId": "does-not-exist"}, code=404)
+
+        api.event(p, {"role": "user", "text": "Bitte repariere den Docker-Build in CI."})
+        api.event(p, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Ich habe das Dockerfile angepasst."}})
+        api.event(p, {"stopReason": "end_turn"})
+
+        seen_prompts = []
+
+        def fake_codex_prompt(auth, instruction, timeout_seconds=45):
+            seen_prompts.append((auth, instruction))
+            return '{"title": "Docker-Build reparieren"}'
+
+        with patch.object(api, "start") as start_vm, patch.object(account, "prompt", side_effect=fake_codex_prompt):
+            res, _ = self.call(f"/{pid}/title", {"chatId": "main"})
+            start_vm.assert_not_called()
+
+        self.assertEqual(res, {"id": "main", "name": "Docker-Build reparieren"})
+        self.assertEqual(api.projects()[pid]["main_name"], "Docker-Build reparieren")
+        self.assertEqual(seen_prompts[0][0], "chatgpt")
+        self.assertNotIn("AktuellerTitel", seen_prompts[0][1])
+
+        # Second regeneration includes AktuellerTitel so the model suggests a fresh alternative.
+        def fake_codex_prompt_2(auth, instruction, timeout_seconds=45):
+            seen_prompts.append((auth, instruction))
+            return '{"title": "CI-Dockerfile korrigieren"}'
+
+        with patch.object(account, "prompt", side_effect=fake_codex_prompt_2):
+            res2, _ = self.call(f"/{pid}/title", {"chatId": "main"})
+        self.assertEqual(res2["name"], "CI-Dockerfile korrigieren")
+        self.assertIn("AktuellerTitel", seen_prompts[1][1])
+        self.assertIn("Docker-Build reparieren", seen_prompts[1][1])
+
+        # Antigravity secondary chat uses agy_login.prompt and clears auto_name.
+        chat_res, _ = self.call(f"/{pid}/chats", {"auth": "google"}, 201)
+        cid = chat_res["id"]
+        p = api.projects()[pid]
+        api.event(p, {"role": "user", "text": "Erkläre mir Nix Flakes"}, cid)
+        api.event(p, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Nix Flakes sind "}}, cid)
+        api.event(p, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "reproduzierbare Pakete."}}, cid)
+
+        with patch.object(agy_login, "prompt", return_value='```json\n{"title": "Nix Flakes Grundlagen"}\n```') as agy_prompt:
+            res3, _ = self.call(f"/{pid}/title", {"chatId": cid})
+        agy_prompt.assert_called_once()
+        self.assertEqual(agy_prompt.call_args[0][0], "google")
+        self.assertEqual(res3, {"id": cid, "name": "Nix Flakes Grundlagen"})
+        updated_chat = api.projects()[pid]["chats"][cid]
+        self.assertEqual(updated_chat["name"], "Nix Flakes Grundlagen")
+        self.assertFalse(updated_chat["auto_name"])
+
+        # LoginRequired -> 409; unexpected error -> 502 with clean message.
+        with patch.object(account, "prompt", side_effect=account.LoginRequired("ChatGPT login required")):
+            err409, _ = self.call(f"/{pid}/title", {"chatId": "main"}, code=409)
+        self.assertIn("ChatGPT", err409["error"])
+
+        with patch.object(account, "prompt", side_effect=RuntimeError("boom")):
+            err502, _ = self.call(f"/{pid}/title", {"chatId": "main"}, code=502)
+        self.assertEqual(err502["error"], "Titel konnte nicht generiert werden.")
+
+        # Concurrent regeneration for same chat returns 409.
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_prompt(auth, instruction, timeout_seconds=45):
+            entered.set()
+            release.wait(5)
+            return '{"title": "Fertiger Titel"}'
+
+        with patch.object(account, "prompt", side_effect=slow_prompt):
+            holder = []
+            t = threading.Thread(target=lambda: holder.append(self.call(f"/{pid}/title", {"chatId": "main"})))
+            t.start()
+            self.assertTrue(entered.wait(2))
+            conflict, _ = self.call(f"/{pid}/title", {"chatId": "main"}, code=409)
+            self.assertIn("bereits", conflict["error"])
+            release.set()
+            t.join(5)
+        self.assertEqual(holder[0][0]["name"], "Fertiger Titel")
+
+    def test_local_prompt_helpers_codex_and_antigravity(self):
+        # Test account.prompt for chatgpt and api-key.
+        captured = {}
+
+        def fake_run(cmd, input, env, cwd, capture_output, text, timeout):
+            captured["cmd"] = cmd
+            captured["input"] = input
+            captured["auth_json"] = json.loads((Path(env["CODEX_HOME"]) / "auth.json").read_text())
+            captured["codex_api_key"] = env.get("CODEX_API_KEY")
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_text('{"title": "Lokal generiert"}', encoding="utf-8")
+            return Mock(returncode=0, stdout="", stderr="")
+
+        with patch.object(account, "access", return_value='{"auth_mode":"chatgptAuthTokens","tokens":{"access_token":"jwt"}}'), \
+                patch.object(account.subprocess, "run", side_effect=fake_run):
+            out = account.prompt("chatgpt", "Erstelle Titel")
+        self.assertEqual(out, '{"title": "Lokal generiert"}')
+        self.assertEqual(captured["auth_json"]["auth_mode"], "chatgptAuthTokens")
+        self.assertIsNone(captured["codex_api_key"])
+        self.assertIn("--ephemeral", captured["cmd"])
+
+        with patch.object(worker, "secret", return_value="sk-openai-test"), \
+                patch.object(account.subprocess, "run", side_effect=fake_run):
+            out2 = account.prompt("api-key", "Erstelle Titel")
+        self.assertEqual(out2, '{"title": "Lokal generiert"}')
+        self.assertEqual(captured["auth_json"], {"OPENAI_API_KEY": "sk-openai-test"})
+        self.assertEqual(captured["codex_api_key"], "sk-openai-test")
+
+        # Test agy_login.prompt for google auth.
+        _, unified, marker = agy_login.credentials()
+        unified.parent.mkdir(parents=True, exist_ok=True)
+        unified.write_bytes(b"token-bytes")
+        marker.touch()
+
+        agy_captured = {}
+
+        def fake_agy_popen(cmd, cwd, env, **kwargs):
+            proc = Mock()
+            proc.stdin = io.StringIO()
+            proc.stdin.close = lambda: None
+            proc.wait = lambda timeout=None: 0
+            proc.stdout = io.StringIO(
+                "".join(
+                    json.dumps(m) + "\n"
+                    for m in [
+                        {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "result": {
+                                "sessionId": "title-sid",
+                                "configOptions": [
+                                    {
+                                        "id": "thought_level",
+                                        "currentValue": "high",
+                                        "options": [{"value": "low"}, {"value": "high"}],
+                                    }
+                                ],
+                            },
+                        },
+                        {"jsonrpc": "2.0", "id": 4, "result": {}},
+                        {"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": {}},
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "title-sid",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": '{"title": '},
+                                },
+                            },
+                        },
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "title-sid",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": '"Antigravity Titel"}'},
+                                },
+                            },
+                        },
+                        {"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn"}},
+                    ]
+                )
+            )
+            agy_captured["proc"] = proc
+            return proc
+
+        with patch.object(agy_login.subprocess, "Popen", side_effect=fake_agy_popen):
+            agy_out = agy_login.prompt("google", "Generiere Titel")
+        self.assertEqual(agy_out, '{"title": "Antigravity Titel"}')
+        sent = [json.loads(line) for line in agy_captured["proc"].stdin.getvalue().splitlines()]
+        self.assertEqual(
+            [m.get("method") for m in sent if "method" in m],
+            ["initialize", "session/new", "session/set_config_option", "session/prompt"],
+        )
+        # Verify unexpected permission request was rejected with JSON-RPC error -32601.
+        self.assertTrue(any(m.get("id") == 99 and m.get("error", {}).get("code") == -32601 for m in sent))
+
+    def test_search_messages_coalescing_incremental_and_snippets(self):
+        p1_pub, _ = self.call("", {"name": "Alpha"}, 201)
+        p2_pub, _ = self.call("", {"name": "Beta"}, 201)
+        p1_id, p2_id = p1_pub["id"], p2_pub["id"]
+        c2_pub, _ = self.call(f"/{p1_id}/chats", {"name": "Datenbank"}, 201)
+        c2_id = c2_pub["id"]
+        arch_pub, _ = self.call(f"/{p2_id}/chats", {"name": "Alt"}, 201)
+        arch_id = arch_pub["id"]
+        self.call(f"/{p2_id}/archive", {"chatId": arch_id, "archived": True})
+
+        p1 = api.projects()[p1_id]
+        p2 = api.projects()[p2_id]
+
+        # User message with German umlaut + streamed agent chunks splitting a keyword ("Post" + "greSQL").
+        api.event(p1, {"role": "user", "text": "Bitte erstelle eine Übersicht über PostgreSQL-Backups."}, "main")
+        api.event(p1, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "secret-thought-only"}}, "main")
+        api.event(p1, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Die Post"}}, "main")
+        api.event(p1, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "greSQL-Sicherung läuft täglich."}}, "main")
+        api.event(p1, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "secret-thought-only"}, "main")
+        api.event(p1, {"stopReason": "end_turn"}, "main")
+
+        # Secondary chat with a long message where keyword appears near the end, plus Q&A event.
+        long_prefix = "A" * 160 + " "
+        api.event(p1, {"role": "user", "text": long_prefix + "Hier konfigurieren wir **Kubernetes** mit Helm Charts."}, c2_id)
+        api.event(p1, {"questionAnswers": [{"title": "Welche Datenbank?", "value": "PostgreSQL 16"}]}, c2_id)
+
+        # Archived chat in second project.
+        api.event(p2, {"role": "user", "text": "Archivierte Nachricht über PostgreSQL"}, arch_id)
+
+        # Empty query -> empty list; overly long query -> 400.
+        empty, _ = self.call("/search?q=")
+        self.assertEqual(empty, {"query": "", "matches": []})
+        self.call("/search?q=" + ("x" * 257), code=400)
+
+        # Search "postgresql" matches all three chats (including chunk-split & Q&A & archived).
+        res, _ = self.call("/search?q=postgresql")
+        self.assertEqual(res["query"], "postgresql")
+        by_chat = {(m["projectId"], m["chatId"]): m for m in res["matches"]}
+        self.assertEqual(set(by_chat.keys()), {(p1_id, "main"), (p1_id, c2_id), (p2_id, arch_id)})
+        self.assertEqual(by_chat[(p1_id, "main")]["count"], 2)
+        self.assertIn("PostgreSQL-Sicherung", by_chat[(p1_id, "main")]["snippet"])
+        self.assertEqual(by_chat[(p1_id, c2_id)]["count"], 1)
+        self.assertIn("PostgreSQL 16", by_chat[(p1_id, c2_id)]["snippet"])
+
+        # Unicode case-insensitive search for German umlaut.
+        umlaut_res, _ = self.call("/search?q=" + urllib.parse.quote("übersicht"))
+        self.assertEqual([(m["projectId"], m["chatId"]) for m in umlaut_res["matches"]], [(p1_id, "main")])
+
+        # Long message snippet centers around keyword with ellipsis and strips markdown bold.
+        k8s_res, _ = self.call("/search?q=kubernetes")
+        self.assertEqual(len(k8s_res["matches"]), 1)
+        snippet = k8s_res["matches"][0]["snippet"]
+        self.assertIn("Kubernetes", snippet)
+        self.assertNotIn("**", snippet)
+        self.assertTrue(snippet.startswith("…"))
+
+        # Thought chunks and tool calls must NOT match message search.
+        thought_res, _ = self.call("/search?q=secret-thought-only")
+        self.assertEqual(thought_res["matches"], [])
+
+        # Incremental mid-stream chunk coalescing across separate search calls.
+        api.event(p2, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Wir bauen Micro"}}, "main")
+        mid_res, _ = self.call("/search?q=microservices")
+        self.assertEqual(mid_res["matches"], [])
+
+        api.event(p2, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "services in Python."}}, "main")
+        full_res, _ = self.call("/search?q=microservices")
+        self.assertEqual([(m["projectId"], m["chatId"]) for m in full_res["matches"]], [(p2_id, "main")])
+        self.assertIn("Microservices", full_res["matches"][0]["snippet"])

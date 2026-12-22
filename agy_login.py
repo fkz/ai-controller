@@ -245,7 +245,7 @@ def _parse_config_values(config_options, option_id):
     return current if isinstance(current, str) and current else None, values
 
 
-def _acp_rpc(proc, req_id, method, params):
+def _acp_rpc(proc, req_id, method, params, on_update=None):
     proc.stdin.write(
         json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n"
     )
@@ -273,6 +273,8 @@ def _acp_rpc(proc, req_id, method, params):
                     + "\n"
                 )
                 proc.stdin.flush()
+            elif on_update and msg.get("method") == "session/update":
+                on_update(msg.get("params") or {})
             continue
         if msg.get("id") == req_id:
             if "error" in msg:
@@ -296,108 +298,165 @@ def _close_acp(proc):
         proc.stdout.close()
 
 
-def models(auth="google", timeout_seconds=30):
-    """Discover Antigravity models and thought levels locally without provisioning a VM."""
+def _load_acp_credentials(auth):
     if auth not in ("google", "gemini-api-key"):
         raise ValueError("Invalid Antigravity auth")
-    token_mode = None
-    token_bytes = None
-    api_key = None
     if auth == "google":
         with lock:
             if status()["state"] != "connected":
                 raise account.LoginRequired("Bitte Antigravity anmelden.")
             token_mode, token_path = selected_token()
-            token_bytes = token_path.read_bytes()
-    else:
-        api_key = worker.secret("gemini")
+            return token_mode, token_path.read_bytes(), None
+    return None, None, worker.secret("gemini")
 
+
+@contextlib.contextmanager
+def _local_acp(auth, token_mode, token_bytes, api_key, timeout_seconds=30):
+    with tempfile.TemporaryDirectory() as tmp_home:
+        os.chmod(tmp_home, 0o700)
+        env = {
+            k: os.environ[k]
+            for k in (
+                "PATH",
+                "SSL_CERT_FILE",
+                "NIX_SSL_CERT_FILE",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy",
+            )
+            if k in os.environ
+        }
+        env["HOME"] = tmp_home
+        if auth == "google":
+            cred_dir = Path(tmp_home) / ".gemini" / "antigravity-cli"
+            cred_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target = cred_dir / (
+                "antigravity-oauth-token-unified"
+                if token_mode == "unified"
+                else "antigravity-oauth-token"
+            )
+            target.write_bytes(token_bytes)
+            os.chmod(target, 0o600)
+            if token_mode == "unified":
+                marker = cred_dir / "antigravity-oauth-token-unified-session"
+                marker.touch(mode=0o600)
+        else:
+            env["GEMINI_API_KEY"] = api_key
+
+        proc = subprocess.Popen(
+            ["agy", "acp", "--disable-telemetry"],
+            cwd=tmp_home,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        timer = threading.Timer(timeout_seconds, proc.kill)
+        timer.start()
+        try:
+            _acp_rpc(proc, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            if auth == "gemini-api-key":
+                _acp_rpc(proc, 2, "authenticate", {"methodId": "gemini-api-key"})
+            session = _acp_rpc(proc, 3, "session/new", {"cwd": tmp_home, "mcpServers": []})
+            yield proc, session
+        finally:
+            timer.cancel()
+            _close_acp(proc)
+
+
+def models(auth="google", timeout_seconds=30):
+    """Discover Antigravity models and thought levels locally without provisioning a VM."""
+    token_mode, token_bytes, api_key = _load_acp_credentials(auth)
     with models_lock:
         if auth == "google":
             with lock:
                 if status()["state"] != "connected":
                     raise account.LoginRequired("Bitte Antigravity anmelden.")
-        with tempfile.TemporaryDirectory() as tmp_home:
-            os.chmod(tmp_home, 0o700)
-            env = {
-                k: os.environ[k]
-                for k in (
-                    "PATH",
-                    "SSL_CERT_FILE",
-                    "NIX_SSL_CERT_FILE",
-                    "HTTP_PROXY",
-                    "HTTPS_PROXY",
-                    "NO_PROXY",
-                    "http_proxy",
-                    "https_proxy",
-                    "no_proxy",
-                )
-                if k in os.environ
-            }
-            env["HOME"] = tmp_home
-            if auth == "google":
-                cred_dir = Path(tmp_home) / ".gemini" / "antigravity-cli"
-                cred_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                target = cred_dir / (
-                    "antigravity-oauth-token-unified"
-                    if token_mode == "unified"
-                    else "antigravity-oauth-token"
-                )
-                target.write_bytes(token_bytes)
-                os.chmod(target, 0o600)
-                if token_mode == "unified":
-                    marker = cred_dir / "antigravity-oauth-token-unified-session"
-                    marker.touch(mode=0o600)
-            else:
-                env["GEMINI_API_KEY"] = api_key
-
-            proc = subprocess.Popen(
-                ["agy", "acp", "--disable-telemetry"],
-                cwd=tmp_home,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            timer = threading.Timer(timeout_seconds, proc.kill)
-            timer.start()
-            try:
-                _acp_rpc(proc, 1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-                if auth == "gemini-api-key":
-                    _acp_rpc(proc, 2, "authenticate", {"methodId": "gemini-api-key"})
-                session = _acp_rpc(proc, 3, "session/new", {"cwd": tmp_home, "mcpServers": []})
-                session_id = session.get("sessionId")
-                config_options = session.get("configOptions") or []
-                current_model, choices = _parse_config_values(config_options, "model")
-                _, current_levels = _parse_config_values(config_options, "thought_level")
-                catalog = {choice: [] for choice in choices}
-                if current_model and current_model in catalog:
-                    catalog[current_model] = current_levels
-                req_id = 4
-                for choice in choices:
-                    if choice == current_model or not session_id:
-                        continue
-                    try:
-                        changed = _acp_rpc(
-                            proc,
-                            req_id,
-                            "session/set_config_option",
-                            {"sessionId": session_id, "configId": "model", "value": choice},
-                        )
-                        _, levels = _parse_config_values(
-                            changed.get("configOptions") or [], "thought_level"
-                        )
-                        catalog[choice] = levels
-                    except Exception:
-                        pass
-                    req_id += 1
-            finally:
-                timer.cancel()
-                _close_acp(proc)
+        with _local_acp(auth, token_mode, token_bytes, api_key, timeout_seconds) as (proc, session):
+            session_id = session.get("sessionId")
+            config_options = session.get("configOptions") or []
+            current_model, choices = _parse_config_values(config_options, "model")
+            _, current_levels = _parse_config_values(config_options, "thought_level")
+            catalog = {choice: [] for choice in choices}
+            if current_model and current_model in catalog:
+                catalog[current_model] = current_levels
+            req_id = 4
+            for choice in choices:
+                if choice == current_model or not session_id:
+                    continue
+                try:
+                    changed = _acp_rpc(
+                        proc,
+                        req_id,
+                        "session/set_config_option",
+                        {"sessionId": session_id, "configId": "model", "value": choice},
+                    )
+                    _, levels = _parse_config_values(
+                        changed.get("configOptions") or [], "thought_level"
+                    )
+                    catalog[choice] = levels
+                except Exception:
+                    pass
+                req_id += 1
 
         if auth == "google":
             with lock:
                 if status()["state"] != "connected":
                     raise account.LoginRequired("Bitte Antigravity anmelden.")
         return catalog
+
+
+def prompt(auth, instruction, timeout_seconds=45):
+    """Run a one-shot, tool-free Antigravity prompt locally on the controller."""
+    token_mode, token_bytes, api_key = _load_acp_credentials(auth)
+    chunks = []
+    with _local_acp(auth, token_mode, token_bytes, api_key, timeout_seconds) as (proc, session):
+        sid = session.get("sessionId")
+        if not sid:
+            raise RuntimeError("Antigravity ACP missing sessionId")
+        for opt in session.get("configOptions") or []:
+            if isinstance(opt, dict) and opt.get("id") in ("thought_level", "reasoning_effort"):
+                vals = [
+                    item.get("value")
+                    for item in opt.get("options") or []
+                    if isinstance(item, dict)
+                ]
+                target = next((v for v in ("none", "minimal", "low") if v in vals), None)
+                if target and target != opt.get("currentValue"):
+                    try:
+                        _acp_rpc(
+                            proc,
+                            4,
+                            "session/set_config_option",
+                            {"sessionId": sid, "configId": opt["id"], "value": target},
+                        )
+                    except RuntimeError:
+                        pass
+                break
+
+        def collect(params):
+            if params.get("sessionId") != sid:
+                return
+            update = params.get("update")
+            if isinstance(update, dict) and update.get("sessionUpdate") == "agent_message_chunk":
+                content = update.get("content")
+                if isinstance(content, dict) and isinstance(content.get("text"), str):
+                    chunks.append(content["text"])
+
+        result = _acp_rpc(
+            proc,
+            5,
+            "session/prompt",
+            {"sessionId": sid, "prompt": [{"type": "text", "text": instruction}]},
+            on_update=collect,
+        )
+        if result.get("stopReason") != "end_turn":
+            raise RuntimeError("Antigravity prompt did not complete")
+    text = "".join(chunks).strip()
+    if not text:
+        raise RuntimeError("Antigravity prompt returned empty output")
+    return text

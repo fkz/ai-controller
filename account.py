@@ -4,8 +4,10 @@ import contextlib
 from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
+import tempfile
 import threading
 import worker
 
@@ -348,3 +350,80 @@ def limits():
             if not cached():
                 return dict(state="disconnected")
         return parse_limits(result)
+
+
+def prompt(auth, instruction, timeout_seconds=45):
+    """Run a one-shot, tool-free Codex prompt locally on the controller."""
+    if auth not in ("chatgpt", "api-key"):
+        raise ValueError("Invalid Codex auth")
+    api_key = None
+    if auth == "chatgpt":
+        auth_payload = access()
+    else:
+        api_key = worker.secret("openai")
+        auth_payload = json.dumps({"OPENAI_API_KEY": api_key})
+    with tempfile.TemporaryDirectory() as tmp:
+        os.chmod(tmp, 0o700)
+        tmp_path = Path(tmp)
+        codex_home = tmp_path / "home"
+        work_dir = tmp_path / "work"
+        out_file = tmp_path / "out.txt"
+        codex_home.mkdir(mode=0o700)
+        work_dir.mkdir(mode=0o700)
+        auth_file = codex_home / "auth.json"
+        auth_file.write_text(auth_payload, encoding="utf-8")
+        os.chmod(auth_file, 0o600)
+        env = {
+            k: os.environ[k]
+            for k in (
+                "PATH",
+                "SSL_CERT_FILE",
+                "NIX_SSL_CERT_FILE",
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy",
+            )
+            if k in os.environ
+        }
+        env["HOME"] = str(codex_home)
+        env["CODEX_HOME"] = str(codex_home)
+        if api_key is not None:
+            env["CODEX_API_KEY"] = api_key
+        proc = subprocess.run(
+            [
+                "codex",
+                "exec",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--sandbox",
+                "read-only",
+                "-C",
+                str(work_dir),
+                "-c",
+                'cli_auth_credentials_store="file"',
+                "-c",
+                'model_reasoning_effort="low"',
+                "-o",
+                str(out_file),
+                "-",
+            ],
+            input=instruction,
+            env=env,
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+        )
+        text = out_file.read_text(encoding="utf-8").strip() if out_file.is_file() else ""
+        if proc.returncode != 0 and not text:
+            raise RuntimeError(f"Codex prompt failed ({proc.returncode})")
+        if not text:
+            text = (proc.stdout or "").strip()
+        if not text:
+            raise RuntimeError("Codex prompt returned empty output")
+        return text

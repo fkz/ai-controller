@@ -193,3 +193,131 @@ test('overview header houses icon actions and toggles collapsible search panel',
   assert.equal($('searchPanel').hidden,true)
   assert.equal($('toggleSearch').classList.contains('filtered'),true)
 })
+
+test('regenerate title icon sits next to editChat, calls /title and updates chat name',async()=>{
+  const html=require('node:fs').readFileSync(__dirname+'/ui/index.html','utf8')
+  const editIdx=html.indexOf('id="editChat"')
+  const regenIdx=html.indexOf('id="regenTitle"')
+  assert.ok(editIdx>0&&regenIdx>editIdx,'regenTitle should sit right next to editChat')
+  assert.ok(html.slice(regenIdx,regenIdx+240).includes('<svg'))
+
+  // renderChatActions inserts chatActions after regenTitle when present.
+  const header={}
+  const bar={append(node){node.parentNode=this}}
+  const buttons={parentNode:bar}
+  const control=()=>({setAttribute(){},querySelector(){return {}}})
+  let afterTarget=null
+  const nodes={replyStatus:bar,chatActions:buttons,saveLater:control(),archiveChat:control(),
+    archiveArrow:control(),
+    editChat:{after(node){afterTarget='editChat';node.parentNode=header}},
+    regenTitle:{after(node){afterTarget='regenTitle';node.parentNode=header}}}
+  const renderActions=vm.runInNewContext(
+    source.slice(source.indexOf('function isUnread'),source.indexOf('function chatRow'))+
+    source.slice(source.indexOf('function renderChatActions'),source.indexOf('function render(){'))+
+    'renderChatActions',{$:id=>nodes[id]})
+  renderActions({completedAt:1,readThrough:1},false)
+  assert.equal(afterTarget,'regenTitle')
+
+  // Clicking regenTitle sends POST /p1/title, guards duplicate clicks, and updates name.
+  const fields={}
+  const $=id=>fields[id]??={
+    options:[],replaceChildren(){},select(){},
+    showModal(){this.open=true},close(){this.open=false}
+  }
+  const projects=[{id:'p1',auth:'chatgpt',chats:[{id:'c2',name:'Alter Titel'}]}]
+  let resolveReq, reqCalls=[], renders=0, alerts=[]
+  const block=source.slice(source.indexOf('let chatProject'),source.indexOf('function select('))
+  const context=vm.createContext({
+    $,Option:function(t,v){return {text:t,value:v}},
+    projects,current:'p1',chatId:()=>'c2',selectedChat:()=>projects[0].chats[0],
+    config:{url:'https://srv'},
+    request:(path,body)=>{
+      reqCalls.push({path,body})
+      return new Promise(r=>{resolveReq=r})
+    },
+    select(){},render(){renders++},alert(msg){alerts.push(msg)}
+  })
+  vm.runInContext(block,context)
+
+  const firstClick=$('regenTitle').onclick()
+  // Second click while in-flight is ignored.
+  await $('regenTitle').onclick()
+  assert.equal(reqCalls.length,1)
+  assert.equal(reqCalls[0].path,'/p1/title')
+  assert.equal(reqCalls[0].body.chatId,'c2')
+  assert.equal(renders,1)
+
+  resolveReq({id:'c2',name:'Neuer generierter Titel'})
+  await firstClick
+  assert.equal(projects[0].chats[0].name,'Neuer generierter Titel')
+  assert.equal(renders,2)
+  assert.deepEqual(alerts,[])
+})
+
+test('message search matches chat bodies, renders highlighted snippets and handles debounce',async()=>{
+  const el=(tag,text,cls='')=>({
+    tag,text,cls,dataset:{},children:[],attrs:{},
+    append(...items){this.children.push(...items)},
+    setAttribute(k,v){this.attrs[k]=v}
+  })
+  const searchInput={value:''}
+  const calls=[]
+  let renders=0
+  const timers=[]
+  const context=vm.createContext({
+    $:id=>id==='chatSearch'?searchInput:{},
+    current:'p1',chatId:()=>'main',byStatus:false,el,select(){},
+    stamp(node,time){node.append(el('time','t:'+time))},
+    config:{url:'https://srv'},
+    renderTree(){renders++},
+    setTimeout(fn){const id=timers.length+1;timers.push({id,fn,cleared:false});return id},
+    clearTimeout(id){const t=timers.find(x=>x.id===id);if(t)t.cleared=true},
+    request:async path=>{
+      calls.push(path)
+      return {
+        query:'postgresql',
+        matches:[{projectId:'p1',chatId:'c2',count:3,snippet:'…über PostgreSQL-Backups…',role:'agent',time:100}]
+      }
+    }
+  })
+  const slice=source.slice(source.indexOf('function chatButton'),source.indexOf('function renderTree'))
+  vm.runInContext(slice,context)
+
+  // visibleProjects includes message matches even when title doesn't match, still filtering archived.
+  const projects=[
+    {id:'p1',name:'Backend',chats:[{id:'main',name:'Hauptchat'},{id:'c2',name:'Wartung'},{id:'c3',name:'Alt',archived:true}]}
+  ]
+  const matches=new Map([['p1/c2',{snippet:'…PostgreSQL…',count:3}],['p1/c3',{snippet:'…PostgreSQL…',count:1}]])
+  const withoutArchived=context.visibleProjects(projects,'postgresql',false,matches)
+  assert.deepEqual(withoutArchived[0].chats.map(c=>c.id),['c2'])
+  const withArchived=context.visibleProjects(projects,'postgresql',true,matches)
+  assert.deepEqual(withArchived[0].chats.map(c=>c.id),['c2','c3'])
+
+  // chatButton renders count badge and <mark> highlight for matched snippet.
+  const btn=context.chatButton(
+    {p:projects[0],c:projects[0].chats[1],rank:3,label:''},
+    {count:3,snippet:'…über PostgreSQL-Backups…'},
+    'postgresql'
+  )
+  const snippetNode=btn.children.find(ch=>ch.cls==='search-snippet')
+  assert.ok(snippetNode)
+  assert.equal(snippetNode.children[0].cls,'search-count')
+  assert.equal(snippetNode.children[0].text,'3×')
+  const mark=snippetNode.children.find(ch=>ch&&ch.tag==='mark')
+  assert.ok(mark)
+  assert.equal(mark.text,'PostgreSQL')
+
+  // scheduleMessageSearch debounces, queries /search?q=..., and populates matches.
+  searchInput.value='PostgreSQL'
+  context.scheduleMessageSearch()
+  assert.equal(calls.length,0)
+  assert.equal(timers.length,1)
+  await timers[0].fn()
+  assert.deepEqual(calls,['/search?q=PostgreSQL'])
+  assert.ok(renders>=2)
+
+  // Clearing input resets message search results.
+  searchInput.value=''
+  context.scheduleMessageSearch()
+  assert.equal(calls.length,1)
+})
