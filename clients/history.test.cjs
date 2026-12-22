@@ -38,3 +38,12 @@ test('tool updates and completed turn',()=>{
   assert.equal(steps.children[2].children[1].children[1].text,'hallo')
   assert.equal(nodes[2].text,'Fertig')
 })
+
+test('permission decisions distinguish grants from rejection across versions',()=>{
+  const rows=[{permission:'selected'},{permissionGranted:'task'},
+    {permissionGranted:'allow_always'},{permission:'cancelled'}]
+    .map((event,seq)=>({event,seq,time:100+seq}))
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.deepEqual(Array.from(nodes,n=>n.text),['Einmalige Freigabe erteilt',
+    'Für diesen Auftrag freigegeben','Dauerfreigabe an Antigravity gesendet','Berechtigungsanfrage abgelehnt'])
+})

@@ -556,9 +556,12 @@ function historyNodes(data,feed){
       calls.set(e.toolCallId,call)
       tools.push(call)
       nodes.push(node)
-    }else if(e.permission){
+    }else if(e.permissionGranted||e.permission){
       flush()
-      nodes.push(el('div',e.permission==='selected'?'Einmalige Freigabe erteilt':'Berechtigungsanfrage abgelehnt','tool'))
+      const scope=e.permissionGranted||(e.permission==='selected'?'allow_once':'cancelled')
+      const label={allow_once:'Einmalige Freigabe erteilt',task:'Für diesen Auftrag freigegeben',
+        allow_always:'Dauerfreigabe an Antigravity gesendet',cancelled:'Berechtigungsanfrage abgelehnt'}
+      nodes.push(el('div',label[scope]||'Freigabe gesendet','tool'))
     }else if(e.stopReason){
       flush()
       if(e.stopReason!=='end_turn')nodes.push(el('div',e.stopReason,'tool'))

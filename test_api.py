@@ -243,10 +243,12 @@ class Lifecycle(unittest.TestCase):
         params = dict(sessionId="test", toolCall=dict(title="Shell", rawInput={"command": "pwd"}),
                       options=[dict(kind="allow_once", optionId="once"),
                                dict(kind="allow_always", optionId="always")])
-        for approve in (True, False):
+        for approve in ("once", "always", "task", None):
             proc = adapter("test", "done")
             rows = list(map(json.loads, proc.stdout))
             rows.insert(4, dict(id=45, method="session/request_permission", params=params))
+            if approve == "task":
+                rows.insert(5, dict(rows[4], id=46))
             proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
             with patch.object(api, "start"), patch.object(agy_login, "access", return_value="token"), \
                     patch.object(worker, "connect", return_value=proc), ThreadPoolExecutor() as pool:
@@ -260,14 +262,23 @@ class Lifecycle(unittest.TestCase):
                 reply = dict(chatId="main", id=q["id"], action="accept")
                 self.assertTrue(q["permission"])
                 self.assertIn("pwd", q["fields"]["permission"]["title"])
-                self.call(path + "/answer", dict(reply, content={"permission": "always"}), 400)
+                self.call(path + "/answer", dict(reply, content={"permission": "unknown"}), 400)
                 if approve:
-                    self.call(path + "/answer", dict(reply, content={"permission": "once"}))
+                    choice = q["fields"]["permission"]["oneOf"][-1]["const"] if approve == "task" else approve
+                    self.call(path + "/answer", dict(reply, content={"permission": choice}))
                 else:
                     self.call(path + "/answer", dict(reply, action="cancel"))
                 future.result()
             response = json.loads(proc.stdin.getvalue().splitlines()[-1])
-            expected = dict(outcome="selected", optionId="once") if approve else dict(outcome="cancelled")
+            option = "once" if approve == "task" else approve
+            expected = dict(outcome="selected", optionId=option) if approve else dict(outcome="cancelled")
+            events = [row["event"] for row in self.call(path + "/history")]
+            decision = [e for e in events if "permission" in e or "permissionGranted" in e][-1]
+            if approve:
+                self.assertNotIn("permission", decision)
+                self.assertEqual(decision["permissionGranted"], "task" if approve == "task" else "allow_" + approve)
+            else:
+                self.assertEqual(decision, {"permission": "cancelled"})
             self.assertEqual(response["result"]["outcome"], expected)
 
     def test_questions(self):

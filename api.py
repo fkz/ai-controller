@@ -303,29 +303,48 @@ def ask(pid, cid, params):
     return wait_for_answer(pid, cid, form, seconds)
 
 
-def request_permission(pid, cid, params):
+def request_permission(pid, cid, params, grants):
     tool = params.get("toolCall") or {}
     options = params.get("options", [])
     ids = [o.get("optionId") for o in options]
-    cancel = {"outcome": "cancelled"}
+    cancel = {"outcome": "cancelled"}, "cancelled"
     if not tool or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
         return cancel
-    once = [o for o in options if o.get("kind") == "allow_once"]
-    if not once:
+    choices = {o["optionId"]: o for o in options if o.get("kind") in ("allow_once", "allow_always")}
+    if not choices:
         return cancel
+    once = [i for i, o in choices.items() if o["kind"] == "allow_once"]
+    raw = tool.get("rawInput")
+    repeat = None
+    if len(once) == 1 and isinstance(raw, dict) and (raw.get("CommandLine") or raw.get("command")):
+        # Match every input, including working directory, not just a command prefix.
+        signature = json.dumps([params["sessionId"], {k: v for k, v in tool.items()
+                                if k != "toolCallId"}, once[0]], sort_keys=True)
+        if signature in grants:
+            return dict(outcome="selected", optionId=once[0]), "task"
+        repeat = uuid.uuid4().hex
+    labels = {"allow_once": "Einmal erlauben", "allow_always": "Dauerhaft erlauben (Antigravity)"}
+    buttons = [{"const": i, "title": labels[o["kind"]], "description": o.get("name")}
+               for i, o in choices.items()]
+    if repeat:
+        buttons.append({"const": repeat, "title": "Identischen Befehl für diesen Auftrag erlauben",
+                        "description": "Bis zur nächsten Nachricht, nur bei gleichen Eingaben."})
     details = [tool.get("title") or "Werkzeugaufruf"]
     for key in ("rawInput", "locations", "content"):
         if tool.get(key):
             details.append(json.dumps(tool[key], ensure_ascii=False, indent=2))
     field = dict(type="string", title="\n".join(details),
-                 oneOf=[{"const": o["optionId"], "title": "Einmal erlauben",
-                         "description": o.get("name")} for o in once],
+                 oneOf=buttons,
                  _meta={"codex": {"isSecret": False}})
     form = dict(id=uuid.uuid4().hex, chatId=cid, permission=True, fields={"permission": field})
     reply = wait_for_answer(pid, cid, form, 1500)
     if reply["action"] != "accept":
         return cancel
-    return dict(outcome="selected", optionId=reply["content"]["permission"])
+    selected = reply["content"]["permission"]
+    if selected == repeat:
+        grants.add(signature)
+        return dict(outcome="selected", optionId=once[0]), "task"
+    return dict(outcome="selected", optionId=selected), choices[selected]["kind"]
 
 
 def wait_for_answer(pid, cid, form, seconds):
@@ -438,6 +457,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     incoming = queue.SimpleQueue()
     completed = set()
     followups = []
+    grants = set()
 
     def receive():
         try:
@@ -476,14 +496,16 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                                 followups.append("Meine Antworten auf die Rückfragen: " +
                                                  json.dumps(rows, ensure_ascii=False))
                     elif msg["method"] == "session/request_permission":
-                        outcome = {"outcome": "cancelled"}
+                        outcome, scope = {"outcome": "cancelled"}, "cancelled"
                         params = msg.get("params", {})
                         if (forms and auth in ("google", "gemini-api-key")
                                 and method == "session/prompt"
                                 and params.get("sessionId") == thread["session"]):
-                            outcome = request_permission(p["id"], chat_id, params)
+                            outcome, scope = request_permission(p["id"], chat_id, params, grants)
                             progress = time.monotonic()
-                        record({"permission": outcome["outcome"]})
+                        # Older clients label any truthy "permission" as rejected.
+                        record({"permission": "cancelled"} if scope == "cancelled"
+                               else {"permissionGranted": scope})
                         send(dict(id=msg["id"], result={"outcome": outcome}))
                     else:
                         send(
