@@ -7,12 +7,12 @@ const html=fs.readFileSync(__dirname+'/ui/index.html','utf8')
 const css=fs.readFileSync(__dirname+'/ui/style.css','utf8')
 const source=fs.readFileSync(__dirname+'/ui/app.js','utf8')
 
-function setup({suggestion='',busy=false,running=false,status='running',images=[]}={}){
+function setup({suggestion='',busy=false,running=false,status='running',images=[],innerWidth=1024,recording=false}={}){
   const nodes={}
   const makeNode=id=>{
     const classes=new Set()
     return {
-      id,hidden:id==='turnActions'?!running:id==='acceptSuggestion'||id==='send',
+      id,hidden:id==='turnActions'?!running:id==='speechBar'?!recording:id==='acceptSuggestion'||id==='send',
       value:'',placeholder:'Aufgabe eingeben …',rows:2,clientWidth:300,title:'',
       focused:false,selection:null,
       classList:{
@@ -24,6 +24,8 @@ function setup({suggestion='',busy=false,running=false,status='running',images=[
     }
   }
   const $=id=>nodes[id]??=makeNode(id)
+  let submits=0
+  $('composer').requestSubmit=()=>{submits++}
   const state={
     current:'p1',
     chat:{id:'main',suggestion,progress:running?{controllable:true}:busy?{step:'working'}:null},
@@ -32,7 +34,7 @@ function setup({suggestion='',busy=false,running=false,status='running',images=[
   }
   const drafts=new Map()
   const context=vm.createContext({
-    $,drafts,actions:new Map(),
+    $,drafts,actions:new Map(),innerWidth,
     get current(){return state.current},
     draftKey:()=>state.current+'/'+state.chat.id,
     project:()=>state.proj,
@@ -43,9 +45,13 @@ function setup({suggestion='',busy=false,running=false,status='running',images=[
     source.indexOf("const DEFAULT_PLACEHOLDER='Aufgabe eingeben …'"),
     source.indexOf('function renderChatActions')
   )
-  vm.runInContext(block,context)
+  const keydown=source.slice(
+    source.indexOf("$('prompt').onkeydown="),
+    source.indexOf("if(window.desktop)$('address')")
+  )
+  vm.runInContext(block+'\n'+keydown,context)
   context.updateTurnActions()
-  return {$,context,drafts,state}
+  return {$,context,drafts,state,getSubmits:()=>submits}
 }
 
 test('composer markup places acceptSuggestion button before hidden send button and hides it while recording',()=>{
@@ -121,4 +127,45 @@ test('attached images, busy chats and active turns suppress the suggestion',()=>
   assert.equal(running.$('send').hidden,true)
   assert.equal(running.$('interrupt').hidden,false)
   assert.equal(running.$('prompt').placeholder,'Aufgabe eingeben …')
+})
+
+test('pressing Enter on empty input adopts suggestion first, then submits on desktop',()=>{
+  const text='Ja, bitte führe jetzt die Tests aus.'
+  const press=(node,opts={})=>{
+    let prevented=false
+    node.onkeydown({key:'Enter',shiftKey:false,isComposing:false,...opts,preventDefault(){prevented=true}})
+    return prevented
+  }
+
+  // Desktop: first Enter adopts suggestion without submitting, second Enter submits.
+  const desktop=setup({suggestion:text,innerWidth:1024})
+  assert.equal(press(desktop.$('prompt')),true)
+  assert.equal(desktop.$('prompt').value,text)
+  assert.equal(desktop.drafts.get('p1/main'),text)
+  assert.equal(desktop.$('acceptSuggestion').hidden,true)
+  assert.equal(desktop.$('send').hidden,false)
+  assert.equal(desktop.getSubmits(),0)
+
+  assert.equal(press(desktop.$('prompt')),true)
+  assert.equal(desktop.getSubmits(),1)
+
+  // Mobile/narrow width: Enter on empty input also adopts suggestion; second Enter leaves newline alone.
+  const mobile=setup({suggestion:text,innerWidth:390})
+  assert.equal(press(mobile.$('prompt')),true)
+  assert.equal(mobile.$('prompt').value,text)
+  assert.equal(mobile.getSubmits(),0)
+  assert.equal(press(mobile.$('prompt')),false)
+  assert.equal(mobile.getSubmits(),0)
+
+  // Shift+Enter and IME composition do not adopt.
+  const mod=setup({suggestion:text,innerWidth:1024})
+  assert.equal(press(mod.$('prompt'),{shiftKey:true}),false)
+  assert.equal(press(mod.$('prompt'),{isComposing:true}),false)
+  assert.equal(mod.$('prompt').value,'')
+
+  // Recording: Enter does not adopt suggestion; on desktop it submits to finish speech.
+  const rec=setup({suggestion:text,innerWidth:1024,recording:true})
+  assert.equal(press(rec.$('prompt')),true)
+  assert.equal(rec.$('prompt').value,'')
+  assert.equal(rec.getSubmits(),1)
 })

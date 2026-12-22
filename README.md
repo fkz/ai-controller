@@ -85,7 +85,7 @@ Controller und Client müssen die Funktion unterstützen. Der Client setzt beim 
 
 ### Vorschläge für die nächste Nachricht
 
-Nach dem Abschluss eines Turns leitet der Controller in einer separaten, werkzeuglosen Sitzung optional einen kurzen Vorschlag für die nächste Nachricht ab (sofern sich aus der Antwort ein konkreter nächster Schritt ergibt) und liefert ihn in `GET /projects` unter `chats[].suggestion` aus. Ist das Eingabefeld im Chat leer, erscheint der Vorschlag ausgegraut im Textfeld, und anstelle des Senden-Buttons wird ein Übernehmen-Button (`↵`) angezeigt. Ein Klick übernimmt den Text zur weiteren Bearbeitung ins Eingabefeld und wechselt den Button in den Senden-Button (`↑`).
+Nach dem Abschluss eines Turns leitet der Controller in einer separaten, werkzeuglosen Sitzung optional einen kurzen Vorschlag für die nächste Nachricht ab (sofern sich aus der Antwort ein konkreter nächster Schritt ergibt) und liefert ihn in `GET /projects` unter `chats[].suggestion` aus. Ist das Eingabefeld im Chat leer, erscheint der Vorschlag ausgegraut im Textfeld, und anstelle des Senden-Buttons wird ein Übernehmen-Button (`↵`) angezeigt. Ein Klick (oder `Enter` im leeren Feld) übernimmt den Text zur weiteren Bearbeitung ins Eingabefeld und wechselt den Button in den Senden-Button (`↑`).
 
 ### Agent pro Chat und Google-Anmeldung
 

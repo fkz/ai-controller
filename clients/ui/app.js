@@ -696,7 +696,7 @@ function updateTurnActions(){
   const accept=$('acceptSuggestion')
   if(accept){
     accept.hidden=!showSuggestion
-    accept.title=suggestion?'Vorschlag übernehmen: '+suggestion:'Vorschlag übernehmen'
+    accept.title=suggestion?'Vorschlag übernehmen (Enter): '+suggestion:'Vorschlag übernehmen (Enter)'
   }
   $('send').hidden=running||!hasInput
 }
@@ -2939,7 +2939,13 @@ $('composer').onsubmit=async e=>{
   }
 }
 $('prompt').onkeydown=e=>{
-  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&innerWidth>740){e.preventDefault();$('composer').requestSubmit()}
+  if(e.key!=='Enter'||e.shiftKey||e.isComposing)return
+  if($('speechBar').hidden&&!$('acceptSuggestion').hidden&&!$('prompt').value){
+    e.preventDefault()
+    acceptSuggestion()
+    return
+  }
+  if(innerWidth>740){e.preventDefault();$('composer').requestSubmit()}
 }
 if(window.desktop)$('address').value='http://127.0.0.1:8765'
 async function restore(){
