@@ -10,7 +10,7 @@ case "${1:-}" in
 esac
 umask 077
 mkdir -p dist
-version=$(git rev-list --first-parent --count HEAD)
+version=$(git rev-list --count HEAD)
 if [[ $(git rev-parse --is-shallow-repository) == true && ${1:-} != --check ]]; then
   echo "Full Git history required for versionCode" >&2
   exit 1

@@ -46,7 +46,7 @@ In einer NixOS-Flake mit dem Input `ai-controller` kann das Paket über `environ
 
 ### Android-Updates und Signatur
 
-Unter **Einstellungen → Versionen** (Android **Versionen & Updates**) zeigen beide Apps die App-Version und nach erfolgreicher Verbindung die Serverversion. Die gemeinsame Versionsnummer steht in `VERSION` und wird manuell erhöht. Android zeigt zusätzlich den beim Build berechneten `versionCode` aus `git rev-list --first-parent --count HEAD`. Ein erneuter Build desselben Commits behält die Nummer. Ein Merge zählt als ein Schritt.
+Unter **Einstellungen → Versionen** (Android **Versionen & Updates**) zeigen beide Apps die App-Version und nach erfolgreicher Verbindung die Serverversion. Die gemeinsame Versionsnummer steht in `VERSION` und wird manuell erhöht. Android zeigt zusätzlich den beim Build berechneten `versionCode` aus `git rev-list --count HEAD`. Ein erneuter Build desselben Commits behält die Nummer. Da alle erreichbaren Commits gezählt werden, steigt die Nummer auch nach Merges unabhängig von der Eltern-Reihenfolge streng monoton.
 
 Ab 0.1.4 prüft Android beim App-Start und unter **Nach Updates suchen** die [öffentliche Versionsdatei](https://github.com/fkz/ai-controller/releases/latest/download/android.json). Dabei erhält GitHub die IP-Adresse, aber keine Controller-Zugangsdaten. Bei höherem Build erscheint ein Hinweis. **Jetzt aktualisieren** lädt die APK, prüft SHA-256, Paketnamen, Build und Signatur und öffnet den Android-Installer. Beim ersten Mal ggf. Installationen aus dieser Quelle erlauben und anschließend die Installation bestätigen. Für ältere Apps einmal die [aktuelle APK](https://github.com/fkz/ai-controller/releases/latest/download/ai-controller.apk) manuell installieren. Ein GitHub-Konto ist nicht erforderlich.
 
@@ -54,7 +54,7 @@ Der signierte Workflow veröffentlicht pro neuem Build von `main` ein öffentlic
 
 Ab Version 0.1.2 verwenden die APKs von `main` und die signierten lokalen Builds dasselbe Zertifikat. Frühere GitHub-Builds verwendeten jeweils einen flüchtigen Schlüssel. Für den Umstieg von einer solchen Installation muss die App einmalig deinstalliert werden. Projekte und Chats bleiben auf dem Controller. Die Serveradresse und den Controller-Token für die erneute Verbindung bereithalten.
 
-GitHub Actions liest `ANDROID_KEYSTORE_BASE64` und `ANDROID_KEYSTORE_PASSWORD` aus der auf `main` eingeschränkten Umgebung `android-signing`. Vor dem Upload prüft das Buildskript die APK-Signatur und den SHA-256-Fingerabdruck des Zertifikats. Bei fehlendem oder falschem Schlüssel bricht der Build ab. Der Android-Versionscode steigt mit der Anzahl der First-Parent-Commits auf `main`. Dafür ist ein vollständiger Checkout erforderlich.
+GitHub Actions liest `ANDROID_KEYSTORE_BASE64` und `ANDROID_KEYSTORE_PASSWORD` aus der auf `main` eingeschränkten Umgebung `android-signing`. Vor dem Upload prüft das Buildskript die APK-Signatur und den SHA-256-Fingerabdruck des Zertifikats. Bei fehlendem oder falschem Schlüssel bricht der Build ab. Der Android-Versionscode steigt mit der Gesamtzahl der erreichbaren Commits auf `main`. Dafür ist ein vollständiger Checkout erforderlich.
 
 ### Android lokal bauen
 

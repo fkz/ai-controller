@@ -71,7 +71,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          code=$(git rev-list --first-parent --count HEAD)
+          code=$(git rev-list --count HEAD)
           tag="android-$code"
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
             echo "Skipping superseded build"
