@@ -1,6 +1,6 @@
 'use strict'
 const $ = id => document.getElementById(id)
-const pending = new Map(), actions = new Map(), drafts = new Map()
+const pending = new Map(), actions = new Map(), drafts = new Map(), restored = new Map()
 const choices=new Map(),modeChoices=new Map()
 $('permissionMode').onchange=()=>{
   modeChoices.set(draftKey(),$('permissionMode').value)
@@ -720,8 +720,17 @@ function historyNodes(data,feed){
 
 function show(data,p) {
   const started=performance.now()
-  const task=actions.get(draftKey())
-  const signature=JSON.stringify([draftKey(),files,usage,data,task?.requestId])
+  const key=draftKey(), task=actions.get(key)
+  if(!files&&!usage&&Array.isArray(data)){
+    if(task?.requestId&&data.some(row=>row.event.requestId===task.requestId))task.accepted=true
+    const entry=restored.get(key)
+    if(entry&&data.some(row=>row.event.requestId===entry.requestId)){
+      restored.delete(key)
+      if(drafts.get(key)===entry.text)drafts.delete(key)
+      if($('prompt').value===entry.text){$('prompt').value='';updateTurnActions()}
+    }
+  }
+  const signature=JSON.stringify([key,files,usage,data,task?.requestId])
   if(signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
@@ -990,6 +999,7 @@ async function connect(credentials){
     $('connection').close()
     current=null
     drafts.clear()
+    restored.clear()
     expanded.clear()
     $('chatSearch').value=''
     $('showArchived').checked=false
@@ -1027,6 +1037,7 @@ async function action(method,body={}){
     body.supportsQuestions=true
     body.chatId=chatId()
     drafts.delete(key)
+    restored.delete(key)
     body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
     Object.assign(task,body)
     $('prompt').value=''
@@ -1045,11 +1056,14 @@ async function action(method,body={}){
     if(body.prompt){choices.delete(key);modeChoices.delete(key)}
   }
   catch(e){
-    if(key!==draftKey()&&body.prompt&&!drafts.get(key))drafts.set(key,body.prompt)
-    if(key===draftKey()){
-      error=e.message.replace(/^Error invoking remote method .*?Error: /,'')
-      if(body.prompt&&!$('prompt').value)$('prompt').value=body.prompt
+    const message=e.message.replace(/^Error invoking remote method .*?Error: /,'')
+    if(body.prompt&&!task.accepted){
+      let saved=false
+      if(key!==draftKey()&&!drafts.get(key)){drafts.set(key,body.prompt);saved=true}
+      if(key===draftKey()&&!$('prompt').value){$('prompt').value=body.prompt;saved=true}
+      if(saved)restored.set(key,{requestId:body.requestId,text:body.prompt})
     }
+    if(key===draftKey())error=message
   }finally{actions.delete(actionKey);render();refresh()}
 }
 $('toggle').onclick=()=>action(project().status==='off'?'start':'stop')
