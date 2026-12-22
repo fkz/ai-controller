@@ -195,7 +195,7 @@ def create(p):
             **boot,
             ssh_keys=[registered_key()],
             server_type=spec.get("serverType", os.getenv("SERVER_TYPE", "cx23")),
-            location=spec.get("location", os.getenv("LOCATION", "fsn1")),
+            location=spec.get("location", os.getenv("LOCATION", "hel1")),
             labels={"ai-project": p["id"], "ai-instance": p["instance"]},
         ),
     )["server"]

@@ -89,7 +89,7 @@ in {
           name = lib.mkOption { type = str; default = name; };
           newChat = lib.mkOption { type = enum [ "worktree" "empty" ]; default = "worktree"; };
           serverType = lib.mkOption { type = str; default = "cx23"; };
-          location = lib.mkOption { type = str; default = "fsn1"; };
+          location = lib.mkOption { type = str; default = "hel1"; };
           packages = lib.mkOption {
             type = listOf (strMatching "[a-z0-9][a-z0-9+.-]*");
             default = [];

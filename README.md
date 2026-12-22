@@ -177,7 +177,7 @@ api "/$id/stop" -X POST
 
 Die Beispiele benötigen Bash, curl und jq. Mit `POST /projects/{id}/start` lässt sich die VM auch separat starten. Der Chat-Aufruf wartet auf das Ende des Turns und liefert den Abschlussgrund. Die Antwort steht als ACP-Events in `history`, auch während der Generierung. Dateipfade für Downloads URL-kodieren. Ein zweiter Auftrag im selben Chat und konkurrierende VM-Aktionen liefern HTTP 409.
 
-**Kosten** laufen bis zum erfolgreichen Stop weiter. Ein Client-Abbruch stoppt die VM nicht. Standardmäßig wird Ubuntu 24.04 auf cx23 in fsn1 mit öffentlicher IPv4 angefordert. `SERVER_TYPE` und `LOCATION` überschreiben diese Werte. Der erste Start installiert npm, Node 22 und codex-acp 2.16.1 über cloud-init. Bei einem Fehler den Status mit GET /projects und die VM in der Cloud Console prüfen. Ein erneuter Start versucht die bereits angeforderte VM zu finden. Ein Stop im Zustand `starting` verwirft den unvollständigen Start und behält die vorherige Sicherung. Bei einem Fehler in `deleting` den Stop erneut anfordern.
+**Kosten** laufen bis zum erfolgreichen Stop weiter. Ein Client-Abbruch stoppt die VM nicht. Standardmäßig wird Ubuntu 24.04 auf cx23 in hel1 mit öffentlicher IPv4 angefordert. `SERVER_TYPE` und `LOCATION` überschreiben diese Werte. Der erste Start installiert npm, Node 22 und codex-acp 2.16.1 über cloud-init. Bei einem Fehler den Status mit GET /projects und die VM in der Cloud Console prüfen. Ein erneuter Start versucht die bereits angeforderte VM zu finden. Ein Stop im Zustand `starting` verwirft den unvollständigen Start und behält die vorherige Sicherung. Bei einem Fehler in `deleting` den Stop erneut anfordern.
 
 ## Arbeitsverzeichnisse
 
@@ -250,7 +250,7 @@ services.ai-controller.projects = {
       branch = "main";
     };
     serverType = "cx23";
-    location = "fsn1";
+    location = "hel1";
     packages = [ "ripgrep" "jq" ];
   };
 };
@@ -276,7 +276,7 @@ services.ai-controller = {
   };
   projects.werkstatt = {
     serverType = "cx23";
-    location = "fsn1";
+    location = "hel1";
     vm.configuration = { pkgs, ... }: {
       environment.systemPackages = [ pkgs.nodejs ];
     };

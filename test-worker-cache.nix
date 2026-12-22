@@ -26,6 +26,7 @@ let
   manifest = builtins.fromJSON (builtins.unsafeDiscardStringContext aiWorkerManifest.text);
   inputs = builtins.attrNames (builtins.getContext aiWorkerManifest.text);
 in
+assert manifest.one.location == "hel1";
 assert manifest.one.image == manifest.two.image;
 assert manifest.one.image == toString artifacts.base;
 assert manifest.one.installer == toString artifacts.installer;

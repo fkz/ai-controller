@@ -58,6 +58,7 @@ class IPv4Worker(unittest.TestCase):
         self.assertEqual(self.cloud.call_args_list[1].args[2]["rules"], fw["rules"])
         payload = self.cloud.call_args.args[2]
         self.assertNotIn("networks", payload)
+        self.assertEqual(payload["location"], "fsn1")
         self.assertEqual(payload["firewalls"], [dict(firewall=17)])
         self.assertEqual(payload["public_net"], dict(enable_ipv4=True, enable_ipv6=False))
         self.assertIn("abc", payload["user_data"])
