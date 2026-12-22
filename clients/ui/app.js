@@ -1,7 +1,11 @@
 'use strict'
 const $ = id => document.getElementById(id)
 const pending = new Map(), actions = new Map(), drafts = new Map()
-const choices=new Map()
+const choices=new Map(),modeChoices=new Map()
+$('permissionMode').onchange=()=>{
+  modeChoices.set(draftKey(),$('permissionMode').value)
+  render()
+}
 let models=[], catalog={}
 const steps={
   sending:'Nachricht wird gesendet',auth:'Anmeldung wird geprüft',restore:'Sicherung wird geladen',
@@ -456,6 +460,15 @@ function render(){
   $('hint').textContent=busy?(task?.label||(progress?'':'Auftrag läuft …')):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
     'Automatischer Stopp nach '+(p.idle_minutes||30)+' Min. ohne Aktivität.'
+  const mode=$('permissionMode')
+  mode.hidden=auth!=='google'&&auth!=='gemini-api-key'
+  mode.disabled=busy
+  if(!mode.hidden){
+    mode.value=modeChoices.get(draftKey())||chat?.permissionMode||'auto'
+    const applied=chat?.activeMode
+    mode.options[0].text=mode.value==='auto'&&chat?.permissionMode==='auto'&&applied&&applied!=='auto'
+      ?'Auto → '+(applied==='accept-edits'?'Änderungen erlauben':'Nachfragen'):'Auto'
+  }
   if(!busy && auth==='chatgpt' && account.state!=='connected'){
     $('hint').textContent='Vor dem ersten Auftrag ChatGPT anmelden. Die Nachricht bleibt als Entwurf erhalten.'
   }
@@ -871,7 +884,7 @@ async function connect(credentials){
     drafts.clear()
     expanded.clear()
     selectedChats.clear()
-    choices.clear()
+    choices.clear();modeChoices.clear()
     catalog={}
     models=[]
     select()
@@ -919,7 +932,7 @@ async function action(method,body={}){
   render()
   try{
     await request('/'+p.id+'/'+method,body)
-    if(body.prompt)choices.delete(key)
+    if(body.prompt){choices.delete(key);modeChoices.delete(key)}
   }
   catch(e){
     if(key!==draftKey()&&body.prompt&&!drafts.get(key))drafts.set(key,body.prompt)
@@ -946,7 +959,7 @@ $('composer').onsubmit=async e=>{
       return
     }
     if(auth==='chatgpt'&&account.state!=='connected')return manageLogin()
-    action('chat',{prompt,model:$('model').value||null,effort:$('effort').value||null})
+    action('chat',{prompt,permissionMode:$('permissionMode').hidden?undefined:$('permissionMode').value,model:$('model').value||null,effort:$('effort').value||null})
   }
 }
 $('prompt').onkeydown=e=>{

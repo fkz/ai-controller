@@ -71,6 +71,10 @@ Der frühere lokale Keystore `.secrets/android-debug.p12` enthält dieselbe priv
 
 Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.state/api-token`. Nach erfolgreicher Verbindung speichern beide Apps Adresse und Token lokal verschlüsselt und verbinden sich beim Start automatisch. Android nutzt den Android Keystore, der Desktop Electron safeStorage mit dem Systemschlüsselbund. Ohne sicheren Speicher gilt die Verbindung nur für die Sitzung. Unter **Einstellungen → Verbindung** löscht „Gespeicherte Verbindung löschen“ die lokale Anmeldung und startet die Oberfläche neu. Android benötigt HTTPS mit einem vertrauenswürdigen Zertifikat. Für Fernzugriff den Controller hinter einem privaten HTTPS-Reverse-Proxy betreiben, etwa im VPN. Lange Zeitlimits für Start, Chat und Sicherung vorsehen. Der Dienst bindet weiterhin nur an Loopback. Die Apps melden sich mit dem Controller-Token an und erhalten dadurch auch Zugriff auf kostenpflichtige VM-Aktionen.
 
+### Antigravity-Freigaben
+
+Unter dem Eingabefeld wählst du pro Chat den Modus. Die Auswahl gilt ab dem nächsten Auftrag. **Auto** erlaubt Änderungen und von Antigravity als sicher eingestufte Befehle. Fehlt Auto, verwendet der Controller **Änderungen erlauben**, sofern angeboten, sonst den Standardmodus **Nachfragen**. Bietet die CLI keine Modusauswahl, bleibt ihre Einstellung erhalten. Sicherheitsregeln und Rückfragen für riskante Aktionen bleiben aktiv.
+
 ### Interaktive Rückfragen
 
 Wenn Codex eine Rückfrage als Formular sendet, erscheint diese im jeweiligen Chat anstelle des Eingabefelds. Wähle eine Option oder gib eine eigene Antwort ein und drücke **Antwort senden**. **Überspringen** schließt die Rückfrage. Antworten werden im Chatverlauf gespeichert. Gib keine Zugangsdaten ein.

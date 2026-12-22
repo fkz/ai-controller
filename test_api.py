@@ -235,6 +235,36 @@ class Lifecycle(unittest.TestCase):
         report = self.call("/" + p["id"] + "/usage")
         self.assertEqual([x["usage"]["totalTokens"] for x in report["prompts"]], [12, 7])
 
+    def test_antigravity_modes(self):
+        path = "/" + self.call("", {"name": "modes", "auth": "google"}, 201)["id"]
+        self.call(path + "/chat", dict(prompt="task", permissionMode="bypass"), 400)
+        for turn, mode in enumerate(("auto", "default", "default")):
+            proc = adapter("test", "done")
+            rows = list(map(json.loads, proc.stdout))
+            rows[3]["result"]["modes"] = dict(
+                currentModeId="default" if turn == 0 else "auto",
+                availableModes=[dict(id="default"), dict(id="auto")])
+            rows.insert(4, dict(id=9, result={}))
+            proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
+            with patch.object(api, "start"), patch.object(agy_login, "access", return_value="token"), \
+                    patch.object(worker, "connect", return_value=proc):
+                body = dict(prompt="task")
+                if turn == 1:
+                    body["permissionMode"] = mode
+                self.call(path + "/chat", body)
+            calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
+            self.assertEqual(calls[-2]["method"], "session/set_mode")
+            self.assertEqual(calls[-2]["params"], dict(sessionId="test", modeId=mode))
+            self.assertEqual(self.call()[0]["chats"][0]["activeMode"], mode)
+
+    def test_mode_fallback(self):
+        option = dict(id="mode", currentValue="default", options=[dict(value="accept-edits")])
+        rpc = Mock(return_value=dict(configOptions=[dict(id="mode", currentValue="accept-edits")]))
+        self.assertEqual(api.configure_mode(dict(configOptions=[option]), "s", "auto", rpc),
+                         "accept-edits")
+        rpc.assert_called_once_with(9, "session/set_config_option",
+                                    dict(sessionId="s", configId="mode", value="accept-edits"))
+
     def test_antigravity_permission(self):
         from concurrent.futures import ThreadPoolExecutor
         import time

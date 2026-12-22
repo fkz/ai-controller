@@ -399,7 +399,31 @@ def chat_auth(p, cid):
     return thread.get("auth", p.get("auth", "api-key"))
 
 
-def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None):
+def configure_mode(session, session_id, preference, rpc):
+    modes = session.get("modes") or {}
+    config = next((o for o in session.get("configOptions") or [] if o["id"] == "mode"), {})
+    current = modes.get("currentModeId") or config.get("currentValue")
+    offered = {m["id"] for m in modes.get("availableModes", [])}
+    values = {o["value"] for o in config.get("options", []) if "value" in o}
+    candidates = ("auto", "accept-edits", "default") if preference == "auto" else (preference,)
+    target = next((m for m in candidates if m in offered or m in values), None)
+    if not target:
+        if preference != "auto" and preference != current and (current or offered or values):
+            raise Conflict("Dieser Freigabemodus ist für die Sitzung nicht verfügbar.")
+        return current
+    if target != current:
+        if target in offered:
+            rpc(9, "session/set_mode", dict(sessionId=session_id, modeId=target))
+        else:
+            changed = rpc(9, "session/set_config_option",
+                          dict(sessionId=session_id, configId="mode", value=target))
+            if not any(o["id"] == "mode" and o.get("currentValue") == target
+                       for o in changed["configOptions"]):
+                raise Conflict("Freigabemodus konnte nicht eingestellt werden.")
+    return target
+
+
+def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None, mode="auto"):
 
     def record(body):
         event(p, body, chat_id)
@@ -424,7 +448,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         with writer(pid):
             latest = projects()[pid]
             target = latest if chat_id == "main" else latest["chats"][chat_id]
-            for field in ("session", "model", "effort", "sessionEffort"):
+            for field in ("session", "model", "effort", "sessionEffort", "permissionMode", "activeMode"):
                 if field in thread:
                     target[field] = thread[field]
             target["models"] = thread["models"]
@@ -559,6 +583,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         else:
             session = rpc(2, "session/new", params)
             thread["session"] = session["sessionId"]
+        initial_session = session
         option = next(
             (o for o in session.get("configOptions", []) if o["id"] == "model"), {}
         )
@@ -602,6 +627,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         thread["model"] = actual_model
         thread["effort"] = effort
         thread["sessionEffort"] = effort or level.get("currentValue")
+        if AGENTS[auth] == "antigravity":
+            thread["activeMode"] = configure_mode(initial_session, thread["session"], mode, rpc)
+            thread["permissionMode"] = mode
         persist()
         phase(p, "working")
         record(dict(role="user", text=prompt, model=thread["model"], effort=thread["sessionEffort"], requestId=request_id))
@@ -734,6 +762,9 @@ def public(p):
     for chat_info in chats:
         thread = p if chat_info["id"] == "main" else p["chats"][chat_info["id"]]
         auth = chat_auth(p, chat_info["id"])
+        if AGENTS[auth] == "antigravity":
+            chat_info.update(permissionMode=thread.get("permissionMode", "auto"),
+                             activeMode=thread.get("activeMode"))
         chat_info.update(auth=auth, agent=AGENTS[auth], models=thread.get("models", []),
                          efforts=thread.get("efforts", {}))
         chat_info["completedAt"] = thread.get("completedAt")
@@ -905,6 +936,9 @@ class Handler(BaseHTTPRequestHandler):
                     settings = p if cid == "main" else p["chats"][cid]
                     model = body.get("model", settings.get("model"))
                     effort = body.get("effort", settings.get("effort") if model == settings.get("model") else None)
+                    mode = body.get("permissionMode", settings.get("permissionMode", "auto"))
+                    if mode not in ("auto", "accept-edits", "default"):
+                        return self.reply(400, {"error": "Invalid permission mode"})
                     rid = body.get("requestId")
                     if any(
                         v is not None
@@ -921,7 +955,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
                     completed = None
                     try:
-                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort)
+                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode)
                         completed = cid
                     finally:
                         with writer(pid):

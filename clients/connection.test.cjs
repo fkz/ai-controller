@@ -5,6 +5,7 @@ const fs=require('node:fs')
 const source=fs.readFileSync(__dirname+'/ui/app.js','utf8')
 
 test('save, restart, retry offline, change server and forget',async()=>{
+  const modeChoices=new Map([['old-chat','default']])
   let stored=null,offline=false,calls=[],reloaded=false
   async function start(){
     const fields={}
@@ -21,7 +22,7 @@ test('save, restart, retry offline, change server and forget',async()=>{
         if(offline)throw Error('offline')
         return path?{}:[]
       },
-      drafts:new Map(),selectedChats:new Map(),expanded:new Set(),choices:new Map(),loadModels(){},select(){},config:null})
+      drafts:new Map(),selectedChats:new Map(),expanded:new Set(),choices:new Map(),modeChoices,loadModels(){},select(){},config:null})
     const part=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)))
     await vm.runInContext(part('let saved',"$('newProject').onclick")+
       part('async function restore()', 'function poll()'),context)
@@ -32,6 +33,7 @@ test('save, restart, retry offline, change server and forget',async()=>{
   $('token').value='secret'
   await $('connect').onsubmit({preventDefault(){}})
   assert.equal(stored.token,'secret')
+  assert.equal(modeChoices.size,0)
   calls=[]
   $=await start()
   assert.deepEqual(calls,['https://one'])
