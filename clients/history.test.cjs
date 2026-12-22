@@ -47,3 +47,21 @@ test('permission decisions distinguish grants from rejection across versions',()
   assert.deepEqual(Array.from(nodes,n=>n.text),['Einmalige Freigabe erteilt',
     'Für diesen Auftrag freigegeben','Dauerfreigabe an Antigravity gesendet','Berechtigungsanfrage abgelehnt'])
 })
+
+test('terminal chunks survive completion and replace the terminal reference',()=>{
+  const rows=[]
+  function add(update){
+    rows.push({seq:rows.length,event:{sessionUpdate:rows.length?'tool_call_update':'tool_call',toolCallId:'a',...update}})
+  }
+  const render=()=>ctx.historyNodes(rows,{querySelectorAll:()=>[]})[0].children
+  add({content:[{type:'terminal',terminalId:'exec-1'}]})
+  assert.equal(render().length,1)
+  add({_meta:{terminal_output_delta:{data:'hal'}}})
+  assert.equal(render()[1].children[1].text,'hal')
+  add({_meta:{terminal_output_delta:{data:'lo\n'}}})
+  add({status:'completed',_meta:{terminal_exit:{exit_code:0}}})
+  assert.equal(render()[1].children[1].text,'hallo\n')
+  rows.splice(1)
+  add({status:'completed',rawOutput:'fallback'})
+  assert.equal(render()[1].children[1].text,'fallback')
+})

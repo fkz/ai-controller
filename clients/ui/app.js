@@ -545,6 +545,11 @@ function historyNodes(data,feed){
     stamp(node,time)
     nodes.push(node)
   }
+  function mergeTool(call,event){
+    Object.assign(call.info,event)
+    const output=event._meta?.terminal_output_delta??event._meta?.terminal_output
+    if(typeof output?.data==='string')call.terminal+=output.data
+  }
   let start,first,answer,chunk
   function flush(){
     if(!chunk)return
@@ -559,7 +564,7 @@ function historyNodes(data,feed){
       continue
     }
     if(e.sessionUpdate==='tool_call_update'&&calls.has(e.toolCallId)){
-      Object.assign(calls.get(e.toolCallId).info,e)
+      mergeTool(calls.get(e.toolCallId),e)
       continue
     }
     if(e.role==='user'){
@@ -578,7 +583,8 @@ function historyNodes(data,feed){
     }else if(['tool_call','tool_call_update'].includes(e.sessionUpdate)){
       flush()
       const node=el('div','','tool')
-      const call={info:{...e},node,seq}
+      const call={info:{},node,seq,terminal:''}
+      mergeTool(call,e)
       calls.set(e.toolCallId,call)
       tools.push(call)
       nodes.push(node)
@@ -603,7 +609,7 @@ function historyNodes(data,feed){
     }
   }
   flush()
-  for(const {info,node,seq} of tools){
+  for(const {info,node,seq,terminal} of tools){
     const title=info.title||info.kind||'Werkzeug'
     const input=toolText(info.rawInput)
     const preview=title.replace(/\s+/g,' ').slice(0,90)
@@ -612,7 +618,8 @@ function historyNodes(data,feed){
       request.append(el('pre',[title,input].filter(Boolean).join('\n')))
       node.append(request)
     }else node.append(el('div','› '+title))
-    const output=info.content?.map(item=>item.content?.text??toolText(item)).join('\n')||toolText(info.rawOutput)
+    const output=info.content?.map(item=>item.type==='terminal'?terminal:item.content?.text??toolText(item))
+      .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
     if(output||['completed','failed'].includes(info.status)){
       const result=fold('out'+seq,info.status==='failed'?'Fehler':'Antwort','')
       result.append(el('pre',output||'Keine Ausgabe'))
