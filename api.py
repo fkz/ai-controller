@@ -3,6 +3,7 @@
 import base64
 import concurrent.futures
 import gzip
+import hashlib
 import http.client
 import io
 import wave
@@ -215,7 +216,7 @@ MARKDOWN_EXTS = {".md", ".markdown", ".mdx"}
 def operation(pid, action, cid):
     # The first chat acquires the VM lock, the last one releases it.
     lock = locks.setdefault(pid, threading.Lock())
-    shared = action in ("chat", "chats", "read", "later", "archive")
+    shared = action in ("chat", "chats", "fork", "read", "later", "archive")
     key = (pid, cid)
     with admission:
         if action == "chat" and key in active:
@@ -462,6 +463,7 @@ def _is_ui_event(e):
         or e.get("scriptDecision")
         or e.get("scriptRun")
         or e.get("cronTrigger")
+        or e.get("forkedFrom")
         or e.get("stopReason")
     )
 
@@ -601,6 +603,7 @@ def _is_message_boundary(e):
         or e.get("scriptDecision")
         or e.get("scriptRun")
         or e.get("cronTrigger")
+        or e.get("forkedFrom")
     )
 
 
@@ -2755,6 +2758,276 @@ AGENTS = {"chatgpt": "codex", "api-key": "codex",
           "google": "antigravity", "gemini-api-key": "antigravity"}
 
 
+def _agent_message_fingerprint(text):
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _scan_chat_turns(pid, cid):
+    with db_lock:
+        rows = db.execute(
+            "SELECT seq, ts, body FROM events WHERE project=? AND chat=? ORDER BY seq",
+            (pid, cid),
+        ).fetchall()
+    completed = []
+    turn_msgs = []
+    current_msg = None
+    fp_counts = {}
+    has_trailing = False
+
+    def flush_msg():
+        nonlocal current_msg
+        if current_msg is None:
+            return
+        text = "".join(current_msg["parts"])
+        if text:
+            fp = _agent_message_fingerprint(text)
+            fp_counts[fp] = fp_counts.get(fp, 0) + 1
+            turn_msgs.append(
+                dict(
+                    text=text,
+                    messageId=current_msg["messageId"],
+                    last_seq=current_msg["last_seq"],
+                    fingerprint=fp,
+                    occurrence=fp_counts[fp],
+                )
+            )
+        current_msg = None
+
+    for seq, _ts, body in rows:
+        try:
+            e = json.loads(body)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("vmEvent"):
+            continue
+        if e.get("sessionUpdate") == "agent_message_chunk":
+            content = e.get("content")
+            if isinstance(content, dict) and content.get("type") == "text":
+                piece = content.get("text", "")
+                if piece:
+                    has_trailing = True
+                    msg_id = e.get("messageId") if isinstance(e.get("messageId"), str) and e.get("messageId") else None
+                    if current_msg is not None and current_msg["messageId"] == msg_id:
+                        current_msg["parts"].append(piece)
+                        current_msg["last_seq"] = seq
+                    else:
+                        flush_msg()
+                        current_msg = dict(messageId=msg_id, parts=[piece], last_seq=seq)
+            continue
+        if e.get("sessionUpdate") in IGNORED_SESSION_UPDATES:
+            continue
+        flush_msg()
+        if e.get("role") == "user":
+            has_trailing = True
+            turn_msgs = []
+        elif e.get("stopReason"):
+            completed.append(
+                dict(
+                    stop_seq=seq,
+                    stop_reason=e.get("stopReason"),
+                    agent_msgs=list(turn_msgs),
+                    last_agent_msg=turn_msgs[-1] if turn_msgs else None,
+                    turn_index=len(completed) + 1,
+                )
+            )
+            turn_msgs = []
+            has_trailing = False
+    flush_msg()
+    return completed, has_trailing
+
+
+def _fork_chat_name(p, source_name, requested=None):
+    if requested is not None:
+        if not isinstance(requested, str) or not 1 <= len(requested.strip()) <= 128:
+            raise ValueError("Invalid chat name")
+        return requested.strip()
+    base = re.sub(r"\s*\(Fork(?:\s+\d+)?\)\s*$", "", (source_name or "Chat").strip()) or "Chat"
+    existing = {p.get("main_name", "Hauptchat")}
+    for item in (p.get("chats") or {}).values():
+        if isinstance(item.get("name"), str):
+            existing.add(item["name"])
+    suffix = " (Fork)"
+    candidate = base[: 128 - len(suffix)].rstrip() + suffix
+    if candidate not in existing:
+        return candidate
+    idx = 2
+    while True:
+        suffix = f" (Fork {idx})"
+        candidate = base[: 128 - len(suffix)].rstrip() + suffix
+        if candidate not in existing:
+            return candidate
+        idx += 1
+
+
+def _prepare_copied_event(e):
+    if not isinstance(e, dict) or e.get("vmEvent"):
+        return None
+    if e.get("sessionUpdate") in IGNORED_SESSION_UPDATES:
+        return None
+    if not _is_ui_event(e):
+        return None
+    copied = dict(e)
+    if copied.get("role") == "user":
+        copied.pop("requestId", None)
+        copied["forked"] = True
+    if "stopReason" in copied:
+        copied.pop("usage", None)
+        if isinstance(copied.get("_meta"), dict) and "quota" in copied["_meta"]:
+            meta = dict(copied["_meta"])
+            meta.pop("quota", None)
+            if meta:
+                copied["_meta"] = meta
+            else:
+                copied.pop("_meta", None)
+        copied["forked"] = True
+    return copied
+
+
+def build_air_fork_meta(p, fork_info, auth):
+    msg_id = fork_info.get("messageId")
+    fp = fork_info.get("messageFingerprint")
+    occ = fork_info.get("messageOccurrence") or 1
+    if isinstance(msg_id, str) and msg_id.strip():
+        air = dict(version=1, messageId=msg_id.strip())
+        if AGENTS[auth] == "codex" and isinstance(fp, str) and fp:
+            air["messageFingerprint"] = fp
+            air["messageOccurrence"] = occ
+        return air
+    if AGENTS[auth] == "codex" and isinstance(fp, str) and fp:
+        return dict(
+            version=1,
+            messageId=f"fork-seq-{fork_info.get('afterSeq', 0)}",
+            messageFingerprint=fp,
+            messageOccurrence=occ,
+        )
+    if not fork_info.get("atSourceEnd"):
+        raise Conflict("Dieser Fork-Punkt benötigt eine Nachrichten-ID.")
+    src_turns, has_trailing = _scan_chat_turns(p["id"], fork_info["sourceChatId"])
+    if len(src_turns) != fork_info.get("sourceTurnCountAtFork") or has_trailing:
+        raise Conflict(
+            "Der Ursprungs-Chat wurde inzwischen fortgesetzt und enthält keine Nachrichten-ID für diesen Fork-Punkt."
+        )
+    return None
+
+
+def fork_chat(pid, source_cid="main", after_seq=None, name=None):
+    if after_seq is not None and (type(after_seq) is not int or after_seq <= 0):
+        raise ValueError("Ungültige Nachrichtenposition.")
+    with writer(pid):
+        p = projects()[pid]
+        if source_cid != "main" and source_cid not in (p.get("chats") or {}):
+            raise KeyError(source_cid)
+        source_thread = p if source_cid == "main" else p["chats"][source_cid]
+        if source_thread.get("session"):
+            effective_source_cid = source_cid
+            effective_source_session = source_thread["session"]
+            inherited_fork = None
+        elif isinstance(source_thread.get("fork"), dict) and source_thread["fork"].get("sourceSession"):
+            inherited_fork = source_thread["fork"]
+            effective_source_cid = inherited_fork["sourceChatId"]
+            effective_source_session = inherited_fork["sourceSession"]
+        else:
+            raise Conflict("Dieser Chat hat noch keine Sitzung zum Forken.")
+
+        completed_turns, has_trailing = _scan_chat_turns(pid, source_cid)
+        if not completed_turns:
+            raise Conflict("Dieser Chat hat noch keine abgeschlossene Antwort zum Forken.")
+        if after_seq is None:
+            target_turn = completed_turns[-1]
+        else:
+            target_turn = next(
+                (
+                    t
+                    for t in completed_turns
+                    if t["stop_seq"] == after_seq
+                    or any(m["last_seq"] == after_seq for m in t["agent_msgs"])
+                ),
+                None,
+            )
+            if target_turn is None:
+                raise ValueError("Kein abgeschlossener Zug an dieser Stelle gefunden.")
+
+        cutoff_seq = target_turn["stop_seq"]
+        last_msg = target_turn["last_agent_msg"]
+        target_message_id = last_msg["messageId"] if last_msg else None
+        target_fp = last_msg["fingerprint"] if last_msg else None
+        target_occ = last_msg["occurrence"] if last_msg else None
+        is_latest = (target_turn is completed_turns[-1]) and not has_trailing
+        if inherited_fork is not None:
+            is_at_source_end = bool(is_latest and inherited_fork.get("atSourceEnd"))
+            source_turns_at_fork = inherited_fork.get("sourceTurnCountAtFork", len(completed_turns))
+        else:
+            is_at_source_end = is_latest
+            source_turns_at_fork = len(completed_turns)
+
+        auth = chat_auth(p, source_cid)
+        if AGENTS[auth] == "antigravity" and not target_message_id and not is_at_source_end:
+            raise Conflict(
+                "Dieser ältere Antigravity-Zug enthält keine Nachrichten-ID und kann nur am Chat-Ende geforkt werden."
+            )
+
+        source_name = (
+            p.get("main_name", "Hauptchat")
+            if source_cid == "main"
+            else source_thread.get("name", "Chat")
+        )
+        new_name = _fork_chat_name(p, source_name, name)
+        new_cid = uuid.uuid4().hex
+        forked_from = dict(chatId=source_cid, chatName=source_name, afterSeq=cutoff_seq)
+        new_thread = dict(
+            name=new_name,
+            auth=auth,
+            setup=source_thread.get("setup", worker.specs.get(pid, {}).get("newChat", "worktree")),
+            auto_name=False,
+            forkedFrom=forked_from,
+            fork=dict(
+                sourceChatId=effective_source_cid,
+                sourceSession=effective_source_session,
+                afterSeq=cutoff_seq,
+                messageId=target_message_id,
+                messageFingerprint=target_fp,
+                messageOccurrence=target_occ,
+                atSourceEnd=is_at_source_end,
+                sourceTurnCountAtFork=source_turns_at_fork,
+            ),
+        )
+        for field in ("model", "effort", "sessionEffort", "permissionMode", "activeMode"):
+            if field in source_thread and source_thread[field] is not None:
+                new_thread[field] = source_thread[field]
+        if source_thread.get("models"):
+            new_thread["models"] = list(source_thread["models"])
+        if source_thread.get("efforts"):
+            new_thread["efforts"] = {
+                k: list(v) for k, v in source_thread["efforts"].items() if isinstance(v, list)
+            }
+
+        with db_lock, db:
+            raw_rows = db.execute(
+                "SELECT ts, body FROM events WHERE project=? AND chat=? AND seq<=? ORDER BY seq",
+                (pid, source_cid, cutoff_seq),
+            ).fetchall()
+            to_insert = []
+            for ts, body in raw_rows:
+                try:
+                    parsed = json.loads(body)
+                except ValueError:
+                    continue
+                copied = _prepare_copied_event(parsed)
+                if copied is not None:
+                    to_insert.append((pid, ts, json.dumps(copied), new_cid))
+            to_insert.append((pid, time.time(), json.dumps({"forkedFrom": forked_from}), new_cid))
+            db.executemany(
+                "INSERT INTO events(project,ts,body,chat) VALUES(?,?,?,?)",
+                to_insert,
+            )
+
+        p.setdefault("chats", {})[new_cid] = new_thread
+        save(p, p["status"])
+
+    pub = public(projects()[pid])
+    return next(c for c in pub["chats"] if c["id"] == new_cid)
+
+
 def chat_auth(p, cid):
     thread = p if cid == "main" else p["chats"][cid]
     return thread.get("auth", p.get("auth", "api-key"))
@@ -2812,6 +3085,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             for field in ("session", "model", "effort", "sessionEffort", "permissionMode", "activeMode"):
                 if field in thread:
                     target[field] = thread[field]
+            if "fork" not in thread:
+                target.pop("fork", None)
             target["models"] = thread["models"]
             target.setdefault("efforts", {}).update(discovered)
             target.pop("suggestion", None)
@@ -2993,6 +3268,18 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         phase(p, "session")
         if thread.get("session"):
             session = rpc(2, "session/load", dict(params, sessionId=thread["session"]))
+        elif thread.get("fork"):
+            fork_info = thread["fork"]
+            sess_caps = agent_caps.get("sessionCapabilities") or agent_caps.get("session_capabilities") or {}
+            if agent_caps and sess_caps.get("fork") is None:
+                raise Conflict(f"{AGENTS[auth]} unterstützt das Forken von Sitzungen nicht.")
+            fork_params = dict(params, sessionId=fork_info["sourceSession"])
+            air_fork = build_air_fork_meta(p, fork_info, auth)
+            if air_fork is not None:
+                fork_params["_meta"] = {"jetbrains": {"air": {"fork": air_fork}}}
+            session = rpc(2, "session/fork", fork_params)
+            thread["session"] = session["sessionId"]
+            thread.pop("fork", None)
         else:
             session = rpc(2, "session/new", params)
             thread["session"] = session["sessionId"]
@@ -3231,7 +3518,8 @@ def public(p, catalog_cache=None, all_projects=None):
     for cid, item in p.get("chats", {}).items():
         chats.append(dict(id=cid, name=item["name"], progress=running.get(cid),
                           model=item.get("model"), effort=item.get("effort"),
-                          sessionEffort=item.get("sessionEffort")))
+                          sessionEffort=item.get("sessionEffort"),
+                          forkedFrom=item.get("forkedFrom")))
     with db_lock:
         last_seqs = dict(
             db.execute(
@@ -3314,7 +3602,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if action not in {
                     "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
-                    "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive", "push", "search", "title",
+                    "download", "chat", "start", "stop", "model-options", "chats", "fork", "answer", "read", "later", "archive", "push", "search", "title",
                 }:
                     action = "unknown"
                 print(
@@ -3824,6 +4112,14 @@ class Handler(BaseHTTPRequestHandler):
                             return self.reply(400, {"error": "Invalid savedForLater"})
                         save(p, p["status"])
                     return self.reply(200, {"ok": True})
+                if action == "fork":
+                    try:
+                        forked = fork_chat(pid, cid, body.get("afterSeq"), body.get("name"))
+                    except ValueError as exc:
+                        return self.reply(400, {"error": str(exc)})
+                    except KeyError:
+                        return self.reply(404, {"error": "Unknown chat"})
+                    return self.reply(201, forked)
                 if action == "chats":
                     editing = "chatId" in body
                     name = body.get("name", None if editing else "Neuer Chat")

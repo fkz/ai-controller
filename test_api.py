@@ -2118,3 +2118,285 @@ class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
         full_res, _ = self.call("/search?q=microservices")
         self.assertEqual([(m["projectId"], m["chatId"]) for m in full_res["matches"]], [(p2_id, "main")])
         self.assertIn("Microservices", full_res["matches"][0]["snippet"])
+
+
+class ChatForkTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for key, value in dict(
+            STATE=Path(tmp.name), SSH_KEY=Path(tmp.name) / "worker"
+        ).items():
+            self.enterContext(patch.object(worker, key, value))
+        self.enterContext(patch.object(storage, "BOX", "test@host"))
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        server = api.ThreadingHTTPServer(("127.0.0.1", 0), api.Handler)
+        self.url = "http://127.0.0.1:%s/projects" % server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def call(self, path="", body=None, code=200):
+        req = urllib.request.Request(
+            self.url + path,
+            json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": "Bearer " + api.token},
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as e:
+            resp = e
+        with resp:
+            obj = json.load(resp)
+            self.assertEqual(resp.code, code, obj)
+            return obj
+
+    def _fork_adapter(self, new_session_id, reply_text, *, fork_cap=True, model=None, effort=None):
+        proc = Mock()
+        proc.stdin = io.StringIO()
+        proc.stdin.close = lambda: None
+        caps = {"sessionCapabilities": {"fork": {}}} if fork_cap else {"sessionCapabilities": {}}
+        session_result = {"sessionId": new_session_id}
+        if model:
+            session_result["configOptions"] = [
+                {"id": "model", "currentValue": model, "options": [{"value": model}]},
+                {
+                    "id": "reasoning_effort",
+                    "currentValue": effort or "medium",
+                    "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+                },
+            ]
+        proc.stdout = io.StringIO(
+            "".join(
+                json.dumps(msg) + "\n"
+                for msg in [
+                    {"id": 1, "result": {"protocolVersion": 1, "agentCapabilities": caps}},
+                    {"id": 4, "result": {}},
+                    {"id": 2, "result": session_result},
+                    {
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": new_session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "messageId": "fork-reply-1",
+                                "content": {"type": "text", "text": reply_text},
+                            },
+                        },
+                    },
+                    {"id": 3, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 50}}},
+                ]
+            )
+        )
+        return proc
+
+    def test_fork_mid_conversation_codex_and_usage_no_double_count(self):
+        p = self.call("", {"name": "ForkDemo", "auth": "chatgpt"}, 201)
+        pid = p["id"]
+
+        # Seed a two-turn Codex conversation on main.
+        proj = api.projects()[pid]
+        proj["session"] = "codex-src-session"
+        proj["model"] = "gpt-5.4"
+        proj["effort"] = "medium"
+        proj["models"] = ["gpt-5.4"]
+        api.save(proj, "off")
+
+        api.event(proj, {"role": "user", "text": "Erste Frage", "model": "gpt-5.4", "requestId": "req-1"}, "main")
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-turn-1",
+                "content": {"type": "text", "text": "Erste "},
+            },
+            "main",
+        )
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-turn-1",
+                "content": {"type": "text", "text": "Antwort"},
+            },
+            "main",
+        )
+        api.event(proj, {"stopReason": "end_turn", "usage": {"totalTokens": 100}}, "main")
+        turn1_stop_seq = api.history(proj, "main")[-1]["seq"]
+
+        api.event(proj, {"role": "user", "text": "Zweite Frage", "model": "gpt-5.4", "requestId": "req-2"}, "main")
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-turn-2",
+                "content": {"type": "text", "text": "Zweite Antwort"},
+            },
+            "main",
+        )
+        api.event(proj, {"stopReason": "end_turn", "usage": {"totalTokens": 200}}, "main")
+
+        # Fork after Turn 1 (mid-conversation) without starting any VM.
+        forked = self.call(f"/{pid}/fork", {"chatId": "main", "afterSeq": turn1_stop_seq}, 201)
+        cid = forked["id"]
+        self.assertEqual(forked["name"], "Hauptchat (Fork)")
+        self.assertEqual(forked["model"], "gpt-5.4")
+        self.assertEqual(forked["effort"], "medium")
+        self.assertEqual(forked["forkedFrom"]["chatId"], "main")
+        self.assertIsNone(forked["completedAt"])
+
+        # Copied history contains Turn 1 + fork divider, NOT Turn 2.
+        fork_hist = self.call(f"/{pid}/history?chatId={cid}&compact=1")["events"]
+        texts = [
+            row["event"].get("text") or (row["event"].get("content") or {}).get("text")
+            for row in fork_hist
+        ]
+        self.assertIn("Erste Frage", texts)
+        self.assertIn("Erste Antwort", texts)
+        self.assertNotIn("Zweite Frage", texts)
+        self.assertNotIn("Zweite Antwort", texts)
+        self.assertEqual(fork_hist[-1]["event"]["forkedFrom"]["chatId"], "main")
+
+        # Usage report MUST NOT double-count forked turns.
+        rep_before = self.call(f"/{pid}/usage")
+        self.assertEqual(rep_before["totals"]["totalTokens"], 300)
+        self.assertEqual(len(rep_before["prompts"]), 2)
+
+        # Sending the first prompt in the fork calls ACP session/fork with _meta.jetbrains.air.fork.
+        proc = self._fork_adapter("codex-forked-session", "Alternative Antwort", model="gpt-5.4", effort="medium")
+        seen_fork = {}
+
+        def fake_connect(p_arg, access_arg, cid_arg):
+            seen_fork.update((p_arg["chats"][cid_arg].get("fork") or {}))
+            return proc
+
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(worker, "connect", side_effect=fake_connect):
+            self.call(f"/{pid}/chat", {"chatId": cid, "prompt": "Andere Richtung"})
+
+        # worker.connect received the project with pending fork metadata at call time.
+        self.assertEqual(seen_fork.get("sourceChatId"), "main")
+
+        sent = [json.loads(line) for line in proc.stdin.getvalue().splitlines()]
+        fork_rpc = next(m for m in sent if m.get("method") == "session/fork")
+        self.assertEqual(fork_rpc["params"]["sessionId"], "codex-src-session")
+        self.assertEqual(fork_rpc["params"]["cwd"], worker.directory(cid))
+        air_fork = fork_rpc["params"]["_meta"]["jetbrains"]["air"]["fork"]
+        self.assertEqual(air_fork["version"], 1)
+        self.assertEqual(air_fork["messageId"], "msg-turn-1")
+        self.assertEqual(air_fork["messageFingerprint"], api._agent_message_fingerprint("Erste Antwort"))
+        self.assertEqual(air_fork["messageOccurrence"], 1)
+
+        # Session is now persisted and pending fork state cleared.
+        saved_chat = api.projects()[pid]["chats"][cid]
+        self.assertEqual(saved_chat["session"], "codex-forked-session")
+        self.assertNotIn("fork", saved_chat)
+
+        # Usage counts only the 2 original turns + 1 new forked turn = 350 tokens.
+        rep_after = self.call(f"/{pid}/usage")
+        self.assertEqual(rep_after["totals"]["totalTokens"], 350)
+        self.assertEqual(len(rep_after["prompts"]), 3)
+
+        # Second prompt in the forked chat uses session/load, never session/fork again.
+        proc2 = self._fork_adapter("codex-forked-session", "Weiter", model="gpt-5.4", effort="medium")
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(worker, "connect", return_value=proc2):
+            self.call(f"/{pid}/chat", {"chatId": cid, "prompt": "Noch weiter"})
+        sent2 = [json.loads(line) for line in proc2.stdin.getvalue().splitlines()]
+        self.assertIn("session/load", [m.get("method") for m in sent2])
+        self.assertNotIn("session/fork", [m.get("method") for m in sent2])
+
+    def test_fork_antigravity_and_nested_fork_before_prompt(self):
+        p = self.call("", {"name": "AgyFork", "auth": "google"}, 201)
+        pid = p["id"]
+        proj = api.projects()[pid]
+        proj["session"] = "agy-src-session"
+        proj["permissionMode"] = "auto"
+        api.save(proj, "off")
+
+        api.event(proj, {"role": "user", "text": "Schritt 1"}, "main")
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "agy:step:1",
+                "content": {"type": "text", "text": "Ergebnis 1"},
+            },
+            "main",
+        )
+        api.event(proj, {"stopReason": "end_turn"}, "main")
+        t1_seq = api.history(proj, "main")[-1]["seq"]
+
+        api.event(proj, {"role": "user", "text": "Schritt 2"}, "main")
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "agy:step:2",
+                "content": {"type": "text", "text": "Ergebnis 2"},
+            },
+            "main",
+        )
+        api.event(proj, {"stopReason": "end_turn"}, "main")
+
+        # Fork 1 at end of main.
+        fork1 = self.call(f"/{pid}/fork", {"chatId": "main"}, 201)
+        self.assertEqual(fork1["name"], "Hauptchat (Fork)")
+        # Nested Fork 2 from Fork 1 BEFORE Fork 1 has its own session, targeting Turn 1!
+        fork1_events = api.history(api.projects()[pid], fork1["id"])
+        fork1_turn1_stop = next(r["seq"] for r in fork1_events if r["event"].get("stopReason") == "end_turn")
+        fork2 = self.call(f"/{pid}/fork", {"chatId": fork1["id"], "afterSeq": fork1_turn1_stop}, 201)
+        self.assertEqual(fork2["name"], "Hauptchat (Fork 2)")
+
+        # Run Fork 2: must fork directly from agy-src-session at agy:step:1 (no codex fingerprint fields).
+        proc = self._fork_adapter("agy-fork-2", "Neuer Zweig")
+        with patch.object(api, "start"), patch.object(agy_login, "access", return_value="legacy tok"), \
+                patch.object(worker, "connect", return_value=proc):
+            self.call(f"/{pid}/chat", {"chatId": fork2["id"], "prompt": "Variante B"})
+
+        sent = [json.loads(line) for line in proc.stdin.getvalue().splitlines()]
+        fork_rpc = next(m for m in sent if m.get("method") == "session/fork")
+        self.assertEqual(fork_rpc["params"]["sessionId"], "agy-src-session")
+        self.assertEqual(
+            fork_rpc["params"]["_meta"],
+            {"jetbrains": {"air": {"fork": {"version": 1, "messageId": "agy:step:1"}}}},
+        )
+
+    def test_fork_validation_and_legacy_fallback(self):
+        p = self.call("", {"name": "Legacy", "auth": "google"}, 201)
+        pid = p["id"]
+        # Cannot fork a chat without session.
+        self.call(f"/{pid}/fork", {"chatId": "main"}, 409)
+
+        proj = api.projects()[pid]
+        proj["session"] = "agy-legacy"
+        api.save(proj, "off")
+        # Turn 1 and Turn 2 WITHOUT messageId (pre-1.6.1 Antigravity).
+        api.event(proj, {"role": "user", "text": "Alt 1"}, "main")
+        api.event(proj, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Antwort 1"}}, "main")
+        api.event(proj, {"stopReason": "end_turn"}, "main")
+        t1_seq = api.history(proj, "main")[-1]["seq"]
+
+        api.event(proj, {"role": "user", "text": "Alt 2"}, "main")
+        api.event(proj, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Antwort 2"}}, "main")
+        api.event(proj, {"stopReason": "end_turn"}, "main")
+        t2_seq = api.history(proj, "main")[-1]["seq"]
+
+        # Mid-turn legacy Antigravity without messageId is rejected with 409.
+        self.call(f"/{pid}/fork", {"chatId": "main", "afterSeq": t1_seq}, 409)
+        # End-of-chat legacy Antigravity succeeds and calls session/fork without _meta.
+        forked = self.call(f"/{pid}/fork", {"chatId": "main", "afterSeq": t2_seq}, 201)
+        proc = self._fork_adapter("agy-legacy-fork", "Weiter")
+        with patch.object(api, "start"), patch.object(agy_login, "access", return_value="legacy tok"), \
+                patch.object(worker, "connect", return_value=proc):
+            self.call(f"/{pid}/chat", {"chatId": forked["id"], "prompt": "Weiter geht's"})
+        sent = [json.loads(line) for line in proc.stdin.getvalue().splitlines()]
+        fork_rpc = next(m for m in sent if m.get("method") == "session/fork")
+        self.assertNotIn("_meta", fork_rpc["params"])
+        self.assertEqual(fork_rpc["params"]["sessionId"], "agy-legacy")
+
+        # Invalid chatId / afterSeq errors.
+        self.call(f"/{pid}/fork", {"chatId": "missing"}, 404)
+        self.call(f"/{pid}/fork", {"chatId": "main", "afterSeq": 999999}, 400)

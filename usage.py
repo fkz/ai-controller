@@ -21,6 +21,8 @@ def report(events, now=None):
     for row in events:
         cid = row.get("chatId", "main")
         e = row["event"]
+        if e.get("forked"):
+            continue
         if e.get("vmEvent") == "start":
             machines.setdefault(e["vm"], {"start": e["at"], "end": None})
         if e.get("vmEvent") == "end" and e["vm"] in machines:

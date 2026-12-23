@@ -87,6 +87,10 @@ Controller und Client müssen die Funktion unterstützen. Der Client setzt beim 
 
 Nach dem Abschluss eines Turns leitet der Controller in einer separaten, werkzeuglosen Sitzung optional einen kurzen Vorschlag für die nächste Nachricht ab (sofern sich aus der Antwort ein konkreter nächster Schritt ergibt) und liefert ihn in `GET /projects` unter `chats[].suggestion` aus. Ist das Eingabefeld im Chat leer, erscheint der Vorschlag ausgegraut im Textfeld, und anstelle des Senden-Buttons wird ein Übernehmen-Button (`↵`) angezeigt. Ein Klick (oder `Enter` im leeren Feld) übernimmt den Text zur weiteren Bearbeitung ins Eingabefeld und wechselt den Button in den Senden-Button (`↑`).
 
+### Chats forken
+
+Unter jeder abgeschlossenen Agenten-Antwort steht ein **Fork**-Button. Ein Klick ruft `POST /projects/{id}/fork` (`{"chatId": "...", "afterSeq": ...}`) auf und legt sofort (ohne eine gestoppte VM zu starten) einen neuen Chat mit dem bisherigen Verlauf bis einschließlich dieser Antwort sowie einem Verweis auf den Ursprungs-Chat an, sodass direkt eine alternative Nutzereingabe gesendet werden kann. Beim ersten Prompt im geforkten Chat zweigt der Worker das Git-Arbeitsverzeichnis (inklusive lokaler Änderungen) vom Ursprungs-Chat ab und verzweigt die Agenten-Sitzung per ACP `session/fork` (für Codex und Antigravity) genau hinter der gewählten Antwort. Kopierte Verlaufseinträge werden in der Verbrauchsstatistik nicht doppelt gezählt.
+
 ### Agent pro Chat und Google-Anmeldung
 
 Beim Erstellen des Projekts wählst du den Zugang für den Hauptchat. Über **＋ Neuer Chat** wählst du für jeden weiteren Chat unabhängig den Agenten und Zugang. Beide CLIs laufen auf derselben VM. Bestehende Chats behalten ihren Zugang. Für die API akzeptieren `POST /projects` und `POST /projects/<id>/chats` das Feld `auth` mit `chatgpt`, `api-key`, `google` oder `gemini-api-key`. Ohne Angabe übernimmt ein neuer Chat den Zugang des Hauptchats.

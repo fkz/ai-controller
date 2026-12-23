@@ -114,7 +114,7 @@ const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
 const routeNames={
   history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
   images:'Bilder',secrets:'Secrets',scripts:'Skripte',cron:'Cron-Jobs','script-runs':'Skript-Läufe',account:'Kontostatus',google:'Google-Konto',
-  models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',
+  models:'Modelle','model-options':'Modelloptionen',chats:'Chats',fork:'Chat forken',answer:'Rückfrage beantworten',
   chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
   archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken',
   steer:'Steer',queue:'Queue',interrupt:'Auftrag stoppen',transcribe:'Transkribieren',
@@ -255,7 +255,7 @@ function requestContext(route,queryString,body){
   const cid=body?.chatId||params.get('chatId')||(scopeParam&&scopeParam!=='all'?scopeParam:null)
   const endpoint=route.at(-1)
   const chat=cid?proj.chats?.find(c=>c.id===cid):
-    ['history','chat','steer','queue','interrupt','answer','archive','read','later','title'].includes(endpoint)?proj.chats?.find(c=>c.id==='main'):null
+    ['history','chat','fork','steer','queue','interrupt','answer','archive','read','later','title'].includes(endpoint)?proj.chats?.find(c=>c.id==='main'):null
   return chat?'Projekt: '+proj.name+' · Chat: '+chat.name:'Projekt: '+proj.name
 }
 async function request(path='',body=null,download='',credentials=config,extra=null) {
@@ -344,7 +344,35 @@ const expanded=new Set()
 const selectedChat=()=>project()?.chats?.find(c=>c.id===chatId())
 let chatProject, editingChat
 const regeneratingTitles=new Set()
-let newChatProject
+let newChatProject, forkingKey=''
+async function forkChat(afterSeq,button){
+  const p=project(), cid=chatId(), origin=typeof config==='undefined'?null:config
+  if(!p||!cid||forkingKey||p.exclusive||actions.has(p.id))return
+  const key=p.id+'/'+cid+'/'+afterSeq
+  forkingKey=key
+  if(button){
+    button.disabled=true
+    const label=button.querySelector?.('span')
+    if(label)label.textContent='Forkt …'
+  }
+  try{
+    const forked=await request('/'+p.id+'/fork',{chatId:cid,afterSeq})
+    if(typeof config!=='undefined'&&config!==origin)return
+    const target=projects.find(item=>item.id===p.id)
+    if(target&&!target.chats.some(c=>c.id===forked.id))target.chats.push(forked)
+    select(p.id,forked.id)
+    $('prompt').focus?.()
+  }catch(e){
+    if(typeof config==='undefined'||config===origin)alert(e.message)
+  }finally{
+    if(forkingKey===key)forkingKey=''
+    if(button&&button.isConnected!==false){
+      button.disabled=false
+      const label=button.querySelector?.('span')
+      if(label)label.textContent='Fork'
+    }
+  }
+}
 function newChat(id){
   newChatProject=id
   $('chatMethod').replaceChildren(...Array.from($('method').options,o=>new Option(o.text,o.value)))
@@ -943,12 +971,13 @@ function messageTime(seconds,now=new Date()){
 }
 
 function stamp(node,time){
-  if(!Number.isFinite(time))return
+  if(!Number.isFinite(time))return null
   const label=el('time',messageTime(time))
   label.dataset.seconds=time
   label.dateTime=new Date(time*1000).toISOString()
   label.title=new Date(time*1000).toLocaleString('de-DE')
   node.append(label)
+  return label
 }
 setInterval(()=>{
   for(const label of document.querySelectorAll('time[data-seconds]')){
@@ -963,7 +992,26 @@ function toolText(value){
   return JSON.stringify(value,null,2)
 }
 
-function historyNodes(data,feed){
+function forkIcon(){
+  if(typeof document==='undefined'||!document.createElementNS)return null
+  const ns='http://www.w3.org/2000/svg'
+  const svg=document.createElementNS(ns,'svg')
+  svg.setAttribute('aria-hidden','true')
+  svg.setAttribute('viewBox','0 0 24 24')
+  for(const [cx,cy] of [[6,6],[18,6],[6,18]]){
+    const c=document.createElementNS(ns,'circle')
+    c.setAttribute('cx',String(cx))
+    c.setAttribute('cy',String(cy))
+    c.setAttribute('r','2.5')
+    svg.append(c)
+  }
+  const p=document.createElementNS(ns,'path')
+  p.setAttribute('d','M6 8.5v7M18 8.5c0 4-3 5.5-12 5.5')
+  svg.append(p)
+  return svg
+}
+
+function historyNodes(data,feed,opts=null){
   const nodes=[], tools=[], calls=new Map()
   const opened=new Set([...feed.querySelectorAll('details[open]')].map(n=>n.dataset.key))
   function fold(key,title,cls){
@@ -988,8 +1036,9 @@ function historyNodes(data,feed){
       }
       node.append(strip)
     }
-    stamp(node,time)
+    const stampNode=stamp(node,time)
     nodes.push(node)
+    return {node,stampNode}
   }
   function mergeTool(call,event){
     Object.assign(call.info,event)
@@ -1003,11 +1052,13 @@ function historyNodes(data,feed){
     return info.content?.map(item=>item.type==='terminal'?terminal:item.content?.text??toolText(item))
       .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
   }
-  let start,first,answer,chunk,previousTool
+  let start,first,answer,answerNode,answerStamp,chunk,previousTool
   function flush(){
     if(!chunk)return
-    message(chunk.text,'agent',chunk.time)
+    const created=message(chunk.text,'agent',chunk.time)
     answer=nodes.length-1
+    answerNode=created.node
+    answerStamp=created.stampNode
     chunk=null
   }
   for(const {event:e,time,seq} of data){
@@ -1026,6 +1077,7 @@ function historyNodes(data,feed){
       start=time
       first=nodes.length
       answer=undefined
+      answerNode=answerStamp=null
       calls.clear()
     }else if(e.questionAnswers){
       flush()
@@ -1079,9 +1131,51 @@ function historyNodes(data,feed){
         ?'Ausgelöst durch Cron-Job „'+t.job+'“ (Skript „'+(t.script||'')+'“)'
         :'Ausgelöst durch Skript „'+(t.script||'')+'“'
       nodes.push(el('div',label,'tool'))
+    }else if(e.forkedFrom){
+      flush()
+      const f=e.forkedFrom
+      const box=el('div','','fork-divider')
+      const label='Geforkt aus „'+(f.chatName||f.chatId||'Chat')+'“'
+      const icon=forkIcon()
+      if(f.chatId&&typeof opts?.onOpenForkSource==='function'){
+        const btn=el('button','','fork-source-link')
+        btn.type='button'
+        btn.title='Zum Ursprungs-Chat wechseln'
+        if(icon)btn.append(icon)
+        btn.append(el('span',label))
+        btn.onclick=()=>opts.onOpenForkSource(f.chatId)
+        box.append(btn)
+      }else{
+        const span=el('span',label)
+        if(icon)box.append(icon)
+        box.append(span)
+      }
+      nodes.push(box)
     }else if(e.stopReason){
       previousTool=null
       flush()
+      if(e.stopReason==='end_turn'&&answer===nodes.length-1&&answerNode&&typeof opts?.onFork==='function'&&Number.isFinite(seq)){
+        const footer=el('div','','message-footer')
+        if(answerStamp){
+          if(Array.isArray(answerNode.children)){
+            const idx=answerNode.children.indexOf(answerStamp)
+            if(idx>=0)answerNode.children.splice(idx,1)
+          }
+          footer.append(answerStamp)
+        }
+        const btn=el('button','','fork-btn')
+        btn.type='button'
+        btn.title='Chat ab hier forken'
+        btn.setAttribute?.('aria-label','Chat ab hier forken')
+        btn.dataset.afterSeq=String(seq)
+        btn.disabled=Boolean(opts.disabled)
+        const icon=forkIcon()
+        if(icon)btn.append(icon)
+        btn.append(el('span','Fork'))
+        btn.onclick=()=>opts.onFork(seq,btn)
+        footer.append(btn)
+        answerNode.append(footer)
+      }
       if(e.stopReason!=='end_turn')nodes.push(el('div',e.stopReason,'tool'))
       else if(start!=null&&answer===nodes.length-1){
         const seconds=Math.max(0,Math.round(time-start))
@@ -1092,6 +1186,8 @@ function historyNodes(data,feed){
         nodes.splice(first,0,header)
       }
       start=undefined
+      answer=undefined
+      answerNode=answerStamp=null
     }
   }
   flush()
@@ -1132,6 +1228,7 @@ function show(data,p) {
   const key=draftKey(), task=actions.get(key)
   const isHistory=!files&&!usage&&!secretsTab&&!scriptsTab&&Array.isArray(data)
   if(!lastView)show._ref=null
+  const forkDisabled=Boolean(p?.exclusive||actions.has(p?.id))
   if(isHistory){
     if(task?.requestId&&data.some(row=>row.event.requestId===task.requestId))task.accepted=true
     const entry=restored.get(key)
@@ -1141,7 +1238,7 @@ function show(data,p) {
       if(entry.text&&$('prompt').value===entry.text){$('prompt').value='';updateTurnActions()}
       if(entry.hadImages&&typeof setDraftImages==='function'){setDraftImages(key,[]);renderAttachments();updateTurnActions()}
     }
-    if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||''))return
+    if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||'')&&show._forkDisabled===forkDisabled)return
   }
   const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
   const filesChatsSnap=files?(p?.chats||[]).map(c=>[c.id,c.name,!!c.archived]):null
@@ -1155,6 +1252,7 @@ function show(data,p) {
     show._ref=data
     show._key=key
     show._task=task?.requestId||''
+    show._forkDisabled=forkDisabled
     lastView=key+':'+data.length
   }else{
     show._ref=null
@@ -1203,7 +1301,12 @@ function show(data,p) {
       row(new Date(entry.time*1000).toLocaleString('de-DE')+' · '+(entry.model||'Standardmodell'),entry.usage?fmt(entry.usage.totalTokens)+' Token':'Keine Messung')
     }
   } else {
-    nodes.push(...historyNodes(data,feed))
+    const forkOpts=typeof forkChat==='function'?{
+      onFork:(afterSeq,btn)=>forkChat(afterSeq,btn),
+      onOpenForkSource:cid=>{if(p?.chats?.some(c=>c.id===cid))select(p.id,cid)},
+      disabled:forkDisabled
+    }:null
+    nodes.push(...historyNodes(data,feed,forkOpts))
     if((task?.prompt||task?.previewImages?.length)&&!data.some(row=>row.event.requestId===task.requestId)){
       const pending=el('article',task.prompt||'','you pending')
       if(task.prompt)renderMessage(pending)
@@ -3196,6 +3299,7 @@ async function connect(credentials){
     if(typeof resetPrefetch==='function')resetPrefetch()
     expanded.clear()
     if(typeof regeneratingTitles!=='undefined')regeneratingTitles.clear()
+    forkingKey=''
     if(typeof resetMessageSearch==='function')resetMessageSearch()
     $('chatSearch').value=''
     $('showArchived').checked=false

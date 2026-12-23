@@ -288,7 +288,7 @@ def directory(chat_id):
 
 # Runs as runner, never as root. Serialize Git setup only, not the ACP processes.
 PREPARE = """
-import fcntl, json, os, signal, subprocess, sys
+import fcntl, json, os, shutil, signal, sqlite3, subprocess, sys
 from pathlib import Path
 root = Path.cwd()
 source = root / 'workspace'
@@ -338,7 +338,53 @@ def base_ref(repo):
             return ref
     return 'HEAD'
 
-def checkout(repo, path):
+def overlay_dirty(src_repo, dst_repo, skip_top=()):
+    raw = subprocess.check_output(
+        ['git', '-C', src_repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all']
+    )
+    tokens = raw.split(b'\\0')
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy = entry[:2].decode('ascii', 'replace')
+        rel = entry[3:].decode('utf-8', 'surrogateescape')
+        old_rel = None
+        if 'R' in xy or 'C' in xy:
+            if i < len(tokens):
+                old_rel = tokens[i].decode('utf-8', 'surrogateescape')
+                i += 1
+        for candidate in (old_rel, rel):
+            if not candidate:
+                continue
+            parts = Path(candidate).parts
+            if not parts or parts[0] in skip_top or '.git' in parts or '..' in parts:
+                continue
+            src = src_repo / candidate
+            dst = dst_repo / candidate
+            if src.is_symlink():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.is_symlink() or dst.is_file():
+                    dst.unlink()
+                elif dst.is_dir():
+                    shutil.rmtree(dst)
+                os.symlink(os.readlink(src), dst)
+            elif src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst)
+                elif dst.is_symlink():
+                    dst.unlink()
+                shutil.copy2(src, dst)
+            elif not src.exists():
+                if dst.is_symlink() or dst.is_file():
+                    dst.unlink()
+                elif dst.is_dir():
+                    shutil.rmtree(dst)
+
+def checkout(repo, path, fork_repo=None, skip_top=()):
     if (path / '.git').exists():
         git(path, 'rev-parse', '--git-dir')
         return
@@ -353,12 +399,69 @@ def checkout(repo, path):
         git(repo, 'update-ref', 'HEAD', commit, '0' * len(commit))
     if git(repo, 'branch', '--list', branch):
         git(repo, 'worktree', 'add', str(path), branch)
+    elif (fork_repo and (fork_repo / '.git').exists()
+          and subprocess.call(['git', '-C', fork_repo, 'rev-parse', '--verify', '--quiet', 'HEAD'],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0):
+        start = git(fork_repo, 'rev-parse', 'HEAD')
+        git(repo, 'worktree', 'add', '--no-track', '-b', branch, str(path), start)
+        overlay_dirty(fork_repo, path, skip_top=skip_top)
     else:
         git(repo, 'worktree', 'add', '--no-track', '-b', branch, str(path), base_ref(repo))
 
+def copy_agy_profile(src_cid, dst_cid):
+    agy_src = root / '.agy-chats' / src_cid / '.gemini' / 'antigravity-cli'
+    if not agy_src.is_dir():
+        return
+    dst_home = root / '.agy-chats' / dst_cid
+    agy_dst = dst_home / '.gemini' / 'antigravity-cli'
+    os.umask(0o077)
+    if agy_dst.exists():
+        shutil.rmtree(agy_dst)
+    agy_dst.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(dst_home, 0o700)
+    skip_dirs = {'daemon', 'crashes', 'persistent_terminals', 'builtin'}
+    for dirpath, dirs, files in os.walk(agy_src):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        rel_dir = Path(dirpath).relative_to(agy_src)
+        out_dir = agy_dst / rel_dir
+        out_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        for fname in files:
+            if fname.startswith('antigravity-oauth-token') or fname.endswith(('.lock', '.sock', '-wal', '-shm')):
+                continue
+            src_f = Path(dirpath) / fname
+            dst_f = out_dir / fname
+            if src_f.is_symlink():
+                os.symlink(os.readlink(src_f), dst_f)
+            elif not src_f.is_file():
+                continue
+            elif fname.endswith('.db'):
+                try:
+                    src_conn = sqlite3.connect(str(src_f))
+                    dst_conn = sqlite3.connect(str(dst_f))
+                    try:
+                        src_conn.backup(dst_conn)
+                    finally:
+                        dst_conn.close()
+                        src_conn.close()
+                except sqlite3.Error:
+                    if dst_f.exists():
+                        dst_f.unlink()
+                    shutil.copy2(src_f, dst_f)
+            else:
+                shutil.copy2(src_f, dst_f)
+
 if not (source / '.git').exists():
     git(source, 'init', '-q')
-repos, mode = json.loads(sys.argv[2]) if len(sys.argv) > 2 else ({}, 'worktree')
+payload = json.loads(sys.argv[2]) if len(sys.argv) > 2 else []
+repos = payload[0] if len(payload) > 0 else {}
+mode = payload[1] if len(payload) > 1 else 'worktree'
+fork_from = payload[2] if len(payload) > 2 else None
+seed_agy = bool(payload[3]) if len(payload) > 3 else False
+if fork_from is not None and fork_from != 'main' and (
+    not isinstance(fork_from, str) or not fork_from or not all(c in '0123456789abcdef' for c in fork_from)
+):
+    raise RuntimeError('Invalid fork source')
+fork_root = (source if fork_from == 'main' else trees / fork_from) if fork_from else None
 for name, spec in repos.items():
     path = source / name
     if path.is_symlink():
@@ -367,11 +470,16 @@ for name, spec in repos.items():
         args = ['--branch', spec['branch']] if spec.get('branch') else []
         git(source, 'clone', *args, '--', spec['url'], name)
 if cid != 'main' and mode == 'empty':
+    if not (target / '.git').exists() and fork_root and fork_root.is_dir():
+        shutil.copytree(fork_root, target, symlinks=True, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns('*.lock'))
     target.mkdir(exist_ok=True)
     if not (target / '.git').exists():
         git(target, 'init', '-q')
 elif cid != 'main':
-    checkout(source, target)
+    nested_names = {child.name for child in source.iterdir()
+                    if not child.is_symlink() and (child / '.git').is_dir()}
+    checkout(source, target, fork_repo=fork_root, skip_top=nested_names)
     # Mark completion only after all nested repositories were checked out.
     marker = Path(git(target, 'rev-parse', '--absolute-git-dir')) / 'controller-ready'
     if not marker.exists():
@@ -380,8 +488,11 @@ elif cid != 'main':
                 nested = target / child.name
                 if nested.is_symlink():
                     raise RuntimeError('Worktree path is a symlink')
-                checkout(child, nested)
+                nested_fork = (fork_root / child.name) if fork_root else None
+                checkout(child, nested, fork_repo=nested_fork)
         marker.touch()
+if seed_agy and fork_from:
+    copy_agy_profile(fork_from, cid)
 """
 
 
@@ -389,8 +500,12 @@ def connect(p, access=None, chat_id="main"):
     cwd = directory(chat_id)
     command = "cd /home/runner && runuser -u runner -- python3 -I -c "
     repos = specs.get(p.get("id"), {}).get("repositories", {})
-    mode = p.get("chats", {}).get(chat_id, {}).get("setup", "worktree")
-    args = shlex.join([PREPARE, chat_id, json.dumps([repos, mode])])
+    chat_meta = p.get("chats", {}).get(chat_id, {})
+    mode = chat_meta.get("setup", "worktree")
+    fork_info = chat_meta.get("fork") if not chat_meta.get("session") else None
+    fork_from = fork_info.get("sourceChatId") if isinstance(fork_info, dict) else None
+    seed_agy = bool(fork_from and p.get("auth") in ("google", "gemini-api-key"))
+    args = shlex.join([PREPARE, chat_id, json.dumps([repos, mode, fork_from, seed_agy])])
     subprocess.run(ssh(p, command + args),
                    check=True, timeout=300)
 

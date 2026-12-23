@@ -137,3 +137,44 @@ test('user messages with images render attachment buttons',()=>{
   assert.equal(nodes[0].children[0].children[0].cls,'chat-image')
   assert.equal(nodes[0].children[0].children[0].children[0].text,'foto.png')
 })
+
+test('completed agent replies render a fork button and forkedFrom renders a clickable divider',()=>{
+  const chunk=text=>({sessionUpdate:'agent_message_chunk',content:{type:'text',text}})
+  const rows=[
+    {seq:1,time:100,event:{role:'user',text:'Hallo'}},
+    {seq:2,time:101,event:chunk('Antwort 1')},
+    {seq:3,time:105,event:{stopReason:'end_turn'}},
+    {seq:4,time:106,event:{forkedFrom:{chatId:'main',chatName:'Hauptchat',afterSeq:3}}},
+    {seq:5,time:110,event:{role:'user',text:'Weiter'}},
+    {seq:6,time:111,event:chunk('Antwort 2')}
+  ]
+  const forked=[], opened=[]
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]},{
+    onFork:(afterSeq,btn)=>forked.push({afterSeq,label:btn.children[0].text}),
+    onOpenForkSource:cid=>opened.push(cid)
+  })
+  // Turn 1: user, steps, agent (with footer containing time + Fork button)
+  const firstAgent=nodes[2]
+  assert.equal(firstAgent.cls,'agent')
+  const footer=firstAgent.children.find(c=>c.cls==='message-footer')
+  assert.ok(footer)
+  const forkBtn=footer.children.find(c=>c.cls==='fork-btn')
+  assert.ok(forkBtn)
+  assert.equal(forkBtn.dataset.afterSeq,'3')
+  forkBtn.onclick()
+  assert.deepEqual(forked,[{afterSeq:3,label:'Fork'}])
+
+  // Fork divider links back to source chat
+  const divider=nodes[3]
+  assert.equal(divider.cls,'fork-divider')
+  const sourceBtn=divider.children[0]
+  assert.equal(sourceBtn.cls,'fork-source-link')
+  assert.equal(sourceBtn.children[0].text,'Geforkt aus „Hauptchat“')
+  sourceBtn.onclick()
+  assert.deepEqual(opened,['main'])
+
+  // Turn 2 (still streaming, no stopReason yet): NO fork button
+  const secondAgent=nodes[5]
+  assert.equal(secondAgent.cls,'agent')
+  assert.equal(secondAgent.children.find(c=>c.cls==='message-footer'),undefined)
+})

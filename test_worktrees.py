@@ -161,3 +161,79 @@ class Worktrees(unittest.TestCase):
 
             a = prepare("aaa")
             self.assertEqual((a / "demo/file").read_text(), "local")
+
+    def test_fork_worktree_copies_commits_dirty_files_and_agy_profile(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main = root / "workspace"
+            main.mkdir()
+
+            def run(*cmd, cwd=root):
+                return subprocess.check_output(cmd, cwd=cwd, text=True).strip()
+
+            def commit(repo, filename, text, msg):
+                (repo / filename).write_text(text)
+                run("git", "add", filename, cwd=repo)
+                run("git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                    "commit", "-qm", msg, cwd=repo)
+
+            repo = main / "demo"
+            repo.mkdir()
+            run("git", "init", "-q", cwd=repo)
+            commit(repo, "file.txt", "base", "base")
+            commit(repo, "remove-me.txt", "old", "add remove-me")
+
+            # Prepare source chat aaa, add a commit + uncommitted edit + untracked file + deletion.
+            run(sys.executable, "-I", "-c", worker.PREPARE, "aaa")
+            a_repo = root / "worktrees/aaa/demo"
+            commit(a_repo, "file.txt", "committed-in-aaa", "aaa commit")
+            (a_repo / "file.txt").write_text("dirty-in-aaa")
+            (a_repo / "new.txt").write_text("untracked-in-aaa")
+            (a_repo / "remove-me.txt").unlink()
+
+            # Seed an Antigravity profile for aaa (with SQLite DB and an OAuth token that MUST NOT be copied).
+            agy_src = root / ".agy-chats/aaa/.gemini/antigravity-cli"
+            (agy_src / "conversations").mkdir(parents=True)
+            (agy_src / "daemon").mkdir(parents=True)
+            (agy_src / "daemon/sock").write_text("skip")
+            (agy_src / "antigravity-oauth-token").write_text("secret-token")
+            (agy_src / "antigravity-oauth-token-unified").write_text("secret-unified")
+            (agy_src / "jetski_state.pbtxt").write_text("state: 1")
+            conn = sqlite3.connect(agy_src / "conversations/s1.db")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE t(x TEXT)")
+            conn.execute("INSERT INTO t VALUES('hello')")
+            conn.commit()
+            conn.close()
+
+            # Fork bbb from aaa with seed_agy=True.
+            run(
+                sys.executable,
+                "-I",
+                "-c",
+                worker.PREPARE,
+                "bbb",
+                json.dumps([{}, "worktree", "aaa", True]),
+            )
+            b_repo = root / "worktrees/bbb/demo"
+            self.assertEqual(run("git", "branch", "--show-current", cwd=b_repo), "chat/bbb")
+            self.assertEqual(run("git", "rev-parse", "HEAD", cwd=b_repo), run("git", "rev-parse", "HEAD", cwd=a_repo))
+            self.assertEqual((b_repo / "file.txt").read_text(), "dirty-in-aaa")
+            self.assertEqual((b_repo / "new.txt").read_text(), "untracked-in-aaa")
+            self.assertFalse((b_repo / "remove-me.txt").exists())
+
+            # Modifying bbb does not affect aaa.
+            (b_repo / "file.txt").write_text("changed-in-bbb")
+            self.assertEqual((a_repo / "file.txt").read_text(), "dirty-in-aaa")
+
+            # Antigravity profile copied cleanly without OAuth tokens or daemon dir.
+            agy_dst = root / ".agy-chats/bbb/.gemini/antigravity-cli"
+            self.assertEqual((agy_dst / "jetski_state.pbtxt").read_text(), "state: 1")
+            self.assertFalse((agy_dst / "antigravity-oauth-token").exists())
+            self.assertFalse((agy_dst / "antigravity-oauth-token-unified").exists())
+            self.assertFalse((agy_dst / "daemon").exists())
+            conn2 = sqlite3.connect(agy_dst / "conversations/s1.db")
+            self.assertEqual(conn2.execute("SELECT x FROM t").fetchall(), [("hello",)])
+            conn2.close()
