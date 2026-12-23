@@ -1,16 +1,21 @@
-{ pkgs, network }:
+{ pkgs, network, cachix ? null }:
 let
   installer = import (pkgs.path + "/nixos/lib/eval-config.nix") {
     system = "x86_64-linux";
     modules = [
       network
-      ({ modulesPath, pkgs, ... }: {
+      ({ modulesPath, pkgs, lib, ... }: {
         imports = [
           (modulesPath + "/profiles/qemu-guest.nix")
           (modulesPath + "/installer/netboot/netboot.nix")
         ];
         system.stateVersion = "26.05";
-        environment.systemPackages = [ pkgs.parted pkgs.util-linux pkgs.gzip ];
+        environment.systemPackages = [ pkgs.parted pkgs.util-linux pkgs.gzip ]
+          ++ lib.optionals (cachix != null) [ pkgs.e2fsprogs pkgs.nixos-install-tools ];
+        nix.settings = lib.mkIf (cachix != null) {
+          extra-substituters = [ "https://${cachix.name}.cachix.org" ];
+          extra-trusted-public-keys = [ cachix.publicKey ];
+        };
         services.openssh = {
           enable = true;
           ports = [ 2222 ];

@@ -27,13 +27,13 @@ let
   inputs = builtins.attrNames (builtins.getContext aiWorkerManifest.text);
 in
 assert manifest.one.location == "hel1";
-assert manifest.one.image == manifest.two.image;
-assert manifest.one.image == toString artifacts.base;
+assert !(builtins.hasAttr "image" manifest.one);
+assert !(builtins.hasAttr "image" manifest.two);
+assert !(builtins.hasAttr "base" artifacts);
 assert manifest.one.installer == toString artifacts.installer;
 assert manifest.one.targetSystem == toString artifacts.project-one;
 assert manifest.two.targetSystem == toString artifacts.project-two;
 assert manifest.one.targetSystem != manifest.two.targetSystem;
-assert builtins.length inputs == 2;
-assert builtins.elem artifacts.base.drvPath inputs;
+assert builtins.length inputs == 1;
 assert builtins.elem artifacts.installer.drvPath inputs;
 true

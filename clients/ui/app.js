@@ -16,12 +16,17 @@ function resetAntigravityModels(){
 }
 const steps={
   sending:'Nachricht wird gesendet',auth:'Anmeldung wird geprüft',restore:'Sicherung wird geladen',
-  start:'VM startet',setup:'Arbeitsumgebung wird eingerichtet',connect:'Agent verbindet sich',
+  start:'VM startet',setup:'Arbeitsumgebung wird eingerichtet',
+  bootstrap:'Bootstrap-VM startet',installer:'NixOS-Installer startet',
+  image:'Systemimage wird geschrieben',boot:'NixOS startet',
+  system:'Projektsystem wird geladen',unpack:'Sicherung wird entpackt',
+  secrets:'Secrets werden synchronisiert',connect:'Agent verbindet sich',
   session:'Sitzung wird geöffnet',working:'Agent arbeitet',thinking:'Agent denkt nach',
   tool:'Agent führt ein Werkzeug aus',answer:'Agent antwortet'
 }
 function tick(){
-  const start=selectedChat()?.progress?.started||actions.get(draftKey())?.started
+  const p=project()
+  const start=selectedChat()?.progress?.started||(p?.exclusive?p.progress?.started:null)||actions.get(draftKey())?.started
   if(!start)return
   const seconds=Math.max(0,Math.floor(Date.now()/1000-start))
   $('elapsed').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
@@ -929,10 +934,11 @@ function render(){
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   if(auth==='google'||auth==='gemini-api-key')loadAntigravityModels(auth)
   renderModels({...p,...(chat||{})},busy)
-  $('progress').hidden=!(progress||task?.prompt)
-  $('step').textContent=progress?.question?'Rückfrage offen':steps[progress?.step]||steps.sending
+  const viewProgress=progress||(p.exclusive?p.progress:null)
+  $('progress').hidden=!(viewProgress||task?.prompt)
+  $('step').textContent=viewProgress?.question?'Rückfrage offen':steps[viewProgress?.step]||steps.sending
   tick()
-  $('hint').textContent=busy?(task?.label||(progress?'':'Auftrag läuft …')):
+  $('hint').textContent=busy?(task?.label||(viewProgress?'':'Auftrag läuft …')):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
     'Automatischer Stopp nach '+(p.idle_minutes||30)+' Min. ohne Aktivität.'
   const mode=$('permissionMode')

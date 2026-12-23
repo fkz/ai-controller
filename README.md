@@ -339,7 +339,7 @@ Pro Start wird eine x86_64-VM mit kostenpflichtiger öffentlicher IPv4 und ohne 
 
 Jeder neue Worker benötigt Zeit für die Übertragung und ausreichend RAM für den Installer. Es entstehen keine neuen Hetzner-Snapshots. Bestehende Snapshots bleiben unberührt. Bei fehlgeschlagener Erstinstallation versucht der Controller, die neue VM zu löschen. Nach einem unterbrochenen Start mit Status `starting` gegebenenfalls das Projekt stoppen und neu starten. Bestehende VMs werden nicht neu beschrieben.
 
-#### Optionales gemeinsames Image mit Cachix
+#### Direktinstallation mit Cachix (ohne Disk-Image)
 
 ```nix
 services.ai-controller.worker.cachix = {
@@ -348,8 +348,8 @@ services.ai-controller.worker.cachix = {
 };
 ```
 
-Der Cache muss öffentlich lesbar sein. Den vollständigen öffentlichen Schlüssel aus Cachix eintragen. Der Controller und die Worker vertrauen diesem Schlüssel für Nix-Store-Pfade. Das Schreib-Token bleibt ausschließlich in der CI. Keine vertraulichen Dateien in Worker-Konfigurationen einbetten.
+Der Cache muss öffentlich lesbar sein. Den vollständigen öffentlichen Schlüssel aus Cachix eintragen. Der Controller und der RAM-Installer vertrauen diesem Schlüssel für Nix-Store-Pfade. Das Schreib-Token bleibt ausschließlich in der CI. Keine vertraulichen Dateien in Worker-Konfigurationen einbetten.
 
-Im Cache-Modus bestimmt `worker.configuration` das gemeinsame Basisimage. Die CI baut `config.system.build.aiWorkerArtifacts` mit dem Installer, genau einem Basisimage und den Systemen einschließlich `projects.<id>.vm.configuration`. Den gesamten Ergebnisbaum mit `cachix push` veröffentlichen. Der Controller referenziert pro Projekt nur den Zielpfad als Text. Die Worker laden fehlende signierte Store-Pfade direkt herunter. Bei einem abweichenden System aktivieren sie dessen Bootkonfiguration und starten neu. Erst nach Prüfung des gebooteten Systempfads beginnt die Wiederherstellung. Bei fehlenden Cache-Einträgen bricht der Start ab.
+Im Cache-Modus baut die CI `config.system.build.aiWorkerArtifacts` mit dem RAM-Installer und den projektspezifischen NixOS-Systemen (`projects.<id>.vm.configuration`) – **ohne** `worker.img.gz`-Disk-Image und ohne QEMU/KVM-Image-Build. Den gesamten Ergebnisbaum mit `cachix push` veröffentlichen. Der Controller speichert lokal nur noch den RAM-Installer und referenziert pro Projekt den Zielpfad (`targetSystem`) als Text. Der RAM-Installer partitioniert `/dev/sda`, installiert das signierte Zielsystem per `nix-store --store /mnt --realise` und `nixos-install --system` direkt aus Cachix und `cache.nixos.org` und bootet einmalig direkt ins fertige Projektsystem. Erst nach Prüfung des gebooteten Systempfads beginnt die Wiederherstellung. Bei fehlenden Cache-Einträgen bricht der Start ab.
 
-Ohne `worker.cachix` bleibt der bisherige Modus mit projektspezifischen Images aktiv.
+Ohne `worker.cachix` bleibt der bisherige Modus mit projektspezifischen Disk-Images (`worker.img.gz`) aktiv.

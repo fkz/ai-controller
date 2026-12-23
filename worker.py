@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -17,6 +18,27 @@ import urllib.parse
 SECRETS = Path(os.getenv("CREDENTIALS_DIRECTORY", ".secrets")).resolve()
 STATE = Path(".state").resolve()
 SSH_KEY = STATE / "worker"
+_progress = threading.local()
+
+
+@contextlib.contextmanager
+def track_progress(callback):
+    prev = getattr(_progress, "callback", None)
+    _progress.callback = callback
+    try:
+        yield
+    finally:
+        if prev is None:
+            if hasattr(_progress, "callback"):
+                del _progress.callback
+        else:
+            _progress.callback = prev
+
+
+def _report(step):
+    cb = getattr(_progress, "callback", None)
+    if cb:
+        cb(step)
 CODEX_SETUP = """    apt-get install -y git npm
     npm install -g node@22
     export PATH=/usr/local/bin:$PATH
@@ -174,6 +196,18 @@ def worker_firewall(address):
         return matches[0]["id"]
 
 
+def is_nixos(spec):
+    return bool(spec and (spec.get("image") or spec.get("targetSystem")))
+
+
+def validate_target_system(target):
+    if not isinstance(target, str) or not re.fullmatch(
+        r"/nix/store/[a-z0-9]{32}-nixos-system-[a-zA-Z0-9+._-]+", target
+    ):
+        raise ValueError("Invalid worker system path")
+    return target
+
+
 def create(p):
     spec = specs.get(p["id"], {})
     setup = CODEX_SETUP + "\n" + ANTIGRAVITY_SETUP
@@ -181,7 +215,7 @@ def create(p):
         setup += "\n    apt-get install -y -- " + shlex.join(spec["packages"])
     boot = dict(image="ubuntu-24.04", user_data=BOOT.format(
         setup=setup, key=SSH_KEY.with_suffix(".pub").read_text().strip()))
-    if spec.get("image"):
+    if is_nixos(spec):
         boot = dict(image="ubuntu-24.04", firewalls=[dict(firewall=worker_firewall(controller_address(spec)))],
                     public_net=dict(enable_ipv4=True, enable_ipv6=False),
                     user_data="#cloud-config\ndisable_root: false\nwrite_files:\n"
@@ -239,22 +273,29 @@ def wait_ready(p, target=None):
 
 
 def ready(p, archive=None):
-    wait_ready(p)
-    target = specs.get(p.get("id"), {}).get("targetSystem")
+    spec = specs.get(p.get("id"), {})
+    _report("boot" if is_nixos(spec) else "setup")
+    target = spec.get("targetSystem")
     if target:
-        if not re.fullmatch(r"/nix/store/[a-z0-9]{32}-nixos-system-[a-zA-Z0-9+._-]+", target):
-            raise ValueError("Invalid worker system path")
-        # A store path alone permits substitution but no local build.
-        command = f"""set -eu
+        validate_target_system(target)
+    if target and not spec.get("image"):
+        wait_ready(p, target)
+    else:
+        wait_ready(p)
+        if target:
+            _report("system")
+            # A store path alone permits substitution but no local build.
+            command = f"""set -eu
 if [ "$(readlink -f /run/booted-system)" != "{target}" ]; then
     nix-store --realise {target}
     nix-env --profile /nix/var/nix/profiles/system --set {target}
     {target}/bin/switch-to-configuration boot
     systemd-run --on-active=2s /run/current-system/sw/bin/systemctl reboot
 fi"""
-        subprocess.run(ssh(p, command), check=True, timeout=1800)
-        wait_ready(p, target)
+            subprocess.run(ssh(p, command), check=True, timeout=1800)
+            wait_ready(p, target)
     if archive:
+        _report("unpack")
         with archive.open("rb") as f:
             subprocess.run(
                 ssh(
@@ -617,7 +658,7 @@ print(max(0, int(time.time() - latest)))
     return int(subprocess.check_output(ssh(p, cmd), timeout=45))
 
 
-def write_image(builder, path, key, instance):
+def _wait_ram_installer(builder, instance):
     # Require this instance’s RAM installer and a completely unmounted disk.
     probe = (f"grep -qw ai_instance={shlex.quote(instance)} /proc/cmdline && "
              'test -b /dev/sda && mounts=$(lsblk -nr -o MOUNTPOINT /dev/sda) '
@@ -625,10 +666,14 @@ def write_image(builder, path, key, instance):
     for _ in range(60):
         if subprocess.run(ssh(builder, probe), stderr=subprocess.DEVNULL,
                           timeout=20).returncode == 0:
-            break
+            return probe
         time.sleep(3)
-    else:
-        raise TimeoutError("RAM installer unavailable or disk mounted")
+    raise TimeoutError("RAM installer unavailable or disk mounted")
+
+
+def write_image(builder, path, key, instance):
+    probe = _wait_ram_installer(builder, instance)
+    _report("image")
     script = """set -euo pipefail
 gzip -dc | dd of=/dev/sda bs=4M conv=fsync
 partprobe /dev/sda
@@ -647,9 +692,39 @@ sync"""
                        stdin=stream, check=True, timeout=3600)
 
 
+def install_system(builder, target, key, instance):
+    validate_target_system(target)
+    probe = _wait_ram_installer(builder, instance)
+    _report("system")
+    script = f"""set -euo pipefail
+wipefs -a /dev/sda
+parted -s /dev/sda -- mklabel msdos mkpart primary ext4 1MiB 100% set 1 boot on
+partprobe /dev/sda
+udevadm settle
+mkfs.ext4 -F -L nixos /dev/sda1
+udevadm settle
+mkdir -p /mnt
+chmod 755 /mnt
+mount /dev/sda1 /mnt
+mkdir -p /mnt/tmp
+chmod 1777 /mnt/tmp
+export TMPDIR=/mnt/tmp
+NIX_REMOTE= nix-store --store /mnt --extra-substituters 'auto?trusted=1' --realise {shlex.quote(target)}
+NIX_REMOTE= nixos-install --root /mnt --system {shlex.quote(target)} --no-channel-copy --no-root-passwd
+install -Dm600 /var/lib/ai-controller.nft /mnt/var/lib/ai-controller.nft
+install -d -m700 /mnt/root/.ssh
+printf '%s\\n' {shlex.quote(key)} > /mnt/root/.ssh/authorized_keys
+chmod 600 /mnt/root/.ssh/authorized_keys
+umount -R /mnt
+sync"""
+    script = probe + " || exit 1\n" + script
+    subprocess.run(ssh(builder, "bash -c " + shlex.quote(script)),
+                   check=True, timeout=3600)
+
+
 def address(p, server):
     spec = specs.get(p["id"], {})
-    if not spec.get("image"):
+    if not is_nixos(spec):
         return server["public_net"]["ipv4"]["ip"]
     for _ in range(30):
         net = server["public_net"]
@@ -667,8 +742,11 @@ def address(p, server):
 
 def install(p):
     spec = specs[p["id"]]
+    if spec.get("targetSystem") and not spec.get("image"):
+        validate_target_system(spec["targetSystem"])
     instance = p["instance"]
     bootstrap = dict(p, instance="bootstrap-" + instance)
+    _report("bootstrap")
     probe = 'test "$(cat /etc/ai-instance)" = ' + shlex.quote(instance)
     for _ in range(90):
         if subprocess.run(ssh(bootstrap, probe), stderr=subprocess.DEVNULL,
@@ -677,6 +755,7 @@ def install(p):
         time.sleep(3)
     else:
         raise TimeoutError("IPv4 bootstrap SSH unavailable")
+    _report("installer")
     key = " ".join(SSH_KEY.with_suffix(".pub").read_text().split()[:2])
     args = shlex.join([key.split()[1], instance, controller_address(spec)])
     command = (probe + " && tar --no-same-owner --no-overwrite-dir -xf - -C / && "
@@ -684,7 +763,10 @@ def install(p):
     with open(spec["installer"], "rb") as stream:
         subprocess.run(ssh(bootstrap, command), stdin=stream, timeout=1800, check=True)
     installer = dict(p, instance="installer-" + instance, port=2222)
-    write_image(installer, spec["image"], key, instance)
+    if spec.get("targetSystem") and not spec.get("image"):
+        install_system(installer, spec["targetSystem"], key, instance)
+    else:
+        write_image(installer, spec["image"], key, instance)
     subprocess.run(ssh(installer, "systemctl reboot --no-block"), check=True, timeout=30)
 
 

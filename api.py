@@ -47,6 +47,7 @@ if IDLE_SECONDS < 60:
     raise ValueError("IDLE_MINUTES must be positive")
 locks = {}
 active = {}
+project_progress = {}
 admission = threading.Lock()
 writers = {}
 boot_locks = {}
@@ -228,6 +229,8 @@ def operation(pid, action, cid):
         if action == "chat":
             active[key] = dict(step="auth", started=time.time())
             turn.cid = cid
+        elif action == "start":
+            project_progress[pid] = dict(step="start", started=time.time())
     try:
         yield
     finally:
@@ -235,6 +238,8 @@ def operation(pid, action, cid):
             if action == "chat":
                 active.pop(key)
                 del turn.cid
+            elif action == "start":
+                project_progress.pop(pid, None)
             if shared:
                 leases[pid] -= 1
             if not shared or not leases[pid]:
@@ -246,9 +251,13 @@ def writer(pid):
 
 
 def phase(p, step):
-    state = active.get((p["id"], getattr(turn, "cid", None)))
+    pid = p["id"]
+    state = active.get((pid, getattr(turn, "cid", None)))
     if state:
         state["step"] = step
+    proj_state = project_progress.get(pid)
+    if proj_state:
+        proj_state["step"] = step
 
 
 db_lock = threading.Lock()
@@ -1005,14 +1014,15 @@ def start(p):
             else time.time()
         )
         event(p, dict(vmEvent="start", vm=p["vm"], at=at))
-        nixos = bool(worker.specs.get(p["id"], {}).get("image"))
+        nixos = worker.is_nixos(worker.specs.get(p["id"]))
         try:
             p["ip"] = worker.address(p, server)
             checkpoint("starting")
-            phase(p, "setup")
-            if nixos and fresh:
-                worker.install(p)
-            worker.ready(p, archive)
+            phase(p, "bootstrap" if (nixos and fresh) else ("boot" if nixos else "setup"))
+            with worker.track_progress(lambda step: phase(p, step)):
+                if nixos and fresh:
+                    worker.install(p)
+                worker.ready(p, archive)
         except Exception:
             # Never repeat a disk write on a recovered or existing server.
             if nixos and fresh:
@@ -1020,6 +1030,7 @@ def start(p):
             raise
         checkpoint("running")
         if p.get("secrets"):
+            phase(p, "secrets")
             sync_project_secrets(p)
 
 
@@ -3513,6 +3524,7 @@ def public(p, catalog_cache=None, all_projects=None):
             cid: {k: v for k, v in state.items() if not k.startswith("_")}
             for (project, cid), state in active.items() if project == pid
         }
+        proj_prog = dict(project_progress[pid]) if pid in project_progress else None
         busy = pid in locks and locks[pid].locked()
     chats = [{"id": "main", "name": p.get("main_name", "Hauptchat"), "progress": running.get("main")}]
     for cid, item in p.get("chats", {}).items():
@@ -3577,7 +3589,7 @@ def public(p, catalog_cache=None, all_projects=None):
         "agent": p.get("agent", "codex"),
         "auth": p.get("auth", "api-key"),
         "busy": busy,
-        "progress": next(iter(running.values()), None),
+        "progress": next(iter(running.values()), None) or proj_prog,
         "idle_minutes": IDLE_SECONDS // 60,
     }
 

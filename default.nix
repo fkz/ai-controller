@@ -15,9 +15,12 @@ let
   cfg = config.services.ai-controller;
   net = cfg.network;
   network = ./worker-network.nix;
-  installer = import ./installer.nix { inherit pkgs network; };
   cache = cfg.worker.cachix;
   cached = cfg.worker.enable && cache != null;
+  installer = import ./installer.nix {
+    inherit pkgs network;
+    cachix = if cached then cache else null;
+  };
   cacheSettings = {
     extra-substituters = [ "https://${cache.name}.cachix.org" ];
     extra-trusted-public-keys = [ cache.publicKey ];
@@ -28,13 +31,13 @@ let
       ++ lib.optional cached { nix.settings = cacheSettings; }
       ++ extra;
   };
-  base = workerSystem [];
   systems = lib.mapAttrs (_: project: workerSystem [ project.vm.configuration ]) cfg.projects;
   projectConfig = lib.mapAttrs (id: project:
     removeAttrs project [ "vm" ] // lib.optionalAttrs cfg.worker.enable {
       inherit (net) controllerAddress;
       installer = toString installer;
-      image = toString (if cached then base.image else systems.${id}.image);
+    } // lib.optionalAttrs (cfg.worker.enable && !cached) {
+      image = toString systems.${id}.image;
     } // lib.optionalAttrs cached {
       # Only the worker should realise the project closure.
       targetSystem = builtins.unsafeDiscardStringContext (toString systems.${id}.toplevel);
@@ -230,7 +233,6 @@ in {
   config.system.build.aiWorkerArtifacts = lib.mkIf cached (pkgs.linkFarm "ai-worker-artifacts" (
     [
       { name = "installer"; path = installer; }
-      { name = "base"; path = base.image; }
     ] ++ lib.mapAttrsToList (id: system: {
       name = "project-${id}";
       path = system.toplevel;

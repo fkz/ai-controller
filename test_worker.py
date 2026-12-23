@@ -78,7 +78,10 @@ class IPv4Worker(unittest.TestCase):
 
     @patch("worker.subprocess.run", return_value=Mock(returncode=0))
     def test_install(self, run):
-        worker.install(self.project)
+        seen = []
+        with worker.track_progress(seen.append):
+            worker.install(self.project)
+        self.assertEqual(seen, ["bootstrap", "installer", "image"])
         commands = [c.args[0] for c in run.call_args_list]
         self.assertIn("-oHostKeyAlias=bootstrap-abc", commands[0])
         # Extracting a Nix-built archive must not change /root ownership.
@@ -106,7 +109,10 @@ class IPv4Worker(unittest.TestCase):
         worker.specs["demo"]["targetSystem"] = target
         archive = worker.SSH_KEY.parent / "state.tar.gz"
         archive.touch()
-        worker.ready(self.project, archive)
+        seen = []
+        with worker.track_progress(seen.append):
+            worker.ready(self.project, archive)
+        self.assertEqual(seen, ["boot", "system", "unpack"])
         commands = [c.args[0][-1] for c in run.call_args_list]
         self.assertIn("nix-store --realise " + target, commands[1])
         self.assertIn("switch-to-configuration boot", commands[1])
@@ -119,4 +125,51 @@ class IPv4Worker(unittest.TestCase):
         worker.specs["demo"]["targetSystem"] = "/tmp/untrusted"
         with self.assertRaises(ValueError):
             worker.ready(self.project)
-        run.assert_called_once()
+        run.assert_not_called()
+
+    @patch("worker.subprocess.run", return_value=Mock(returncode=0))
+    def test_direct_cachix_install_without_image(self, run):
+        target = "/nix/store/" + "b" * 32 + "-nixos-system-demo-26.05"
+        worker.specs["demo"].pop("image")
+        worker.specs["demo"]["targetSystem"] = target
+
+        # Direct Cachix install partitions /dev/sda and installs targetSystem straight onto /mnt
+        seen_install = []
+        with worker.track_progress(seen_install.append):
+            worker.install(self.project)
+        self.assertEqual(seen_install, ["bootstrap", "installer", "system"])
+        commands = [c.args[0] for c in run.call_args_list]
+        self.assertIn("-oHostKeyAlias=bootstrap-abc", commands[0])
+        self.assertIn("ai-launch test abc 9.9.9.9", commands[1][-1])
+        self.assertIn("2222", commands[2])
+        install_script = commands[3][-1]
+        self.assertIn("parted -s /dev/sda", install_script)
+        self.assertIn("mkfs.ext4 -F -L nixos /dev/sda1", install_script)
+        self.assertIn("nix-store --store /mnt", install_script)
+        self.assertIn(target, install_script)
+        self.assertIn("nixos-install --root /mnt --system", install_script)
+        self.assertIn("--no-root-passwd", install_script)
+        self.assertIn("umount -R /mnt", install_script)
+        self.assertIn("reboot", commands[4][-1])
+
+        # Ready verifies the booted targetSystem directly without a second reboot, then unpacks backup
+        run.reset_mock()
+        archive = worker.SSH_KEY.parent / "state.tar.gz"
+        archive.touch()
+        seen_ready = []
+        with worker.track_progress(seen_ready.append):
+            worker.ready(self.project, archive)
+        self.assertEqual(seen_ready, ["boot", "unpack"])
+        ready_cmds = [c.args[0][-1] for c in run.call_args_list]
+        self.assertEqual(len(ready_cmds), 2)
+        self.assertIn("/run/booted-system", ready_cmds[0])
+        self.assertIn(target, ready_cmds[0])
+        self.assertIn("tar xzf", ready_cmds[1])
+
+    @patch("worker.subprocess.run", return_value=Mock(returncode=0))
+    def test_direct_cachix_rejects_invalid_target_before_ssh(self, run):
+        worker.specs["demo"].pop("image")
+        worker.specs["demo"]["targetSystem"] = "/tmp/untrusted"
+        with self.assertRaises(ValueError):
+            worker.install(self.project)
+        run.assert_not_called()
