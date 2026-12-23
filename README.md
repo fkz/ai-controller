@@ -148,6 +148,43 @@ Wenn ein Projekt Aktionen wie ein Deployment ausführen soll, **ohne** dass der 
   - **Worker-VM (isoliert)**: Das Skript läuft per SSH-Standardeingabe getrennt vom Benutzer `runner` in einem privaten `0700`-Verzeichnis unter `/run/ai-scripts/` (RAM-basiert, für `runner` unlesbar, nach Laufende sofort gelöscht) mit Zugriff auf den jeweiligen Projekt-Workspace bzw. Chat-Worktree und die VM-Tools. *Hinweis*: Führt ein Worker-Skript Dateien aus dem Workspace aus (z. B. `Makefile` oder `package.json`), könnte der Agent diese zuvor verändert haben.
 - **Freigabe, MCP & Redigierung**: Über denselben MCP-Tunnel stehen dem Agenten `list_scripts` (nur aktivierte Skripte ohne Quellcode oder Secret-Namen/-Werte) und `run_script` bereit. Standardmäßig fragt der Controller vor jeder Ausführung interaktiv im Chat (und per Benachrichtigung) nach – optional pro Projekt auf **Ohne Rückfrage** schaltbar. Skripte lassen sich außerdem jederzeit manuell im Reiter **Skripte** starten. Alle gebundenen Secret-Werte (inkl. Base64-, URL-kodierter und `.env`-Teilwerte) werden vor der Rückgabe aus `stdout` und `stderr` automatisch durch `[REDACTED]` ersetzt.
 
+### Cron-Jobs, Ausführungsverlauf und KI-Trigger (`ai-chat`)
+
+Wiederkehrende Aufgaben werden deklarativ über `services.ai-controller.cronJobs` (bzw. `AI_CRON_JOBS`) konfiguriert und verweisen immer auf ein deklariertes Skript aus `services.ai-controller.scripts`. Dadurch laufen Prüfungen zunächst deterministisch und ohne VM- oder KI-Kosten auf dem Controller.
+
+```nix
+services.ai-controller = {
+  scripts.check-issues = {
+    description = "Prüft neue Meldungen und triggert bei Bedarf einen KI-Chat";
+    target = "controller";
+    secrets = [ "github-token" ];
+    content = ''
+      #!/bin/sh
+      set -eu
+      # Deterministische Prüfung (ohne KI) ...
+      if [ -n "''${FOUND:-}" ]; then
+        printf '%s\n' "$FOUND" | ai-chat \
+          --project werkstatt \
+          --new-chat \
+          --title "Neue Meldungen" \
+          --stdin
+      fi
+    '';
+  };
+  cronJobs.check-issues = {
+    description = "Alle 15 Minuten nach neuen Meldungen suchen";
+    schedule = "*/15 * * * *"; # 5-Feld-Cron oder @hourly/@daily/@weekly/@monthly
+    timezone = "Europe/Berlin";
+    script = "check-issues";
+    project = "werkstatt"; # optionales Standardprojekt ($AI_PROJECT_ID)
+  };
+};
+```
+
+- **KI-Chats aus Skripten triggern (`ai-chat`)**: Bei jedem Controller-Skriptlauf stellt der Controller das Hilfsprogramm `ai-chat` im `PATH` bereit, abgesichert über einen kurzlebigen, auf diesen einzelnen Skriptlauf begrenzten Loopback-Token (`AI_TRIGGER_TOKEN`, maximal 10 Trigger pro Lauf, automatisch aus Ausgaben redigiert und nach Laufende sofort ungültig). Optionen: `--project <id>` (Standard `$AI_PROJECT_ID`), `--new-chat` (Standard) oder `--chat <id>` (z. B. `main`), `--title`, `--auth`, `--model`, `--effort`, `--permission-mode`, `--prompt <text>` sowie `--stdin` (oder direkt per Pipe). Standardmäßig startet der KI-Turn asynchron im Hintergrund; nach Abschluss erscheint der Chat wie gewohnt unter **Aufmerksamkeit** inklusive Benachrichtigung. Mit `ai-chat --list-projects` lassen sich die verfügbaren Projekte als JSON abfragen.
+- **Worker-Skripte in Cron-Jobs**: Zielt ein referenziertes Skript auf `target = "worker"`, wird ein zugeordnetes `project` benötigt. Standardmäßig bleibt `startVm = false`, sodass eine gestoppte VM nicht unerwartet kostenpflichtig gestartet wird; mit `startVm = true` startet der Controller die VM bei Bedarf automatisch.
+- **Verlauf & UI-Steuerung**: Alle Skript-Ausführungen (Cron, manuell und per Agent) werden dauerhaft in SQLite (`script_runs`, die letzten 500 Läufe) mit Zeitstempel, Auslöser, Exit-Code, Dauer, redigierter Ausgabe und direkt anklickbaren Links zu ausgelösten KI-Chats protokolliert. Über das Uhr-Symbol in der Seitenleiste (**Einstellungen → Cron-Jobs**, `GET/POST /projects/cron`, `GET /projects/script-runs`) sowie im Projekt-Reiter **Skripte** lassen sich Cron-Jobs einsehen, pausieren/aktivieren und manuell anstoßen.
+
 ## Automatischer Stopp
 
 Der Controller prüft jede Minute auf Inaktivität. Standard sind 30 Minuten ab Abschluss des letzten Starts oder Chat-Turns. Änderungen im Arbeitsverzeichnis einschließlich neuer, geänderter oder gelöschter Dateien verlängern die Frist. Die Prüfung verwendet Dateimetadaten auf der VM. Laufende Chat-Turns sind geschützt. Lesezugriffe der Apps auf den Verlauf verlängern die Frist nicht. Eine ACP-Verbindung ohne Meldungen wird nach 30 Minuten abgebrochen.

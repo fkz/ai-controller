@@ -113,7 +113,7 @@ const slowLimit=1000, runningRequests=new Set()
 const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
 const routeNames={
   history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
-  images:'Bilder',secrets:'Secrets',scripts:'Skripte',account:'Kontostatus',google:'Google-Konto',
+  images:'Bilder',secrets:'Secrets',scripts:'Skripte',cron:'Cron-Jobs','script-runs':'Skript-Läufe',account:'Kontostatus',google:'Google-Konto',
   models:'Modelle','model-options':'Modelloptionen',chats:'Chats',answer:'Rückfrage beantworten',
   chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
   archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken',
@@ -1069,6 +1069,13 @@ function historyNodes(data,feed){
       const where=r.target==='worker'?'Worker-VM':'Controller'
       const outcome=r.timedOut?'Zeitüberschreitung':r.exitCode===0?'Exit 0':'Exit '+r.exitCode
       const label='Skript „'+(r.name||'')+'“ ('+where+') · '+outcome+(sec?' · '+sec:'')
+      nodes.push(el('div',label,'tool'))
+    }else if(e.cronTrigger){
+      flush()
+      const t=e.cronTrigger
+      const label=t.job
+        ?'Ausgelöst durch Cron-Job „'+t.job+'“ (Skript „'+(t.script||'')+'“)'
+        :'Ausgelöst durch Skript „'+(t.script||'')+'“'
       nodes.push(el('div',label,'tool'))
     }else if(e.stopReason){
       previousTool=null
@@ -2239,6 +2246,142 @@ function renderScriptCodePreview(content){
   return box
 }
 
+function formatRunTimestamp(ts){
+  if(!ts)return '–'
+  const d=new Date(ts*1000)
+  return d.toLocaleString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+}
+
+function formatRunSource(source,job){
+  if(source==='cron')return job?'Cron · '+job:'Cron'
+  if(source==='agent')return 'Agent'
+  if(job)return 'Manuell · '+job
+  return 'Manuell'
+}
+
+function formatRunStatusBadge(run){
+  if(!run)return {text:'–',cls:''}
+  if(run.status==='running')return {text:'Läuft …',cls:'running'}
+  if(run.status==='timeout'||run.timedOut)return {text:'Zeitüberschreitung',cls:'err'}
+  if(run.status==='interrupted')return {text:'Unterbrochen',cls:'paused'}
+  if(run.status==='error')return {text:'Fehler',cls:'err'}
+  if(run.status==='completed'||run.exitCode===0)return {text:'Exit 0',cls:'ok'}
+  return {text:run.exitCode!=null?'Exit '+run.exitCode:'Fehlgeschlagen',cls:'err'}
+}
+
+function openTriggeredChat(projectId,chatIdTarget){
+  if(!projectId)return
+  if($('connection').open&&config)$('connection').close()
+  select(projectId,chatIdTarget||'main')
+  if(!projects.some(pr=>pr.id===projectId))refreshList()
+}
+
+function renderTriggerChips(triggers){
+  if(!Array.isArray(triggers)||!triggers.length)return null
+  const wrap=el('div','','script-run-triggers')
+  wrap.append(el('span','Ausgelöste Chats:','muted-note'))
+  for(const trig of triggers){
+    const label=(trig.projectName||trig.projectId||'Projekt')+' · '+(trig.chatName||trig.chatId||'Chat')
+    const btn=el('button',label+' →','script-trigger-link')
+    btn.type='button'
+    if(trig.promptPreview)btn.title=trig.promptPreview
+    btn.onclick=()=>openTriggeredChat(trig.projectId,trig.chatId)
+    wrap.append(btn)
+  }
+  return wrap
+}
+
+function renderScriptRunRow(run){
+  const row=el('div','','secret-row')
+  const col=el('div','','secret-info')
+  const title=el('div','','secret-title')
+  title.append(el('strong',run.script||'(unbekannt)'))
+  const badge=formatRunStatusBadge(run)
+  title.append(el('span',badge.text,'secret-pill '+badge.cls))
+  title.append(el('span',formatRunSource(run.source,run.job),'secret-pill target'))
+  if(run.target==='worker')title.append(el('span','Worker-VM','secret-pill'))
+  col.append(title)
+
+  const meta=el('div','','secret-meta')
+  meta.append(el('span',formatRunTimestamp(run.startedAt)))
+  if(Number.isFinite(run.durationMs))meta.append(el('span',(run.durationMs/1000).toFixed(2).replace('.',',')+' s'))
+  if(run.projectName||run.project)meta.append(el('span','Projekt: '+(run.projectName||run.project)))
+  if(run.args?.length)meta.append(el('span','Args: '+run.args.join(' ')))
+  col.append(meta)
+
+  if(run.error)col.append(el('div',run.error,'script-run-error'))
+  const trigWrap=renderTriggerChips(run.triggers)
+  if(trigWrap)col.append(trigWrap)
+
+  row.append(col)
+  if(run.stdout||run.stderr){
+    const details=el('details','','script-run-log')
+    details.append(el('summary','Ausgabe anzeigen'+(run.truncated?' (gekürzt)':'')))
+    const parts=[]
+    if(run.stdout)parts.push(run.stdout)
+    if(run.stderr)parts.push('[stderr]\n'+run.stderr)
+    details.append(el('pre',parts.join('\n'),'script-output'))
+    row.append(details)
+  }
+  return row
+}
+
+function renderCronJobRow(job,onUpdated){
+  const row=el('div','','secret-row')
+  const col=el('div','','secret-info')
+  const title=el('div','','secret-title')
+  title.append(
+    el('strong',job.name),
+    el('code',job.schedule,'cron-schedule'),
+    el('span',job.running?'Läuft …':job.enabled?'Aktiv':'Pausiert','secret-pill '+(job.running?'running':job.enabled?'ok':'paused'))
+  )
+  if(!job.scriptExists)title.append(el('span','Skript fehlt','secret-pill err'))
+  col.append(title)
+  if(job.description)col.append(el('div',job.description,'secret-desc'))
+  const meta=el('div','','secret-meta')
+  meta.append(el('span','Skript: '+job.script+' ('+(job.target==='worker'?'Worker-VM':'Controller')+')'))
+  if(job.projectName||job.project)meta.append(el('span','Projekt: '+(job.projectName||job.project)))
+  if(job.timezone)meta.append(el('span','Zeitzone: '+job.timezone))
+  if(job.enabled&&job.nextRunAt)meta.append(el('span','Nächster Lauf: '+formatRunTimestamp(job.nextRunAt)))
+  if(job.lastRun){
+    const lb=formatRunStatusBadge(job.lastRun)
+    meta.append(el('span','Zuletzt: '+formatRunTimestamp(job.lastRun.startedAt)+' ('+lb.text+')'))
+  }else{
+    meta.append(el('span','Noch nicht ausgeführt'))
+  }
+  col.append(meta)
+
+  const acts=el('div','','secret-actions')
+  const runBtn=el('button','Jetzt ausführen','primary')
+  runBtn.type='button'
+  runBtn.disabled=!job.scriptExists||job.running
+  runBtn.onclick=async()=>{
+    runBtn.disabled=true
+    try{
+      await request('/cron',{action:'run',name:job.name})
+      if(onUpdated)onUpdated()
+    }catch(e){
+      runBtn.disabled=false
+      alert(e.message)
+    }
+  }
+  const toggleBtn=el('button',job.enabled?'Pausieren':'Aktivieren')
+  toggleBtn.type='button'
+  toggleBtn.onclick=async()=>{
+    toggleBtn.disabled=true
+    try{
+      await request('/cron',{action:'toggle',name:job.name,enabled:!job.enabled})
+      if(onUpdated)onUpdated()
+    }catch(e){
+      toggleBtn.disabled=false
+      alert(e.message)
+    }
+  }
+  acts.append(runBtn,toggleBtn)
+  row.append(col,acts)
+  return row
+}
+
 function renderProjectScriptsView(data,p,feed){
   const wrap=el('div','','secrets-view')
   const enabledList=data.enabled||[]
@@ -2246,10 +2389,12 @@ function renderProjectScriptsView(data,p,feed){
   const available=data.available||[]
   const byName=new Map(available.map(item=>[item.name,item]))
   const chats=data.chats||[{id:'main',name:'Hauptchat'}]
+  const cronJobs=data.cronJobs||[]
+  const runs=data.runs||[]
 
   const banner=el('div','','secrets-banner')
   const info=el('p','')
-  info.append('Skripte werden deklarativ über Nix (',el('code','services.ai-controller.scripts'),') definiert. Aktivierte Skripte können vom Agenten oder hier manuell ausgeführt werden. Gebundene Secrets landen isoliert nur im Skriptlauf (',el('code','$AI_SECRETS_DIR/<name>'),' / ',el('code','$AI_SECRET_*'),') – nie im Workspace oder für den Agenten sichtbar. Ausgaben werden automatisch redigiert.')
+  info.append('Skripte werden deklarativ über Nix (',el('code','services.ai-controller.scripts'),') definiert. Aktivierte Skripte können vom Agenten, per Cron-Job oder hier manuell ausgeführt werden. Gebundene Secrets landen isoliert nur im Skriptlauf (',el('code','$AI_SECRETS_DIR/<name>'),' / ',el('code','$AI_SECRET_*'),'); über ',el('code','ai-chat'),' kann ein Controller-Skript bei Bedarf einen KI-Chat anstoßen.')
   const pill=el('span',data.vmRunning?'VM aktiv · Controller & Worker-VM verfügbar':'VM aus · Controller-Skripte verfügbar','source-badge'+(data.vmRunning?' live':''))
   banner.append(info,pill)
   wrap.append(banner)
@@ -2365,7 +2510,9 @@ function renderProjectScriptsView(data,p,feed){
             if(res.stdout)parts.push(res.stdout)
             if(res.stderr)parts.push('[stderr]\n'+res.stderr)
             const pre=el('pre',parts.length?parts.join('\n'):'(keine Ausgabe)','script-output')
-            outArea.replaceChildren(metaLine,pre)
+            const trigChips=renderTriggerChips(res.triggers)
+            outArea.replaceChildren(...[metaLine,trigChips,pre].filter(Boolean))
+            if(res.triggers?.length)refreshList()
           }catch(err){
             const errEl=el('div',err.message,'inline-error')
             outArea.replaceChildren(errEl)
@@ -2379,6 +2526,24 @@ function renderProjectScriptsView(data,p,feed){
     }
   }
   wrap.append(enabledSec)
+
+  if(cronJobs.length){
+    const cronSec=el('section','','secrets-section')
+    cronSec.append(el('h3','Cron-Jobs für dieses Projekt ('+cronJobs.length+')'))
+    for(const job of cronJobs){
+      cronSec.append(renderCronJobRow(job,()=>{lastView='';refresh()}))
+    }
+    wrap.append(cronSec)
+  }
+
+  const runsSec=el('section','','secrets-section')
+  runsSec.append(el('h3','Letzte Ausführungen ('+runs.length+')'))
+  if(!runs.length){
+    runsSec.append(el('p','Noch keine Skript-Ausführungen für dieses Projekt aufgezeichnet.','muted-note'))
+  }else{
+    for(const run of runs)runsSec.append(renderScriptRunRow(run))
+  }
+  wrap.append(runsSec)
 
   const unused=available.filter(item=>!enabledMap.has(item.name))
   const availSec=el('section','','secrets-section')
@@ -2414,10 +2579,15 @@ function renderProjectScriptsView(data,p,feed){
       availSec.append(row)
     }
   }
-  const manageBtn=el('button','Alle Nix-Skripte in den Einstellungen anzeigen')
+  const footerBtns=el('div','','secret-actions')
+  const manageBtn=el('button','Alle Nix-Skripte anzeigen')
   manageBtn.type='button'
   manageBtn.onclick=()=>{openSettings('scriptsSettings');loadServerScripts()}
-  availSec.append(manageBtn)
+  const cronBtn=el('button','Cron-Jobs & globaler Verlauf')
+  cronBtn.type='button'
+  cronBtn.onclick=()=>{openSettings('cronSettings');loadServerCron()}
+  footerBtns.append(manageBtn,cronBtn)
+  availSec.append(footerBtns)
   wrap.append(availSec)
 
   feed.replaceChildren(wrap)
@@ -2583,13 +2753,18 @@ function renderServerScripts(){
     const col=el('div','','secret-info')
     const title=el('div','','secret-title')
     title.append(el('strong',item.name),el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'),el('span','Nix','secret-pill'))
+    if(item.lastRun){
+      const lb=formatRunStatusBadge(item.lastRun)
+      title.append(el('span',lb.text,'secret-pill '+lb.cls))
+    }
     col.append(title)
     if(item.description)col.append(el('div',item.description,'secret-desc'))
     const used=(item.projects||[]).map(pr=>pr.name).join(', ')
     const secInfo=item.secrets?.length
       ?'Secrets: '+item.secrets.map(s=>s+' ($'+scriptSecretEnvName(s)+')').join(', ')
       :'Keine Secrets'
-    const meta=el('div',secInfo+' · Timeout '+item.timeout+' s'+(used?' · Aktiv für: '+used:' · Noch keinem Projekt zugeordnet'),'secret-meta')
+    const lastInfo=item.lastRun?' · Zuletzt: '+formatRunTimestamp(item.lastRun.startedAt):''
+    const meta=el('div',secInfo+' · Timeout '+item.timeout+' s'+(used?' · Aktiv für: '+used:' · Noch keinem Projekt zugeordnet')+lastInfo,'secret-meta')
     col.append(meta)
     row.append(col)
     if(item.content)row.append(renderScriptCodePreview(item.content))
@@ -2611,6 +2786,39 @@ async function loadServerScripts(){
     }
   }
 }
+
+let serverCronData={jobs:[],runs:[]}
+function renderServerCron(){
+  const jobsList=$('serverCronJobsList')
+  const runsList=$('serverScriptRunsList')
+  const jobs=serverCronData.jobs||[]
+  const runs=serverCronData.runs||[]
+  if(!jobs.length){
+    jobsList.replaceChildren(el('p','Noch keine Cron-Jobs über Nix (services.ai-controller.cronJobs) konfiguriert.','muted-note'))
+  }else{
+    jobsList.replaceChildren(...jobs.map(job=>renderCronJobRow(job,()=>loadServerCron())))
+  }
+  if(!runs.length){
+    runsList.replaceChildren(el('p','Noch keine Skript-Ausführungen aufgezeichnet.','muted-note'))
+  }else{
+    runsList.replaceChildren(...runs.map(run=>renderScriptRunRow(run)))
+  }
+}
+async function loadServerCron(){
+  const origin=config
+  $('cronSettingsError').hidden=true
+  try{
+    const data=await request('/cron')
+    if(config!==origin)return
+    serverCronData={jobs:Array.isArray(data?.jobs)?data.jobs:[],runs:Array.isArray(data?.runs)?data.runs:[]}
+    renderServerCron()
+  }catch(e){
+    if(config===origin){
+      $('cronSettingsError').textContent=e.message
+      $('cronSettingsError').hidden=false
+    }
+  }
+}
 const wideSettings=matchMedia('(min-width: 760px)')
 let settingsSection
 $('connection').oncancel=e=>{
@@ -2626,7 +2834,7 @@ function selectSettings(section){
   $('settingsTabs').hidden=!wideSettings.matches&&!!section
   $('settingsBack').hidden=wideSettings.matches||!section
   $('settingsDetail').hidden=!section
-  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['secretsSettingsTab','secretsSettings'],['scriptsSettingsTab','scriptsSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
+  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['secretsSettingsTab','secretsSettings'],['scriptsSettingsTab','scriptsSettings'],['cronSettingsTab','cronSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
     const active=panel===section
     $(tab).setAttribute('aria-pressed',String(active))
     $(panel).hidden=!active
@@ -2650,6 +2858,7 @@ wideSettings.addEventListener('change',()=>{
   if(config&&$('connection').open)selectSettings(settingsSection)
 })
 $('settings').onclick=()=>openSettings(null)
+$('cronJobsBtn').onclick=()=>{openSettings('cronSettings');loadServerCron()}
 $('settingsBack').onclick=()=>selectSettings(null)
 $('versionsTab').onclick=()=>selectSettings('versions')
 $('connectionTab').onclick=()=>selectSettings('connect')
@@ -2687,6 +2896,8 @@ $('googleForm').onsubmit=e=>{e.preventDefault();googleAccount('confirm')}
 $('accountTab').onclick=()=>{selectSettings('accountSettings');googleAccount()}
 $('secretsSettingsTab').onclick=()=>{selectSettings('secretsSettings');loadServerSecrets()}
 $('scriptsSettingsTab').onclick=()=>{selectSettings('scriptsSettings');loadServerScripts()}
+$('cronSettingsTab').onclick=()=>{selectSettings('cronSettings');loadServerCron()}
+$('refreshCron').onclick=()=>loadServerCron()
 $('notificationsTab').onclick=()=>{selectSettings('notificationsSettings');if(typeof notifier!=='undefined'&&notifier)notifier.refreshSettings()}
 $('diagnosticsTab').onclick=()=>selectSettings('diagnostics')
 $('errorsTab').onclick=()=>selectSettings('errors')

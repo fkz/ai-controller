@@ -52,6 +52,7 @@ let
     cp ${./storage.py} "$out/storage.py"
     cp ${./secrets_store.py} "$out/secrets_store.py"
     cp ${./scripts_store.py} "$out/scripts_store.py"
+    cp ${./cron_store.py} "$out/cron_store.py"
     cp ${./mcp_secrets.py} "$out/mcp_secrets.py"
   '';
 in {
@@ -133,6 +134,58 @@ in {
       type = lib.types.listOf lib.types.package;
       description = "Additional packages exposed in PATH for controller-side scripts.";
     };
+    cronJobs = lib.mkOption {
+      default = {};
+      description = "Declarative recurring cron jobs executing controller-managed scripts. Scripts can optionally trigger AI chats via the built-in ai-chat CLI.";
+      type = with lib.types; attrsOf (submodule {
+        options = {
+          description = lib.mkOption { type = str; default = ""; };
+          schedule = lib.mkOption {
+            type = str;
+            description = "Standard 5-field cron expression (e.g. '*/15 * * * *') or shorthand (@hourly, @daily, @weekly, @monthly).";
+          };
+          script = lib.mkOption {
+            type = str;
+            description = "Name of a script defined in services.ai-controller.scripts.";
+          };
+          project = lib.mkOption {
+            type = nullOr str;
+            default = null;
+            description = "Optional default project ID passed via AI_PROJECT_ID (required for worker-target scripts).";
+          };
+          chat = lib.mkOption {
+            type = str;
+            default = "main";
+            description = "Default chat ID context (e.g. main).";
+          };
+          args = lib.mkOption {
+            type = listOf str;
+            default = [];
+            description = "Optional positional arguments passed to the script.";
+          };
+          enabled = lib.mkOption {
+            type = bool;
+            default = true;
+            description = "Default enabled state (can be paused/resumed at runtime in the UI).";
+          };
+          timezone = lib.mkOption {
+            type = nullOr str;
+            default = null;
+            description = "Optional IANA timezone name (e.g. Europe/Berlin); defaults to controller local time.";
+          };
+          startVm = lib.mkOption {
+            type = bool;
+            default = false;
+            description = "For worker-target scripts: whether to boot the project VM automatically if stopped.";
+          };
+          overlap = lib.mkOption {
+            type = enum [ "skip" "allow" ];
+            default = "skip";
+            description = "Skip scheduled run if a previous execution of this cron job is still active.";
+          };
+        };
+      });
+    };
     storageBox = lib.mkOption {
       type = lib.types.str;
       example = "u12345@u12345.your-storagebox.de";
@@ -179,6 +232,9 @@ in {
   config.assertions = lib.optional (cfg.enable && cfg.worker.enable) {
     assertion = cfg.projects != null && lib.all (p: p.packages == []) (lib.attrValues cfg.projects);
     message = "NixOS workers require projects and use environment.systemPackages instead of Ubuntu packages.";
+  } ++ lib.optional (cfg.enable && cfg.cronJobs != {}) {
+    assertion = lib.all (job: lib.hasAttr job.script cfg.scripts) (lib.attrValues cfg.cronJobs);
+    message = "Every services.ai-controller.cronJobs entry must reference an existing script in services.ai-controller.scripts.";
   };
   config.systemd.services.ai-controller = lib.mkIf cfg.enable {
     description = "AI project controller";
@@ -214,6 +270,8 @@ in {
       PROJECT_SECRETS_DIRECTORY = cfg.projectSecretsDir;
     } // lib.optionalAttrs (cfg.scripts != {}) {
       AI_SCRIPTS = toString (pkgs.writeText "scripts.json" (builtins.toJSON cfg.scripts));
+    } // lib.optionalAttrs (cfg.cronJobs != {}) {
+      AI_CRON_JOBS = toString (pkgs.writeText "cron-jobs.json" (builtins.toJSON cfg.cronJobs));
     };
   };
 }

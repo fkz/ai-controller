@@ -62,11 +62,15 @@ test('historyNodes renders script run and denial audit events cleanly',()=>{
     {seq:1,time:100,event:{scriptDecision:'denied',scriptName:'deploy-prod'}},
     {seq:2,time:101,event:{scriptRun:{name:'deploy-prod',target:'controller',exitCode:0,timedOut:false,durationMs:1460}}},
     {seq:3,time:102,event:{scriptRun:{name:'build-worker',target:'worker',exitCode:null,timedOut:true,durationMs:5000}}},
+    {seq:4,time:103,event:{cronTrigger:{job:'disk-watch',script:'check-disk',source:'cron'}}},
+    {seq:5,time:104,event:{cronTrigger:{job:null,script:'manual-check',source:'manual'}}},
   ],{querySelectorAll:()=>[]})
-  assert.equal(nodes.length,3)
+  assert.equal(nodes.length,5)
   assert.equal(nodes[0].text,'Skript-Ausführung für „deploy-prod“ abgelehnt')
   assert.equal(nodes[1].text,'Skript „deploy-prod“ (Controller) · Exit 0 · 1,5 s')
   assert.equal(nodes[2].text,'Skript „build-worker“ (Worker-VM) · Zeitüberschreitung · 5,0 s')
+  assert.equal(nodes[3].text,'Ausgelöst durch Cron-Job „disk-watch“ (Skript „check-disk“)')
+  assert.equal(nodes[4].text,'Ausgelöst durch Skript „manual-check“')
 })
 
 test('scriptSecretEnvName and parseScriptArgs format env vars and split quoted args',()=>{
@@ -80,4 +84,18 @@ test('scriptSecretEnvName and parseScriptArgs format env vars and split quoted a
     Array.from(ctx.parseScriptArgs('staging --tag "v1.2.3 beta" \'no $expand\'')),
     ['staging','--tag','v1.2.3 beta','no $expand']
   )
+})
+
+test('formatRunSource and formatRunStatusBadge format cron and script run statuses',()=>{
+  const ctx=vm.createContext({})
+  vm.runInContext(part('function formatRunTimestamp','function openTriggeredChat'),ctx)
+  assert.equal(ctx.formatRunSource('cron','nightly'),'Cron · nightly')
+  assert.equal(ctx.formatRunSource('agent',null),'Agent')
+  assert.equal(ctx.formatRunSource('manual',null),'Manuell')
+  assert.equal(ctx.formatRunSource('manual','nightly'),'Manuell · nightly')
+  assert.deepEqual({...ctx.formatRunStatusBadge({status:'completed',exitCode:0})},{text:'Exit 0',cls:'ok'})
+  assert.deepEqual({...ctx.formatRunStatusBadge({status:'failed',exitCode:2})},{text:'Exit 2',cls:'err'})
+  assert.deepEqual({...ctx.formatRunStatusBadge({status:'timeout',timedOut:true})},{text:'Zeitüberschreitung',cls:'err'})
+  assert.deepEqual({...ctx.formatRunStatusBadge({status:'running'})},{text:'Läuft …',cls:'running'})
+  assert.deepEqual({...ctx.formatRunStatusBadge({status:'error'})},{text:'Fehler',cls:'err'})
 })

@@ -21,6 +21,7 @@ import secrets
 from datetime import datetime
 import account
 import agy_login
+import cron_store
 import push
 import mcp_secrets
 import scripts_store
@@ -192,6 +193,10 @@ script_prompt_locks = {}
 title_regen_lock = threading.Lock()
 title_regen_active = set()
 mcp_server = mcp_secrets.SecretsMcpServer(VERSION)
+trigger_server = scripts_store.ScriptTriggerServer()
+cron_lock = threading.Lock()
+cron_running = set()
+MAX_SCRIPT_RUNS = 500
 
 PREVIEW_TEXT_MAX = 256 * 1024
 PREVIEW_IMAGE_MAX = 2 * 1024 * 1024
@@ -302,8 +307,48 @@ def init():
         );
         CREATE INDEX IF NOT EXISTS search_messages_by_chat ON search_messages(project, chat, last_seq);
         CREATE TABLE IF NOT EXISTS search_meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS script_runs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            script TEXT NOT NULL,
+            job TEXT,
+            source TEXT NOT NULL,
+            project TEXT,
+            chat TEXT,
+            target TEXT NOT NULL,
+            args TEXT NOT NULL,
+            started_at REAL NOT NULL,
+            finished_at REAL,
+            duration_ms INTEGER,
+            exit_code INTEGER,
+            timed_out INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            stdout TEXT NOT NULL DEFAULT '',
+            stderr TEXT NOT NULL DEFAULT '',
+            truncated INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            triggers TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS script_runs_started ON script_runs(started_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS script_runs_project ON script_runs(project, started_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS script_runs_job ON script_runs(job, started_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS script_runs_script ON script_runs(script, started_at DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS cron_state(
+            job TEXT PRIMARY KEY,
+            enabled INTEGER,
+            last_run_at REAL,
+            last_scheduled_for REAL,
+            last_run_id INTEGER
+        );
     """
     )
+
+    with db:
+        db.execute(
+            "UPDATE script_runs SET status='interrupted', finished_at=COALESCE(finished_at, ?) WHERE status='running'",
+            (time.time(),),
+        )
+    with cron_lock:
+        cron_running.clear()
 
     if "chat" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
         db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
@@ -416,6 +461,7 @@ def _is_ui_event(e):
         or e.get("secretDecision")
         or e.get("scriptDecision")
         or e.get("scriptRun")
+        or e.get("cronTrigger")
         or e.get("stopReason")
     )
 
@@ -534,6 +580,7 @@ def latest_reply_preview(p, chat_id):
             or e.get("secretDecision")
             or e.get("scriptDecision")
             or e.get("scriptRun")
+            or e.get("cronTrigger")
         ):
             if final_chunks:
                 boundary = True
@@ -553,6 +600,7 @@ def _is_message_boundary(e):
         or e.get("secretDecision")
         or e.get("scriptDecision")
         or e.get("scriptRun")
+        or e.get("cronTrigger")
     )
 
 
@@ -1298,6 +1346,244 @@ def disable_project_script(pid, name):
     ]
 
 
+def _format_script_run_row(row, project_names=None):
+    (
+        run_id,
+        script_name,
+        job_name,
+        source,
+        project_id,
+        chat_id,
+        target,
+        args_json,
+        started_at,
+        finished_at,
+        duration_ms,
+        exit_code,
+        timed_out,
+        status,
+        stdout,
+        stderr,
+        truncated,
+        error,
+        triggers_json,
+    ) = row
+    try:
+        parsed_args = json.loads(args_json) if args_json else []
+    except ValueError:
+        parsed_args = []
+    try:
+        parsed_triggers = json.loads(triggers_json) if triggers_json else []
+    except ValueError:
+        parsed_triggers = []
+    return {
+        "id": run_id,
+        "script": script_name,
+        "job": job_name,
+        "source": source,
+        "project": project_id,
+        "projectName": (project_names or {}).get(project_id) if project_id else None,
+        "chat": chat_id,
+        "target": target,
+        "args": parsed_args,
+        "startedAt": started_at,
+        "finishedAt": finished_at,
+        "durationMs": duration_ms,
+        "exitCode": exit_code,
+        "timedOut": bool(timed_out),
+        "status": status,
+        "stdout": stdout or "",
+        "stderr": stderr or "",
+        "truncated": bool(truncated),
+        "error": error,
+        "triggers": parsed_triggers,
+    }
+
+
+def create_script_run(
+    script_name,
+    *,
+    source="manual",
+    target="controller",
+    args=(),
+    job_name=None,
+    project_id=None,
+    chat_id=None,
+):
+    now = time.time()
+    with db_lock, db:
+        cur = db.execute(
+            """
+            INSERT INTO script_runs
+                (script, job, source, project, chat, target, args, started_at, status)
+            VALUES (?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                script_name,
+                job_name,
+                source,
+                project_id,
+                chat_id,
+                target,
+                json.dumps(list(args or []), ensure_ascii=False),
+                now,
+                "running",
+            ),
+        )
+        run_id = cur.lastrowid
+        db.execute(
+            """
+            DELETE FROM script_runs
+            WHERE id NOT IN (
+                SELECT id FROM script_runs ORDER BY started_at DESC, id DESC LIMIT ?
+            )
+            """,
+            (MAX_SCRIPT_RUNS,),
+        )
+    return run_id
+
+
+def update_script_run_triggers(run_id, triggers):
+    if not run_id:
+        return
+    with db_lock, db:
+        db.execute(
+            "UPDATE script_runs SET triggers=? WHERE id=?",
+            (json.dumps(list(triggers or []), ensure_ascii=False), run_id),
+        )
+
+
+def finish_script_run(
+    run_id,
+    *,
+    status,
+    exit_code=None,
+    timed_out=False,
+    duration_ms=0,
+    stdout="",
+    stderr="",
+    truncated=False,
+    error=None,
+    triggers=None,
+):
+    if not run_id:
+        return
+    now = time.time()
+    with db_lock, db:
+        if triggers is None:
+            db.execute(
+                """
+                UPDATE script_runs
+                SET finished_at=?, duration_ms=?, exit_code=?, timed_out=?,
+                    status=?, stdout=?, stderr=?, truncated=?, error=?
+                WHERE id=?
+                """,
+                (
+                    now,
+                    int(duration_ms or 0),
+                    exit_code,
+                    1 if timed_out else 0,
+                    status,
+                    stdout or "",
+                    stderr or "",
+                    1 if truncated else 0,
+                    error,
+                    run_id,
+                ),
+            )
+        else:
+            db.execute(
+                """
+                UPDATE script_runs
+                SET finished_at=?, duration_ms=?, exit_code=?, timed_out=?,
+                    status=?, stdout=?, stderr=?, truncated=?, error=?, triggers=?
+                WHERE id=?
+                """,
+                (
+                    now,
+                    int(duration_ms or 0),
+                    exit_code,
+                    1 if timed_out else 0,
+                    status,
+                    stdout or "",
+                    stderr or "",
+                    1 if truncated else 0,
+                    error,
+                    json.dumps(list(triggers), ensure_ascii=False),
+                    run_id,
+                ),
+            )
+
+
+def list_script_runs(*, project_id=None, script_name=None, job_name=None, limit=50):
+    limit = max(1, min(int(limit or 50), 200))
+    clauses = []
+    params = []
+    if project_id:
+        clauses.append("project=?")
+        params.append(project_id)
+    if script_name:
+        clauses.append("script=?")
+        params.append(script_name)
+    if job_name:
+        clauses.append("job=?")
+        params.append(job_name)
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    project_names = {pid: p["name"] for pid, p in projects().items()}
+    with db_lock:
+        rows = db.execute(
+            f"""
+            SELECT id, script, job, source, project, chat, target, args,
+                   started_at, finished_at, duration_ms, exit_code, timed_out,
+                   status, stdout, stderr, truncated, error, triggers
+            FROM script_runs
+            {where}
+            ORDER BY started_at DESC, id DESC
+            LIMIT ?
+            """,
+            (*params, limit),
+        ).fetchall()
+    return [_format_script_run_row(row, project_names) for row in rows]
+
+
+def _latest_run_summary_by_col(col):
+    assert col in ("script", "job")
+    with db_lock:
+        rows = db.execute(
+            f"""
+            SELECT r.{col}, r.id, r.started_at, r.finished_at, r.duration_ms,
+                   r.exit_code, r.timed_out, r.status, r.source, r.error, r.triggers
+            FROM script_runs r
+            INNER JOIN (
+                SELECT {col} AS k, MAX(id) AS max_id
+                FROM script_runs
+                WHERE {col} IS NOT NULL
+                GROUP BY {col}
+            ) m ON r.id = m.max_id
+            """
+        ).fetchall()
+    out = {}
+    for row in rows:
+        key, run_id, started_at, finished_at, duration_ms, exit_code, timed_out, status, source, error, triggers_json = row
+        try:
+            trig = json.loads(triggers_json) if triggers_json else []
+        except ValueError:
+            trig = []
+        out[key] = {
+            "id": run_id,
+            "startedAt": started_at,
+            "finishedAt": finished_at,
+            "durationMs": duration_ms,
+            "exitCode": exit_code,
+            "timedOut": bool(timed_out),
+            "status": status,
+            "source": source,
+            "error": error,
+            "triggerCount": len(trig),
+        }
+    return out
+
+
 def list_server_scripts_public():
     all_projects = projects()
     usage_by_script = {}
@@ -1310,52 +1596,612 @@ def list_server_scripts_public():
                     "autoApprove": bool((cfg or {}).get("autoApprove")),
                 }
             )
+    latest = _latest_run_summary_by_col("script")
     items = scripts_store.list_metadata(include_content=True)
     for item in items:
         item["projects"] = usage_by_script.get(item["name"], [])
+        item["lastRun"] = latest.get(item["name"])
     return items
 
 
-def execute_project_script(p, name, args=(), chat_id="main"):
+def _trigger_chat_from_script(
+    body,
+    *,
+    default_project_id=None,
+    source="manual",
+    script_name="",
+    job_name=None,
+    run_id=None,
+    triggers_list=None,
+):
+    pid = (body.get("project") or default_project_id or "").strip()
+    if not pid:
+        raise ValueError("Projekt-ID fehlt (--project oder Cron-Projekt angeben).")
+    all_projects = projects()
+    if pid not in all_projects or not visible(all_projects[pid]):
+        raise KeyError(pid)
+    p = all_projects[pid]
+
+    prompt = body.get("prompt", "")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Prompt darf nicht leer sein.")
+    prompt = prompt.strip()
+
+    new_chat = bool(body.get("newChat", body.get("chatId") is None))
+    title = body.get("title")
+    if title is not None:
+        if not isinstance(title, str) or not 1 <= len(title.strip()) <= 128:
+            raise ValueError("Ungültiger Chat-Titel.")
+        title = title.strip()
+
+    model = body.get("model")
+    effort = body.get("effort")
+    mode = body.get("permissionMode")
+    if mode is not None and mode not in ("auto", "accept-edits", "default"):
+        raise ValueError("Ungültiger Freigabe-Modus.")
+    if any(
+        v is not None and (not isinstance(v, str) or not 0 < len(v) <= 128)
+        for v in (model, effort)
+    ):
+        raise ValueError("Ungültiges Modell oder Denkstufe.")
+
+    if new_chat:
+        auth = body.get("auth") or chat_auth(p, "main")
+        if not isinstance(auth, str) or auth not in AGENTS:
+            raise ValueError("Ungültiger Zugang (auth).")
+        with writer(pid):
+            p = projects()[pid]
+            cid = uuid.uuid4().hex
+            chat_name = title or "Neuer Chat"
+            p.setdefault("chats", {})[cid] = dict(
+                name=chat_name,
+                auth=auth,
+                setup=worker.specs.get(pid, {}).get("newChat", "worktree"),
+                auto_name=title is None,
+            )
+            save(p, p["status"])
+        settings = p["chats"][cid]
+    else:
+        cid = body.get("chatId", "main")
+        if not isinstance(cid, str) or (cid != "main" and cid not in (p.get("chats") or {})):
+            raise KeyError(cid)
+        settings = p if cid == "main" else p["chats"][cid]
+        chat_name = p.get("main_name", "Hauptchat") if cid == "main" else settings["name"]
+
+    chosen_model = model if model is not None else settings.get("model")
+    chosen_effort = (
+        effort
+        if effort is not None
+        else (settings.get("effort") if chosen_model == settings.get("model") else None)
+    )
+    chosen_mode = mode if mode is not None else settings.get("permissionMode", "auto")
+    if (
+        chosen_model
+        and AGENTS[chat_auth(p, cid)] == "codex"
+        and chosen_model not in settings.get("models", [])
+        and chosen_model not in account.models()
+    ):
+        raise RuntimeError("Modell nicht verfügbar")
+
+    event(
+        p,
+        {
+            "cronTrigger": {
+                "source": source,
+                "script": script_name,
+                "job": job_name,
+                "runId": run_id,
+            }
+        },
+        cid,
+    )
+
+    wait_flag = bool(body.get("wait", False))
+    queued_directly = False
+
+    if not new_chat:
+        with admission:
+            state = active.get((pid, cid), {})
+            if state.get("controllable") and state.get("interrupt") != "stop":
+                state["queued"] = state["queued"] + [queue_label(prompt, [])]
+                state["_queued_items"] = state["_queued_items"] + [(prompt, [])]
+                queued_directly = True
+
+    def _run_turn():
+        deadline = time.monotonic() + (0 if wait_flag else 60)
+        while True:
+            try:
+                notify_completed = False
+                with operation(pid, "chat", cid):
+                    cur_p = projects()[pid]
+                    try:
+                        chat(
+                            cur_p,
+                            prompt,
+                            chosen_model,
+                            uuid.uuid4().hex,
+                            cid,
+                            False,
+                            chosen_effort,
+                            chosen_mode,
+                            [],
+                        )
+                    finally:
+                        invalidate_limits()
+                        with writer(pid):
+                            notify_completed = touch(pid, cid)
+                if notify_completed:
+                    notify_push("completed")
+                return
+            except Conflict:
+                if time.monotonic() >= deadline:
+                    if wait_flag:
+                        raise RuntimeError("Projekt oder Chat ist beschäftigt.") from None
+                    event(
+                        projects()[pid],
+                        {"error": "Getriggerter Chat-Auftrag konnte nicht gestartet werden (Projekt/Chat belegt)."},
+                        cid,
+                    )
+                    return
+                time.sleep(1)
+            except Exception as exc:
+                print("Triggered chat failed", pid, cid, type(exc).__name__, flush=True)
+                if wait_flag:
+                    raise
+                try:
+                    event(
+                        projects()[pid],
+                        {"error": f"Getriggerter Chat-Auftrag fehlgeschlagen: {exc}"},
+                        cid,
+                    )
+                except Exception:
+                    pass
+                return
+
+    record = {
+        "projectId": pid,
+        "projectName": p["name"],
+        "chatId": cid,
+        "chatName": chat_name,
+        "created": new_chat,
+        "promptPreview": preview_text(prompt, 160),
+        "triggeredAt": time.time(),
+        "status": "queued" if queued_directly else ("completed" if wait_flag else "started"),
+    }
+    if triggers_list is not None:
+        triggers_list.append(record)
+        update_script_run_triggers(run_id, triggers_list)
+
+    if not queued_directly:
+        if wait_flag:
+            _run_turn()
+        else:
+            threading.Thread(target=_run_turn, daemon=True).start()
+
+    return {
+        "ok": True,
+        "projectId": pid,
+        "projectName": p["name"],
+        "chatId": cid,
+        "chatName": chat_name,
+        "created": new_chat,
+        "status": record["status"],
+    }
+
+
+def _list_trigger_projects():
+    return [
+        {"id": p["id"], "name": p["name"], "status": p["status"]}
+        for p in projects().values()
+        if visible(p)
+    ]
+
+
+def execute_project_script(
+    p,
+    name,
+    args=(),
+    chat_id="main",
+    *,
+    source="manual",
+    job_name=None,
+    record_run=True,
+):
     name = scripts_store.validate_name(name)
     clean_args = scripts_store.validate_args(list(args) if args is not None else [])
-    if chat_id != "main" and chat_id not in (p.get("chats") or {}):
+    if p is not None and chat_id != "main" and chat_id not in (p.get("chats") or {}):
         raise ValueError("Unbekannter Chat.")
     script = scripts_store.get_script(name)
     if not script:
         raise KeyError(name)
+    if script["target"] == "worker" and p is None:
+        raise ValueError("Worker-Skripte benötigen ein zugeordnetes Projekt.")
     secret_map = scripts_store.resolve_bound_secrets(script["secrets"])
+    pid = p["id"] if p is not None else None
+    pname = p["name"] if p is not None else ""
+    run_id = (
+        create_script_run(
+            name,
+            source=source,
+            target=script["target"],
+            args=clean_args,
+            job_name=job_name,
+            project_id=pid,
+            chat_id=chat_id if p is not None else None,
+        )
+        if record_run
+        else None
+    )
+    triggers = []
+    trig_token = None
     try:
         if script["target"] == "controller":
-            return scripts_store.run_on_controller(
+            trig_token, trig_url = trigger_server.register(
+                lambda payload: _trigger_chat_from_script(
+                    payload,
+                    default_project_id=pid,
+                    source=source,
+                    script_name=name,
+                    job_name=job_name,
+                    run_id=run_id,
+                    triggers_list=triggers,
+                ),
+                on_list_projects=_list_trigger_projects,
+            )
+            res = scripts_store.run_on_controller(
                 script,
                 secret_map,
                 clean_args,
-                project_id=p["id"],
-                project_name=p["name"],
-                chat_id=chat_id,
-                vm_running=p["status"] == "running",
+                project_id=pid or "",
+                project_name=pname,
+                chat_id=chat_id if p is not None else "",
+                vm_running=(p["status"] == "running") if p is not None else False,
+                trigger_url=trig_url,
+                trigger_token=trig_token,
+                job_name=job_name or "",
+                source=source,
             )
-        if p["status"] != "running":
-            raise Conflict("VM ist nicht aktiv. Starte zuerst das Projekt.")
-        raw = worker.run_isolated_script(
-            p, script, secret_map, clean_args, chat_id=chat_id
+        else:
+            if p["status"] != "running":
+                raise Conflict("VM ist nicht aktiv. Starte zuerst das Projekt.")
+            raw = worker.run_isolated_script(
+                p, script, secret_map, clean_args, chat_id=chat_id
+            )
+            stdout, stderr, cut = scripts_store.finalize_output(
+                raw.get("stdout", ""), raw.get("stderr", ""), secret_map
+            )
+            res = {
+                "name": script["name"],
+                "target": "worker",
+                "exitCode": raw.get("exitCode"),
+                "timedOut": bool(raw.get("timedOut")),
+                "durationMs": int(raw.get("durationMs", 0)),
+                "stdout": stdout,
+                "stderr": stderr,
+                "truncated": bool(cut or raw.get("truncated")),
+            }
+        status = (
+            "timeout"
+            if res["timedOut"]
+            else ("completed" if res["exitCode"] == 0 else "failed")
         )
-        stdout, stderr, cut = scripts_store.finalize_output(
-            raw.get("stdout", ""), raw.get("stderr", ""), secret_map
+        finish_script_run(
+            run_id,
+            status=status,
+            exit_code=res["exitCode"],
+            timed_out=res["timedOut"],
+            duration_ms=res["durationMs"],
+            stdout=res["stdout"],
+            stderr=res["stderr"],
+            truncated=res["truncated"],
+            triggers=triggers,
         )
-        return {
-            "name": script["name"],
-            "target": "worker",
-            "exitCode": raw.get("exitCode"),
-            "timedOut": bool(raw.get("timedOut")),
-            "durationMs": int(raw.get("durationMs", 0)),
-            "stdout": stdout,
-            "stderr": stderr,
-            "truncated": bool(cut or raw.get("truncated")),
-        }
+        res["runId"] = run_id
+        res["triggers"] = list(triggers)
+        return res
+    except Exception as exc:
+        finish_script_run(
+            run_id,
+            status="error",
+            error=str(exc) or type(exc).__name__,
+            triggers=triggers,
+        )
+        raise
     finally:
+        if trig_token:
+            trigger_server.unregister(trig_token)
         secret_map.clear()
+
+
+def _get_cron_state_map():
+    with db_lock:
+        rows = db.execute(
+            "SELECT job, enabled, last_run_at, last_scheduled_for, last_run_id FROM cron_state"
+        ).fetchall()
+    return {
+        row[0]: {
+            "enabled": None if row[1] is None else bool(row[1]),
+            "lastRunAt": row[2],
+            "lastScheduledFor": row[3],
+            "lastRunId": row[4],
+        }
+        for row in rows
+    }
+
+
+def _effective_cron_enabled(job, state):
+    if state and state.get("enabled") is not None:
+        return bool(state["enabled"])
+    if "defaultEnabled" in job:
+        return bool(job["defaultEnabled"])
+    return bool(job.get("enabled", True))
+
+
+def set_cron_job_enabled(name, enabled):
+    name = cron_store.validate_name(name)
+    job = cron_store.get_job(name)
+    if not job:
+        raise KeyError(name)
+    now = time.time()
+    with db_lock, db:
+        existing = db.execute(
+            "SELECT last_run_at, last_run_id FROM cron_state WHERE job=?", (name,)
+        ).fetchone()
+        last_run_at = existing[0] if existing else None
+        last_run_id = existing[1] if existing else None
+        db.execute(
+            """
+            INSERT OR REPLACE INTO cron_state(job, enabled, last_run_at, last_scheduled_for, last_run_id)
+            VALUES (?,?,?,?,?)
+            """,
+            (name, 1 if enabled else 0, last_run_at, now, last_run_id),
+        )
+    return list_cron_jobs_public()
+
+
+def list_cron_jobs_public(project_id=None):
+    all_projects = projects()
+    scripts_by_name = {
+        s["name"]: s for s in scripts_store.list_metadata(include_content=False)
+    }
+    states = _get_cron_state_map()
+    latest = _latest_run_summary_by_col("job")
+    now = time.time()
+    with cron_lock:
+        running_set = set(cron_running)
+    out = []
+    for job in cron_store.all_jobs_with_schedules():
+        if project_id is not None and job["project"] != project_id:
+            continue
+        state = states.get(job["name"])
+        enabled = _effective_cron_enabled(job, state)
+        script_meta = scripts_by_name.get(job["script"])
+        proj = all_projects.get(job["project"]) if job["project"] else None
+        next_run = (
+            job["_schedule"].next_after(now, tz_name=job["timezone"])
+            if enabled
+            else None
+        )
+        out.append(
+            {
+                "name": job["name"],
+                "description": job["description"],
+                "schedule": job["schedule"],
+                "timezone": job["timezone"],
+                "script": job["script"],
+                "scriptExists": script_meta is not None,
+                "target": script_meta["target"] if script_meta else "controller",
+                "project": job["project"],
+                "projectName": proj["name"] if proj else None,
+                "chat": job["chat"],
+                "args": list(job["args"]),
+                "enabled": enabled,
+                "defaultEnabled": job["enabled"],
+                "startVm": job["startVm"],
+                "overlap": job["overlap"],
+                "running": job["name"] in running_set,
+                "nextRunAt": next_run,
+                "lastRun": latest.get(job["name"]),
+                "readonly": True,
+            }
+        )
+    return out
+
+
+def _record_cron_run_meta(job_name, run_id, run_ts):
+    with db_lock, db:
+        existing = db.execute(
+            "SELECT enabled, last_scheduled_for FROM cron_state WHERE job=?",
+            (job_name,),
+        ).fetchone()
+        enabled_val = existing[0] if existing else None
+        sched_val = existing[1] if existing else run_ts
+        db.execute(
+            """
+            INSERT OR REPLACE INTO cron_state(job, enabled, last_run_at, last_scheduled_for, last_run_id)
+            VALUES (?,?,?,?,?)
+            """,
+            (job_name, enabled_val, run_ts, sched_val, run_id),
+        )
+
+
+def run_cron_job(job_name, *, source="cron", wait=False):
+    job_name = cron_store.validate_name(job_name)
+    job = cron_store.get_job_with_schedule(job_name)
+    if not job:
+        raise KeyError(job_name)
+    with cron_lock:
+        if job["overlap"] == "skip" and job_name in cron_running:
+            raise Conflict(f"Cron-Job „{job_name}“ läuft bereits.")
+        cron_running.add(job_name)
+
+    def _exec():
+        run_ts = time.time()
+        try:
+            script = scripts_store.get_script(job["script"])
+            if not script:
+                rid = create_script_run(
+                    job["script"],
+                    source=source,
+                    target="controller",
+                    args=job["args"],
+                    job_name=job_name,
+                    project_id=job["project"],
+                    chat_id=job["chat"] if job["project"] else None,
+                )
+                msg = f"Skript „{job['script']}“ existiert nicht auf dem Controller."
+                finish_script_run(rid, status="error", error=msg)
+                _record_cron_run_meta(job_name, rid, run_ts)
+                if wait:
+                    raise KeyError(job["script"])
+                return None
+
+            p = None
+            if job["project"]:
+                all_p = projects()
+                if job["project"] not in all_p or not visible(all_p[job["project"]]):
+                    rid = create_script_run(
+                        job["script"],
+                        source=source,
+                        target=script["target"],
+                        args=job["args"],
+                        job_name=job_name,
+                        project_id=job["project"],
+                        chat_id=job["chat"],
+                    )
+                    msg = f"Projekt „{job['project']}“ nicht gefunden."
+                    finish_script_run(rid, status="error", error=msg)
+                    _record_cron_run_meta(job_name, rid, run_ts)
+                    if wait:
+                        raise KeyError(job["project"])
+                    return None
+                p = all_p[job["project"]]
+
+            if script["target"] == "worker":
+                if p is None:
+                    rid = create_script_run(
+                        job["script"],
+                        source=source,
+                        target="worker",
+                        args=job["args"],
+                        job_name=job_name,
+                    )
+                    msg = "Worker-Skript benötigt ein Projekt im Cron-Job."
+                    finish_script_run(rid, status="error", error=msg)
+                    _record_cron_run_meta(job_name, rid, run_ts)
+                    if wait:
+                        raise ValueError(msg)
+                    return None
+                if p["status"] != "running":
+                    if job["startVm"]:
+                        with operation(p["id"], "start", "main"):
+                            start(projects()[p["id"]])
+                            touch(p["id"])
+                        p = projects()[p["id"]]
+                    else:
+                        rid = create_script_run(
+                            job["script"],
+                            source=source,
+                            target="worker",
+                            args=job["args"],
+                            job_name=job_name,
+                            project_id=p["id"],
+                            chat_id=job["chat"],
+                        )
+                        msg = "VM ist nicht aktiv (startVm ist deaktiviert)."
+                        finish_script_run(rid, status="error", error=msg)
+                        _record_cron_run_meta(job_name, rid, run_ts)
+                        if wait:
+                            raise Conflict(msg)
+                        return None
+
+            res = execute_project_script(
+                p,
+                job["script"],
+                args=job["args"],
+                chat_id=job["chat"],
+                source=source,
+                job_name=job_name,
+                record_run=True,
+            )
+            if p is not None:
+                with writer(p["id"]):
+                    touch(p["id"])
+            _record_cron_run_meta(job_name, res.get("runId"), run_ts)
+            return res
+        except Exception as exc:
+            if wait:
+                raise
+            print("Cron job failed", job_name, type(exc).__name__, flush=True)
+            return None
+        finally:
+            with cron_lock:
+                cron_running.discard(job_name)
+
+    if wait:
+        return _exec()
+    threading.Thread(target=_exec, daemon=True).start()
+    return {"ok": True, "job": job_name, "status": "started"}
+
+
+def cron_tick(now=None, *, wait=False):
+    """Evaluate all declarative cron jobs and fire any due executions."""
+    now = time.time() if now is None else float(now)
+    jobs = cron_store.all_jobs_with_schedules()
+    if not jobs:
+        return []
+    states = _get_cron_state_map()
+    fired = []
+    for job in jobs:
+        name = job["name"]
+        state = states.get(name)
+        enabled = _effective_cron_enabled(job, state)
+        last_sched = state["lastScheduledFor"] if state else None
+        if last_sched is None:
+            with db_lock, db:
+                db.execute(
+                    """
+                    INSERT OR REPLACE INTO cron_state(job, enabled, last_run_at, last_scheduled_for, last_run_id)
+                    VALUES (?,?,?,?,?)
+                    """,
+                    (
+                        name,
+                        None if not state or state["enabled"] is None else (1 if state["enabled"] else 0),
+                        state["lastRunAt"] if state else None,
+                        now,
+                        state["lastRunId"] if state else None,
+                    ),
+                )
+            continue
+        if not enabled:
+            with db_lock, db:
+                db.execute(
+                    "UPDATE cron_state SET last_scheduled_for=? WHERE job=?",
+                    (now, name),
+                )
+            continue
+        due = job["_schedule"].next_after(last_sched, tz_name=job["timezone"])
+        if due is not None and due <= now:
+            with db_lock, db:
+                db.execute(
+                    "UPDATE cron_state SET last_scheduled_for=? WHERE job=?",
+                    (now, name),
+                )
+            try:
+                run_cron_job(name, source="cron", wait=wait)
+                fired.append(name)
+            except Conflict:
+                pass
+    return fired
+
+
+def cron_monitor():
+    while True:
+        try:
+            cron_tick()
+        except Exception as exc:
+            print("Cron monitor failed", type(exc).__name__, flush=True)
+        time.sleep(15)
 
 
 def mcp_list_scripts(pid):
@@ -1434,7 +2280,9 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
             threading.Thread(target=_beat, daemon=True).start()
         try:
             latest = projects()[pid]
-            res = execute_project_script(latest, name, args=clean_args, chat_id=cid)
+            res = execute_project_script(
+                latest, name, args=clean_args, chat_id=cid, source="agent"
+            )
         except Conflict as exc:
             raise ValueError(str(exc)) from None
         finally:
@@ -2436,7 +3284,7 @@ class Handler(BaseHTTPRequestHandler):
                     else parts[-1] if len(parts) in (2, 3) else "projects"
                 )
                 if action not in {
-                    "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "images", "secrets", "scripts",
+                    "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
                     "download", "chat", "start", "stop", "model-options", "chats", "answer", "read", "later", "archive", "push", "search", "title",
                 }:
                     action = "unknown"
@@ -2629,6 +3477,47 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(
                     403, {"error": "Skripte werden deklarativ über Nix verwaltet."}
                 )
+            if parts == ["projects", "cron"]:
+                if not post:
+                    return self.reply(
+                        200,
+                        {
+                            "jobs": list_cron_jobs_public(),
+                            "runs": list_script_runs(limit=50),
+                        },
+                    )
+                act = body.get("action")
+                try:
+                    if act == "toggle":
+                        if not isinstance(body.get("enabled"), bool):
+                            return self.reply(400, {"error": "Ungültiger Status (enabled)."})
+                        jobs_list = set_cron_job_enabled(body.get("name"), body["enabled"])
+                        return self.reply(200, {"jobs": jobs_list})
+                    if act == "run":
+                        wait_flag = bool(body.get("wait", False))
+                        res = run_cron_job(body.get("name"), source="manual", wait=wait_flag)
+                        return self.reply(200 if wait_flag else 202, res)
+                    return self.reply(
+                        403, {"error": "Cron-Jobs werden deklarativ über Nix verwaltet."}
+                    )
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+            if parts == ["projects", "script-runs"]:
+                if post:
+                    return self.reply(405, {"error": "Method not allowed"})
+                qs = urllib.parse.parse_qs(url.query)
+                limit_raw = qs.get("limit", ["50"])[0]
+                if not re.fullmatch(r"\d+", limit_raw):
+                    return self.reply(400, {"error": "Invalid limit"})
+                return self.reply(
+                    200,
+                    list_script_runs(
+                        project_id=qs.get("project", [None])[0],
+                        script_name=qs.get("script", [None])[0],
+                        job_name=qs.get("job", [None])[0],
+                        limit=int(limit_raw),
+                    ),
+                )
             if parts == ["projects", "google"]:
                 if not post:
                     return self.reply(200, agy_login.status())
@@ -2748,6 +3637,8 @@ class Handler(BaseHTTPRequestHandler):
                             "available": scripts_store.list_metadata(include_content=True),
                             "vmRunning": p["status"] == "running",
                             "chats": chats_list,
+                            "cronJobs": list_cron_jobs_public(project_id=pid),
+                            "runs": list_script_runs(project_id=pid, limit=30),
                         },
                     )
                 if action == "download":
@@ -3006,4 +3897,5 @@ if __name__ == "__main__":
     init()
     server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
     threading.Thread(target=monitor, daemon=True).start()
+    threading.Thread(target=cron_monitor, daemon=True).start()
     server.serve_forever()
