@@ -334,124 +334,35 @@ def _read_bounded(stream, limit, chunks, overflow):
 
 
 MAX_TRIGGERS_PER_RUN = 10
-
-AI_CHAT_CLI_BODY = """import argparse
-import json
-import os
-import sys
-import urllib.error
-import urllib.request
+PREBUILT_BIN_DIR = Path(__file__).resolve().parent / "bin"
+AI_CHAT_CLI_PATH = Path(__file__).resolve().with_name("ai_chat_cli.py")
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        prog="ai-chat",
-        description="Trigger an AI chat turn on the controller from a script.",
-    )
-    parser.add_argument("--list-projects", action="store_true", help="List available project IDs as JSON.")
-    parser.add_argument("-p", "--project", default=os.environ.get("AI_PROJECT_ID", ""), help="Target project ID (default: $AI_PROJECT_ID).")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--new-chat", action="store_true", help="Create a new chat (default when --chat is omitted).")
-    group.add_argument("--chat", default=None, help="Existing chat ID (e.g. main).")
-    parser.add_argument("-t", "--title", default=None, help="Optional title for a new chat.")
-    parser.add_argument("--auth", default=None, help="Auth method for a new chat (chatgpt, api-key, google, gemini-api-key).")
-    parser.add_argument("--model", default=None, help="Optional model ID.")
-    parser.add_argument("--effort", default=None, help="Optional reasoning effort.")
-    parser.add_argument("--permission-mode", default=None, choices=("auto", "accept-edits", "default"), help="Permission mode.")
-    parser.add_argument("-m", "--prompt", default=None, help="Prompt text to send.")
-    parser.add_argument("--stdin", action="store_true", help="Read prompt text from stdin.")
-    parser.add_argument("--wait", action="store_true", help="Wait until the AI turn finishes.")
-    args = parser.parse_args()
-
-    url = os.environ.get("AI_TRIGGER_URL", "").rstrip("/")
-    token = os.environ.get("AI_TRIGGER_TOKEN", "")
-    if not url or not token:
-        print("ai-chat: AI_TRIGGER_URL/AI_TRIGGER_TOKEN not configured.", file=sys.stderr)
-        return 2
-
-    if args.list_projects:
-        req = urllib.request.Request(
-            url + "/projects",
-            headers={"Authorization": "Bearer " + token},
-            method="GET",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                sys.stdout.write(resp.read().decode("utf-8", errors="replace") + "\\n")
-            return 0
-        except urllib.error.HTTPError as exc:
-            sys.stderr.write(exc.read().decode("utf-8", errors="replace") + "\\n")
-            return 1
-        except Exception as exc:
-            print(f"ai-chat: {exc}", file=sys.stderr)
-            return 1
-
-    parts = []
-    if args.prompt:
-        parts.append(args.prompt)
-    if args.stdin or (not args.prompt and not sys.stdin.isatty()):
-        stdin_text = sys.stdin.read()
-        if stdin_text:
-            parts.append(stdin_text)
-    prompt = "\\n\\n".join(p for p in parts if p).strip()
-    if not prompt:
-        print("ai-chat: Prompt fehlt (--prompt oder stdin verwenden).", file=sys.stderr)
-        return 2
-
-    project = (args.project or "").strip()
-    if not project:
-        print("ai-chat: Projekt-ID fehlt (--project oder AI_PROJECT_ID setzen).", file=sys.stderr)
-        return 2
-
-    payload = {
-        "project": project,
-        "prompt": prompt,
-        "newChat": args.chat is None,
-        "wait": bool(args.wait),
-    }
-    if args.chat is not None:
-        payload["chatId"] = args.chat
-    if args.title is not None:
-        payload["title"] = args.title
-    if args.auth is not None:
-        payload["auth"] = args.auth
-    if args.model is not None:
-        payload["model"] = args.model
-    if args.effort is not None:
-        payload["effort"] = args.effort
-    if args.permission_mode is not None:
-        payload["permissionMode"] = args.permission_mode
-
-    req = urllib.request.Request(
-        url + "/trigger",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": "Bearer " + token,
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    timeout = 3600 if args.wait else 30
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            sys.stdout.write(resp.read().decode("utf-8", errors="replace") + "\\n")
-        return 0
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        try:
-            err = json.loads(body).get("error", body)
-        except ValueError:
-            err = body
-        print(f"ai-chat: {err}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        print(f"ai-chat: {exc}", file=sys.stderr)
-        return 1
+def _script_command(script_path, content, clean_args):
+    """Build argv for a script without requiring exec permission on TMPDIR (supports noexec)."""
+    if content.startswith("#!"):
+        shebang = content.splitlines()[0][2:].strip()
+        if shebang:
+            parts = shebang.split(None, 1)
+            return [*parts, str(script_path), *clean_args]
+    return ["/bin/sh", str(script_path), *clean_args]
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-"""
+def _resolve_ai_chat_bin(tmp_root):
+    """Prefer an executable prebuilt bin/ai-chat (e.g. in the Nix store) over TMPDIR."""
+    prebuilt = PREBUILT_BIN_DIR / "ai-chat"
+    if prebuilt.is_file() and os.access(prebuilt, os.X_OK):
+        return PREBUILT_BIN_DIR
+    bin_dir = tmp_root / "bin"
+    bin_dir.mkdir(mode=0o700)
+    os.chmod(bin_dir, 0o700)
+    cli_path = bin_dir / "ai-chat"
+    body = AI_CHAT_CLI_PATH.read_text("utf-8")
+    fd = os.open(cli_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"#!{sys.executable}\n{body}")
+    os.chmod(cli_path, 0o700)
+    return bin_dir
 
 
 class ScriptTriggerServer:
@@ -635,14 +546,7 @@ def run_on_controller(
             env["AI_CRON_JOB"] = str(job_name)
 
         if trigger_url and trigger_token:
-            bin_dir = root / "bin"
-            bin_dir.mkdir(mode=0o700)
-            os.chmod(bin_dir, 0o700)
-            cli_path = bin_dir / "ai-chat"
-            fd = os.open(cli_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(f"#!{sys.executable}\n{AI_CHAT_CLI_BODY}")
-            os.chmod(cli_path, 0o700)
+            bin_dir = _resolve_ai_chat_bin(root)
             env["PATH"] = f"{bin_dir}:{env['PATH']}"
             env["AI_TRIGGER_URL"] = str(trigger_url)
             env["AI_TRIGGER_TOKEN"] = str(trigger_token)
@@ -664,11 +568,7 @@ def run_on_controller(
             handle.write(content)
         os.chmod(script_path, 0o700)
 
-        cmd = (
-            [str(script_path), *clean_args]
-            if content.startswith("#!")
-            else ["/bin/sh", str(script_path), *clean_args]
-        )
+        cmd = _script_command(script_path, content, clean_args)
 
         proc = subprocess.Popen(
             cmd,

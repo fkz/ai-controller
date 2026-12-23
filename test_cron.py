@@ -372,6 +372,41 @@ class CronAndScriptTriggerTests(unittest.TestCase):
             self.assertEqual(runs[0]["status"], "error")
             self.assertIn("startVm", runs[0]["error"])
 
+    def test_noexec_tmpdir_uses_prebuilt_bin_and_shebang_interpreter(self):
+        self.assertEqual(
+            scripts_store._script_command(Path("/tmp/s"), "#!/bin/sh -e\necho hi\n", ["a"]),
+            ["/bin/sh", "-e", "/tmp/s", "a"],
+        )
+        self.assertEqual(
+            scripts_store._script_command(Path("/tmp/s"), "#!/usr/bin/env python3\n", ["x"]),
+            ["/usr/bin/env", "python3", "/tmp/s", "x"],
+        )
+        self.assertEqual(
+            scripts_store._script_command(Path("/tmp/s"), "echo hi\n", ["a"]),
+            ["/bin/sh", "/tmp/s", "a"],
+        )
+
+        prebuilt_dir = self.tmp / "nix-store-bin"
+        prebuilt_dir.mkdir()
+        prebuilt_cli = prebuilt_dir / "ai-chat"
+        prebuilt_cli.write_text("#!/bin/sh\necho prebuilt-ok\n", encoding="utf-8")
+        prebuilt_cli.chmod(0o755)
+
+        with patch.object(scripts_store, "PREBUILT_BIN_DIR", prebuilt_dir):
+            res = scripts_store.run_on_controller(
+                {
+                    "name": "noexec-test",
+                    "content": "#!/bin/sh\nwhich ai-chat\nai-chat\n",
+                    "timeout": 15,
+                },
+                {},
+                trigger_url="http://127.0.0.1:9",
+                trigger_token="tok-123456",
+            )
+        self.assertEqual(res["exitCode"], 0, res["stderr"])
+        self.assertIn(str(prebuilt_cli), res["stdout"])
+        self.assertIn("prebuilt-ok", res["stdout"])
+
 
 if __name__ == "__main__":
     unittest.main()

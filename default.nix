@@ -53,7 +53,14 @@ let
     cp ${./secrets_store.py} "$out/secrets_store.py"
     cp ${./scripts_store.py} "$out/scripts_store.py"
     cp ${./cron_store.py} "$out/cron_store.py"
+    cp ${./ai_chat_cli.py} "$out/ai_chat_cli.py"
     cp ${./mcp_secrets.py} "$out/mcp_secrets.py"
+    mkdir -p "$out/bin"
+    {
+      printf '#!%s -B\n' "${pkgs.python3}/bin/python3"
+      cat ${./ai_chat_cli.py}
+    } > "$out/bin/ai-chat"
+    chmod 755 "$out/bin/ai-chat"
   '';
 in {
   options.services.ai-controller = {
