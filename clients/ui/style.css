@@ -243,11 +243,28 @@ nav{min-height:110px}
 #limitsContent{display:flex;flex-direction:column;gap:12px}
 
 #feed.files-mode{padding:16px 24px;gap:12px}
+.files-worktree-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px;padding:12px 16px;border-radius:12px;border:1px solid var(--stroke);background:var(--panel)}
+.files-worktree-bar.is-active{background:#edf7f3;border-color:#b5ddd0}
+.files-worktree-bar.is-other{background:#fdf8ec;border-color:#ebd7a7}
+.worktree-current{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;min-width:0;flex:1 1 260px}
+.worktree-pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:650;padding:4px 10px;border-radius:999px;background:#e7ecf0;color:var(--mute);flex:none}
+.worktree-pill.active{background:var(--accent);color:#ffffff}
+.worktree-pill.other{background:#f5e6c4;color:#7a4b00}
+.worktree-title{font-size:16px;font-weight:650;color:#182026;min-width:0;overflow-wrap:anywhere}
+.worktree-path{font:12px/1.35 monospace;color:var(--mute);background:#ffffffb8;border:1px solid #d5dfe6;padding:2px 7px;border-radius:6px}
+.files-worktree-bar.is-active .worktree-path{border-color:#c4e2d7;color:var(--accent)}
+.worktree-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:auto}
+.worktree-reset-btn{padding:6px 11px;font-size:13px;background:var(--bg);color:var(--accent);border-color:#8ccbb7}
+.worktree-reset-btn:hover{background:#e4f4ee}
+.worktree-picker{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:13px;font-weight:600;color:var(--mute)}
+.worktree-picker-label{white-space:nowrap}
+.worktree-select{width:auto;max-width:280px;margin:0;padding:6px 10px;font-size:13px;font-weight:500;background:var(--bg)}
 .files-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10px 14px;background:var(--panel);border:1px solid var(--stroke);border-radius:12px}
 .source-badge{display:inline-flex;align-items:center;gap:7px;font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;background:#e7ecf0;color:var(--mute)}
 .source-badge.live{background:#e4f4ee;color:var(--accent)}
 .source-badge.live::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--accent)}
 .files-summary{font-size:13px;color:var(--mute)}
+.files-summary+.icon-btn{margin-left:auto}
 .files-search{flex:1 1 180px;max-width:340px;margin:0;margin-left:auto;padding:7px 11px;font-size:14px}
 .icon-btn{padding:7px 11px;font-size:14px;line-height:1.2}
 .files-split{display:grid;grid-template-columns:minmax(240px,340px) minmax(0,1fr);gap:14px;flex:1;min-height:0}
@@ -258,6 +275,10 @@ nav{min-height:110px}
 .tree-dir-btn:hover,.tree-file-row:hover{background:#eef1f4}
 .tree-dir-btn .chev{color:var(--mute);width:14px;text-align:center;flex:none;font-size:12px}
 .tree-dir-btn .folder-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550}
+.tree-dir-btn.is-active-worktree{background:#edf7f3;color:var(--accent)}
+.tree-dir-btn.is-active-worktree:hover{background:#e0f2eb}
+.tree-dir-btn .folder-tag{flex:none;font-size:11px;font-weight:600;padding:2px 6px;border-radius:999px;background:#e7ecf0;color:var(--mute)}
+.tree-dir-btn .folder-tag.active{background:var(--accent);color:#ffffff}
 .tree-dir-btn .folder-count{font-size:12px;color:var(--mute);flex:none}
 .tree-children{margin-left:14px;padding-left:8px;border-left:1px solid var(--stroke)}
 .tree-file-row{padding:0}
@@ -295,6 +316,9 @@ nav{min-height:110px}
   .files-split:not(.has-preview) .files-preview{display:none}
   .preview-back{display:inline-flex}
   .files-search{max-width:none;margin-left:0;flex-basis:100%}
+  .worktree-controls{width:100%;margin-left:0}
+  .worktree-picker{flex:1 1 200px}
+  .worktree-select{flex:1;max-width:none;min-width:0}
 }
 
 .secrets-view{display:flex;flex-direction:column;gap:18px}

@@ -813,11 +813,24 @@ def run_isolated_script(p, script, secret_map, args=(), *, chat_id="main"):
 LIST_FILES = """
 import json, os, sys
 limit = int(sys.argv[1])
+scope = sys.argv[2] if len(sys.argv) > 2 else ''
 files = {}
 truncated = False
-roots = [('workspace', '')]
+worktrees = []
 if os.path.isdir('worktrees'):
-    roots.append(('worktrees', 'worktrees'))
+    for entry in sorted(os.listdir('worktrees')):
+        full = os.path.join('worktrees', entry)
+        if entry == '.git' or entry.startswith('.') or os.path.islink(full) or not os.path.isdir(full):
+            continue
+        worktrees.append(entry)
+if scope == 'main':
+    roots = [('workspace', '')]
+elif scope and scope != 'all':
+    roots = [(os.path.join('worktrees', scope), 'worktrees/' + scope)] if scope in worktrees else []
+else:
+    roots = [('workspace', '')]
+    if os.path.isdir('worktrees'):
+        roots.append(('worktrees', 'worktrees'))
 for base, prefix in roots:
     if not os.path.isdir(base):
         continue
@@ -844,12 +857,14 @@ for base, prefix in roots:
             break
     if truncated:
         break
-print(json.dumps({'files': files, 'truncated': truncated}))
+print(json.dumps({'files': files, 'truncated': truncated, 'worktrees': worktrees}))
 """
 
 
-def list_workspace_files(p, limit=5000):
+def list_workspace_files(p, limit=5000, scope=None):
     cmd = "cd /home/runner && runuser -u runner -- python3 -I -c " + shlex.quote(LIST_FILES) + " " + str(int(limit))
+    if scope:
+        cmd += " " + shlex.quote(scope)
     out = subprocess.check_output(ssh(p, cmd), text=True, timeout=60)
     return json.loads(out)
 

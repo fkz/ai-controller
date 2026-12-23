@@ -657,6 +657,114 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.assertEqual(live_pv["kind"], "text")
             self.assertEqual(live_pv["content"], "hello")
 
+    def test_files_worktree_scoping_snapshot_live_and_list_script(self):
+        import subprocess
+        import sys
+
+        p = self.call("", {"name": "wt-files"}, 201)
+        pid = p["id"]
+        proj = api.projects()[pid]
+        proj["snapshot"] = {
+            "path": "ai-projects/p/snap-wt",
+            "files": {
+                "README.md": {"sha256": "a", "size": 10},
+                "src/main.py": {"sha256": "b", "size": 20},
+                "worktrees/aaaa1111/src/feature.py": {"sha256": "c", "size": 30},
+                "worktrees/bbbb2222/docs/notes.md": {"sha256": "d", "size": 40},
+            },
+        }
+        api.save(proj, "off")
+
+        # Snapshot scoped to main excludes worktrees/
+        main_res = self.call(f"/{pid}/files?live=1&scope=main")
+        self.assertEqual(main_res["source"], "snapshot")
+        self.assertEqual(main_res["scope"], "main")
+        self.assertEqual(sorted(main_res["files"]), ["README.md", "src/main.py"])
+        self.assertEqual(main_res["worktrees"], ["aaaa1111", "bbbb2222"])
+
+        # Snapshot scoped to a single worktree returns only that worktree's files + full worktree list
+        wt_res = self.call(f"/{pid}/files?live=1&scope=aaaa1111")
+        self.assertEqual(wt_res["scope"], "aaaa1111")
+        self.assertEqual(list(wt_res["files"]), ["worktrees/aaaa1111/src/feature.py"])
+        self.assertEqual(wt_res["worktrees"], ["aaaa1111", "bbbb2222"])
+
+        # Snapshot scoped to nonexistent worktree returns empty files + full worktree list
+        empty_wt = self.call(f"/{pid}/files?live=1&scope=cccc3333")
+        self.assertEqual(empty_wt["files"], {})
+        self.assertEqual(empty_wt["worktrees"], ["aaaa1111", "bbbb2222"])
+
+        # Snapshot scoped to all returns everything
+        all_res = self.call(f"/{pid}/files?live=1&scope=all")
+        self.assertEqual(len(all_res["files"]), 4)
+        self.assertEqual(all_res["worktrees"], ["aaaa1111", "bbbb2222"])
+
+        # Invalid scope rejected with 400
+        for bad in ("../etc", ".git", "a/b", ".hidden"):
+            self.call(
+                f"/{pid}/files?live=1&scope={urllib.parse.quote(bad)}",
+                code=400,
+            )
+
+        # Live VM passes scope to worker.list_workspace_files
+        proj = api.projects()[pid]
+        proj["ip"] = "127.0.0.1"
+        proj["instance"] = "inst-wt"
+        api.save(proj, "running")
+        with patch.object(
+            worker,
+            "list_workspace_files",
+            return_value={
+                "files": {"worktrees/aaaa1111/app.py": {"size": 12, "mtime": 50}},
+                "truncated": False,
+                "worktrees": ["aaaa1111", "bbbb2222"],
+            },
+        ) as list_mock:
+            live_wt = self.call(f"/{pid}/files?live=1&scope=aaaa1111")
+            list_mock.assert_called_once_with(proj, scope="aaaa1111")
+            self.assertEqual(live_wt["scope"], "aaaa1111")
+            self.assertEqual(live_wt["worktrees"], ["aaaa1111", "bbbb2222"])
+            self.assertEqual(list(live_wt["files"]), ["worktrees/aaaa1111/app.py"])
+
+        # Verify worker.LIST_FILES script directly against a real directory layout
+        with tempfile.TemporaryDirectory() as root_dir:
+            root = Path(root_dir)
+            (root / "workspace/src").mkdir(parents=True)
+            (root / "workspace/src/main.py").write_text("main")
+            (root / "worktrees/aaaa1111/src").mkdir(parents=True)
+            (root / "worktrees/aaaa1111/src/feat.py").write_text("feat")
+            (root / "worktrees/bbbb2222").mkdir(parents=True)
+            (root / "worktrees/bbbb2222/other.txt").write_text("other")
+
+            def run_list(*args):
+                out = subprocess.check_output(
+                    [sys.executable, "-I", "-c", worker.LIST_FILES, *args],
+                    cwd=root,
+                    text=True,
+                )
+                return json.loads(out)
+
+            r_main = run_list("5000", "main")
+            self.assertEqual(list(r_main["files"]), ["src/main.py"])
+            self.assertEqual(r_main["worktrees"], ["aaaa1111", "bbbb2222"])
+
+            r_wt = run_list("5000", "aaaa1111")
+            self.assertEqual(list(r_wt["files"]), ["worktrees/aaaa1111/src/feat.py"])
+            self.assertEqual(r_wt["worktrees"], ["aaaa1111", "bbbb2222"])
+
+            r_missing = run_list("5000", "deadbeef")
+            self.assertEqual(r_missing["files"], {})
+            self.assertEqual(r_missing["worktrees"], ["aaaa1111", "bbbb2222"])
+
+            r_all = run_list("5000", "all")
+            self.assertEqual(
+                sorted(r_all["files"]),
+                [
+                    "src/main.py",
+                    "worktrees/aaaa1111/src/feat.py",
+                    "worktrees/bbbb2222/other.txt",
+                ],
+            )
+
     def test_declarative_scripts_readonly_api_and_controller_execution_with_redaction(self):
         # Create bound secrets (NOT granted to any project!)
         self.call(

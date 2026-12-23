@@ -250,7 +250,9 @@ function requestContext(route,queryString,body){
   if(route.length<2)return ''
   const proj=projects.find(p=>p.id===route[0])
   if(!proj)return ''
-  const cid=body?.chatId||new URLSearchParams(queryString).get('chatId')
+  const params=new URLSearchParams(queryString)
+  const scopeParam=params.get('scope')
+  const cid=body?.chatId||params.get('chatId')||(scopeParam&&scopeParam!=='all'?scopeParam:null)
   const endpoint=route.at(-1)
   const chat=cid?proj.chats?.find(c=>c.id===cid):
     ['history','chat','steer','queue','interrupt','answer','archive','read','later','title'].includes(endpoint)?proj.chats?.find(c=>c.id==='main'):null
@@ -1142,9 +1144,10 @@ function show(data,p) {
     if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||''))return
   }
   const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
+  const filesChatsSnap=files?(p?.chats||[]).map(c=>[c.id,c.name,!!c.archived]):null
   const signature=isHistory
     ?null
-    :JSON.stringify([key,files,usage,secretsTab,scriptsTab,data,task?.requestId,limitsSnap])
+    :JSON.stringify([key,files,usage,secretsTab,scriptsTab,data,task?.requestId,limitsSnap,filesChatsSnap,files?filesScope():null])
   if(!isHistory&&signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
@@ -1226,7 +1229,8 @@ function show(data,p) {
   recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
 }
 const tabName=()=>usage?'usage':files?'files':secretsTab?'secrets':scriptsTab?'scripts':'history'
-const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1':tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
+const filesScope=()=>fileBrowser.scope||chatId()
+const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
 function resetView(){
   lastView=''
   loadedView=''
@@ -1604,11 +1608,147 @@ function fileBadge(path){
   if(ext&&ext.length<=4)return ext.toUpperCase()
   return 'FILE'
 }
-function buildFileTree(filesObj,query=''){
+function shortWorktreeId(id){
+  if(!id)return ''
+  return id.length>10?id.slice(0,8)+'…':id
+}
+function extractWorktreeIds(filesObj,serverWorktrees){
+  const ids=new Set()
+  if(Array.isArray(serverWorktrees)){
+    for(const id of serverWorktrees)if(typeof id==='string'&&id&&id!=='.git')ids.add(id)
+  }
+  for(const path of Object.keys(filesObj||{})){
+    if(path.startsWith('worktrees/')){
+      const seg=path.split('/')[1]
+      if(seg&&seg!=='.git')ids.add(seg)
+    }
+  }
+  return [...ids].sort((a,b)=>a.localeCompare(b))
+}
+function describeWorktreeScope(p,scope,activeChatId){
+  const chats=p?.chats||[]
+  if(scope==='all'){
+    return {
+      id:'all',
+      label:'Alle Worktrees & Workspace',
+      path:'workspace + worktrees',
+      fullPath:'/home/runner',
+      badge:'Alle Bereiche',
+      isActive:false,
+      isMain:false,
+      isAll:true,
+      isKnownChat:false,
+      archived:false,
+      shortId:'',
+    }
+  }
+  if(scope==='main'){
+    const mainChat=chats.find(c=>c.id==='main')
+    const isActive=activeChatId==='main'
+    return {
+      id:'main',
+      label:mainChat?.name||'Hauptchat',
+      path:'workspace',
+      fullPath:'/home/runner/workspace',
+      badge:isActive?'Aktiver Chat':'Hauptchat',
+      isActive,
+      isMain:true,
+      isAll:false,
+      isKnownChat:true,
+      archived:!!mainChat?.archived,
+      shortId:'workspace',
+    }
+  }
+  const chat=chats.find(c=>c.id===scope)
+  const isActive=scope===activeChatId
+  const shortId=shortWorktreeId(scope)
+  return {
+    id:scope,
+    label:chat?.name||('Worktree '+shortId),
+    path:'worktrees/'+shortId,
+    fullPath:'/home/runner/worktrees/'+scope,
+    badge:isActive?'Aktiver Chat':chat?(chat.archived?'Archivierter Chat':'Anderer Chat'):'Ohne Chat',
+    isActive,
+    isMain:false,
+    isAll:false,
+    isKnownChat:!!chat,
+    archived:!!chat?.archived,
+    shortId,
+  }
+}
+function buildWorktreeScopes(p,activeChatId,worktreeIds,filesObj){
+  const chats=p?.chats||[]
+  const chatMap=new Map(chats.map(c=>[c.id,c]))
+  const knownIds=new Set(extractWorktreeIds(filesObj,worktreeIds))
+  const active=describeWorktreeScope(p,activeChatId||'main',activeChatId||'main')
+  const others=[]
+  if(active.id!=='main')others.push(describeWorktreeScope(p,'main',active.id))
+  const knownChats=[]
+  const unknownIds=[]
+  for(const id of knownIds){
+    if(id===active.id||id==='main')continue
+    const chat=chatMap.get(id)
+    if(chat)knownChats.push(chat)
+    else unknownIds.push(id)
+  }
+  knownChats.sort((a,b)=>{
+    if(!!a.archived!==!!b.archived)return a.archived?1:-1
+    const diff=(b.lastReplyAt||0)-(a.lastReplyAt||0)
+    if(diff)return diff
+    return (a.name||'').localeCompare(b.name||'','de')
+  })
+  for(const c of knownChats)others.push(describeWorktreeScope(p,c.id,active.id))
+  for(const id of unknownIds)others.push(describeWorktreeScope(p,id,active.id))
+  const hasOtherWorktrees=others.length>0
+  const allScope=hasOtherWorktrees?describeWorktreeScope(p,'all',active.id):null
+  return {active,others,allScope,hasOtherWorktrees}
+}
+function scopeFilesForDisplay(filesObj,scope){
+  const displayFiles={}
+  const realPaths=new Set()
+  const prefix=scope&&scope!=='main'&&scope!=='all'?'worktrees/'+scope+'/':''
+  for(const [realPath,item] of Object.entries(filesObj||{})){
+    if(scope==='main'){
+      if(realPath.startsWith('worktrees/'))continue
+      displayFiles[realPath]={...(item||{}),realPath}
+      realPaths.add(realPath)
+    }else if(prefix){
+      if(!realPath.startsWith(prefix))continue
+      const rel=realPath.slice(prefix.length)
+      if(!rel)continue
+      displayFiles[rel]={...(item||{}),realPath}
+      realPaths.add(realPath)
+    }else{
+      displayFiles[realPath]={...(item||{}),realPath}
+      realPaths.add(realPath)
+    }
+  }
+  return {displayFiles,realPaths}
+}
+function worktreeFolderInfo(dirPath,p,activeChatId){
+  if(!dirPath.startsWith('worktrees/'))return null
+  const parts=dirPath.split('/')
+  if(parts.length!==2)return null
+  const cid=parts[1]
+  const meta=describeWorktreeScope(p,cid,activeChatId)
+  return {
+    label:meta.label,
+    hint:meta.isActive?'Aktiver Chat':meta.archived?'archiviert':meta.isKnownChat?meta.shortId:'ohne Chat',
+    isActive:meta.isActive,
+    title:meta.label+' ('+meta.fullPath+')',
+  }
+}
+function buildFileTree(filesObj,query='',dirMeta=null){
   const needle=query.trim().toLowerCase()
   const root={name:'',path:'',dirs:new Map(),files:[],count:0}
   for(const [path,item] of Object.entries(filesObj||{})){
-    if(needle&&!path.toLowerCase().includes(needle))continue
+    let extraText=''
+    if(needle&&dirMeta&&path.startsWith('worktrees/')){
+      const seg=path.split('/')[1]
+      const info=seg?dirMeta('worktrees/'+seg):null
+      if(info?.label)extraText=info.label.toLowerCase()
+    }
+    if(needle&&!path.toLowerCase().includes(needle)&&(!extraText||!extraText.includes(needle)))continue
     const parts=path.split('/')
     let node=root
     node.count++
@@ -1619,10 +1759,17 @@ function buildFileTree(filesObj,query=''){
       node=node.dirs.get(part)
       node.count++
     }
-    node.files.push({name:parts.at(-1),path,size:item.size||0,mtime:item.mtime})
+    node.files.push({name:parts.at(-1),path,realPath:item?.realPath||path,size:item?.size||0,mtime:item?.mtime})
   }
   const sortNode=node=>{
-    const dirs=[...node.dirs.values()].sort((a,b)=>a.name.localeCompare(b.name,'de'))
+    const dirs=[...node.dirs.values()].sort((a,b)=>{
+      const infoA=dirMeta?dirMeta(a.path):null
+      const infoB=dirMeta?dirMeta(b.path):null
+      if(!!infoA?.isActive!==!!infoB?.isActive)return infoA?.isActive?-1:1
+      const nameA=infoA?.label||a.name
+      const nameB=infoB?.label||b.name
+      return nameA.localeCompare(nameB,'de')
+    })
     dirs.forEach(sortNode)
     node.sortedDirs=dirs
     node.files.sort((a,b)=>a.name.localeCompare(b.name,'de'))
@@ -1630,9 +1777,20 @@ function buildFileTree(filesObj,query=''){
   }
   return sortNode(root)
 }
-let fileBrowser={query:'',selectedPath:null,source:'snapshot',files:{},truncated:false,preview:null,openDirs:new Set(),initializedDirs:false,previewSeq:0}
+let fileBrowser={query:'',selectedPath:null,source:'snapshot',scope:null,files:{},worktrees:[],truncated:false,preview:null,openDirs:new Set(),initializedDirs:false,previewSeq:0}
 function resetFileBrowser(){
-  fileBrowser={query:'',selectedPath:null,source:'snapshot',files:{},truncated:false,preview:null,openDirs:new Set(),initializedDirs:false,previewSeq:0}
+  fileBrowser={query:'',selectedPath:null,source:'snapshot',scope:null,files:{},worktrees:[],truncated:false,preview:null,openDirs:new Set(),initializedDirs:false,previewSeq:0}
+}
+function selectFileScope(scope){
+  const target=scope||chatId()
+  if(filesScope()===target)return
+  fileBrowser.scope=target
+  fileBrowser.selectedPath=null
+  fileBrowser.preview=null
+  fileBrowser.openDirs=new Set()
+  fileBrowser.initializedDirs=false
+  lastView=''
+  refreshView()
 }
 function readFileAsBase64(file){
   return new Promise((resolve,reject)=>{
@@ -1657,19 +1815,19 @@ async function downloadProjectFile(p,path,source,button){
   }catch{}
   finally{if(button)button.disabled=false}
 }
-async function openFilePreview(p,path,source){
+async function openFilePreview(p,path,source,displayPath=path){
   const seqId=++fileBrowser.previewSeq
   fileBrowser.selectedPath=path
-  fileBrowser.preview={path,source,loading:true,error:'',data:null,rawMode:false}
+  fileBrowser.preview={path,displayPath,source,loading:true,error:'',data:null,rawMode:false}
   paintFilesView(p,$('feed'))
   try{
     const data=await request('/'+p.id+'/file?path='+encodeURIComponent(path)+'&source='+encodeURIComponent(source))
     if(fileBrowser.previewSeq!==seqId||current!==p.id||!files)return
-    fileBrowser.preview={path,source,loading:false,error:'',data,rawMode:false}
+    fileBrowser.preview={path,displayPath,source,loading:false,error:'',data,rawMode:false}
     paintFilesView(p,$('feed'))
   }catch(e){
     if(fileBrowser.previewSeq!==seqId||current!==p.id||!files)return
-    fileBrowser.preview={path,source,loading:false,error:e.message,data:null,rawMode:false}
+    fileBrowser.preview={path,displayPath,source,loading:false,error:e.message,data:null,rawMode:false}
     paintFilesView(p,$('feed'))
   }
 }
@@ -1677,28 +1835,83 @@ function renderFilesView(raw,p,feed){
   const wrapped=raw&&typeof raw==='object'&&'files' in raw&&typeof raw.files==='object'
   fileBrowser.source=wrapped?raw.source:'snapshot'
   fileBrowser.files=wrapped?raw.files:(raw||{})
+  fileBrowser.worktrees=extractWorktreeIds(fileBrowser.files,wrapped?raw.worktrees:null)
   fileBrowser.truncated=wrapped?!!raw.truncated:false
+  const scoped=scopeFilesForDisplay(fileBrowser.files,filesScope())
   if(!fileBrowser.initializedDirs){
     fileBrowser.initializedDirs=true
-    const topDirs=new Set(Object.keys(fileBrowser.files).filter(k=>k.includes('/')).map(k=>k.split('/')[0]))
+    const topDirs=new Set(Object.keys(scoped.displayFiles).filter(k=>k.includes('/')).map(k=>k.split('/')[0]))
     if(topDirs.size<=3){
       for(const d of topDirs)if(d!=='node_modules')fileBrowser.openDirs.add(d)
     }
   }
-  if(fileBrowser.selectedPath&&!(fileBrowser.selectedPath in fileBrowser.files)){
+  if(fileBrowser.selectedPath&&!scoped.realPaths.has(fileBrowser.selectedPath)){
     fileBrowser.selectedPath=null
     fileBrowser.preview=null
   }
   paintFilesView(p,feed)
 }
 function paintFilesView(p,feed){
-  const entries=Object.entries(fileBrowser.files)
-  if(!entries.length){
-    const title=fileBrowser.source==='live'?'Noch keine Dateien im Workspace':'Keine gesicherten Dateien'
-    const desc=fileBrowser.source==='live'?'Sobald der Agent Dateien erstellt, erscheinen sie hier live.':'Starte die VM oder sichere das Projekt beim Stoppen.'
-    feed.replaceChildren(empty(title,desc))
-    return
+  const activeCid=chatId()
+  const currentScope=filesScope()
+  const meta=describeWorktreeScope(p,currentScope,activeCid)
+  const scopes=buildWorktreeScopes(p,activeCid,fileBrowser.worktrees,fileBrowser.files)
+  const scoped=scopeFilesForDisplay(fileBrowser.files,currentScope)
+  const entries=Object.entries(scoped.displayFiles)
+
+  const worktreeBar=el('div','','files-worktree-bar '+(meta.isActive?'is-active':meta.isAll?'is-all':'is-other'))
+  const wtCurrent=el('div','','worktree-current')
+  const wtPill=el('span',meta.badge,'worktree-pill '+(meta.isActive?'active':meta.isAll?'all':'other'))
+  const wtTitle=el('strong',meta.label,'worktree-title')
+  const wtPath=el('code',meta.path,'worktree-path')
+  wtPath.title=meta.fullPath
+  wtCurrent.append(wtPill,wtTitle,wtPath)
+  worktreeBar.append(wtCurrent)
+
+  if(scopes.hasOtherWorktrees||!meta.isActive){
+    const wtControls=el('div','','worktree-controls')
+    if(!meta.isActive){
+      const backActive=el('button','Zum aktiven Chat','worktree-reset-btn')
+      backActive.type='button'
+      backActive.onclick=()=>selectFileScope(activeCid)
+      wtControls.append(backActive)
+    }
+    if(scopes.hasOtherWorktrees){
+      const pickerWrap=el('label','','worktree-picker')
+      pickerWrap.append(el('span','Worktree','worktree-picker-label'))
+      const sel=el('select','','worktree-select')
+      sel.setAttribute('aria-label','Worktree auswählen')
+      const activeGroup=document.createElement('optgroup')
+      activeGroup.label='Aktiver Chat'
+      const activeOpt=new Option(scopes.active.label+(scopes.active.isMain?' · workspace':''),scopes.active.id)
+      activeGroup.append(activeOpt)
+      sel.append(activeGroup)
+      if(scopes.others.length){
+        const otherGroup=document.createElement('optgroup')
+        otherGroup.label='Weitere Worktrees'
+        for(const item of scopes.others){
+          const suffix=item.isMain?' · workspace':item.archived?' (archiviert)':!item.isKnownChat?' (ohne Chat)':''
+          otherGroup.append(new Option(item.label+suffix,item.id))
+        }
+        sel.append(otherGroup)
+      }
+      if(scopes.allScope){
+        const allGroup=document.createElement('optgroup')
+        allGroup.label='Gesamtansicht'
+        allGroup.append(new Option(scopes.allScope.label,scopes.allScope.id))
+        sel.append(allGroup)
+      }
+      if(![...sel.options].some(o=>o.value===currentScope)){
+        sel.append(new Option(meta.label,meta.id))
+      }
+      sel.value=currentScope
+      sel.onchange=()=>selectFileScope(sel.value)
+      pickerWrap.append(sel)
+      wtControls.append(pickerWrap)
+    }
+    worktreeBar.append(wtControls)
   }
+
   const totalBytes=entries.reduce((sum,[,item])=>sum+(item.size||0),0)
   const toolbar=el('div','','files-toolbar')
   const badge=el('span',fileBrowser.source==='live'?'Live auf der VM':'Letzte Sicherung','source-badge'+(fileBrowser.source==='live'?' live':''))
@@ -1713,7 +1926,22 @@ function paintFilesView(p,feed){
   reloadBtn.title='Dateiliste aktualisieren'
   reloadBtn.setAttribute('aria-label','Dateiliste aktualisieren')
   reloadBtn.onclick=()=>{lastView='';refreshView()}
-  toolbar.append(badge,summary,search,reloadBtn)
+  toolbar.append(badge,summary)
+  if(entries.length)toolbar.append(search)
+  toolbar.append(reloadBtn)
+
+  if(!entries.length){
+    let title,desc
+    if(!meta.isMain&&!meta.isAll){
+      title='Noch keine Dateien in diesem Worktree'
+      desc='Für „'+meta.label+'“ gibt es '+(fileBrowser.source==='live'?'auf der VM':'in der letzten Sicherung')+' noch keine Dateien im Worktree.'+(scopes.hasOtherWorktrees?' Wähle oben bei Bedarf einen anderen Worktree aus.':'')
+    }else{
+      title=fileBrowser.source==='live'?'Noch keine Dateien im Workspace':'Keine gesicherten Dateien'
+      desc=fileBrowser.source==='live'?'Sobald der Agent Dateien erstellt, erscheinen sie hier live.':'Starte die VM oder sichere das Projekt beim Stoppen.'
+    }
+    feed.replaceChildren(worktreeBar,toolbar,empty(title,desc))
+    return
+  }
 
   const split=el('div','','files-split'+(fileBrowser.selectedPath?' has-preview':''))
   const treePane=el('div','','files-tree')
@@ -1721,9 +1949,10 @@ function paintFilesView(p,feed){
   treePane.append(treeScroll)
   const previewPane=el('div','','files-preview')
   split.append(treePane,previewPane)
+  const dirMeta=currentScope==='all'?dirPath=>worktreeFolderInfo(dirPath,p,activeCid):null
 
   function renderTreeNodes(){
-    const tree=buildFileTree(fileBrowser.files,fileBrowser.query)
+    const tree=buildFileTree(scoped.displayFiles,fileBrowser.query,dirMeta)
     if(!tree.count){
       treeScroll.replaceChildren(el('p','Keine passenden Dateien gefunden.','muted-note'))
       return
@@ -1733,11 +1962,15 @@ function paintFilesView(p,feed){
       const frag=document.createDocumentFragment()
       for(const dir of node.sortedDirs){
         const open=searching||fileBrowser.openDirs.has(dir.path)
+        const wtInfo=dirMeta?dirMeta(dir.path):null
         const wrap=el('div','','tree-dir')
-        const btn=el('button','','tree-dir-btn')
+        const btn=el('button','','tree-dir-btn'+(wtInfo?.isActive?' is-active-worktree':''))
         btn.type='button'
         btn.setAttribute('aria-expanded',String(open))
-        btn.append(el('span',open?'▾':'▸','chev'),el('span',dir.name,'folder-name'),el('span',String(dir.count),'folder-count'))
+        if(wtInfo?.title)btn.title=wtInfo.title
+        btn.append(el('span',open?'▾':'▸','chev'),el('span',wtInfo?wtInfo.label:dir.name,'folder-name'))
+        if(wtInfo?.hint)btn.append(el('span',wtInfo.hint,'folder-tag'+(wtInfo.isActive?' active':'')))
+        btn.append(el('span',String(dir.count),'folder-count'))
         btn.onclick=()=>{
           if(fileBrowser.openDirs.has(dir.path))fileBrowser.openDirs.delete(dir.path)
           else fileBrowser.openDirs.add(dir.path)
@@ -1752,17 +1985,17 @@ function paintFilesView(p,feed){
         frag.append(wrap)
       }
       for(const file of node.files){
-        const row=el('div','','tree-file-row'+(fileBrowser.selectedPath===file.path?' active':''))
+        const row=el('div','','tree-file-row'+(fileBrowser.selectedPath===file.realPath?' active':''))
         const openBtn=el('button','','tree-file-open')
         openBtn.type='button'
-        openBtn.title=file.path
+        openBtn.title=file.realPath
         openBtn.append(el('span',fileBadge(file.path),'file-badge'),el('span',file.name,'file-name'),el('span',formatBytes(file.size),'file-size'))
-        openBtn.onclick=()=>openFilePreview(p,file.path,fileBrowser.source)
+        openBtn.onclick=()=>openFilePreview(p,file.realPath,fileBrowser.source,file.path)
         const dlBtn=el('button','↓','tree-dl')
         dlBtn.type='button'
         dlBtn.title='Herunterladen'
         dlBtn.setAttribute('aria-label',file.name+' herunterladen')
-        dlBtn.onclick=e=>{e.stopPropagation();downloadProjectFile(p,file.path,fileBrowser.source,dlBtn)}
+        dlBtn.onclick=e=>{e.stopPropagation();downloadProjectFile(p,file.realPath,fileBrowser.source,dlBtn)}
         row.append(openBtn,dlBtn)
         frag.append(row)
       }
@@ -1783,7 +2016,8 @@ function paintFilesView(p,feed){
     const backBtn=el('button','← Liste','preview-back')
     backBtn.type='button'
     backBtn.onclick=()=>{fileBrowser.selectedPath=null;fileBrowser.preview=null;paintFilesView(p,feed)}
-    const pathLabel=el('span',pv.path,'preview-path')
+    const pathLabel=el('span',pv.displayPath||pv.path,'preview-path')
+    pathLabel.title=pv.path
     const actionsRow=el('div','','preview-actions')
     const dl=el('button','↓ Herunterladen')
     dl.type='button'
@@ -1824,7 +2058,7 @@ function paintFilesView(p,feed){
         const wrap=el('div','','preview-image-wrap')
         const img=el('img','','preview-image')
         img.src='data:'+pv.data.mime+';base64,'+pv.data.content
-        img.alt=pv.path
+        img.alt=pv.displayPath||pv.path
         wrap.append(img)
         body.append(wrap)
       }else if(pv.data.kind==='markdown'&&!pv.rawMode){
@@ -1859,7 +2093,7 @@ function paintFilesView(p,feed){
   }
   const focused=document.activeElement?.classList?.contains('files-search')
   const pos=focused?document.activeElement.selectionStart:null
-  feed.replaceChildren(toolbar,split)
+  feed.replaceChildren(worktreeBar,toolbar,split)
   if(focused){search.focus();if(pos!=null)search.setSelectionRange(pos,pos)}
 }
 

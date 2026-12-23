@@ -41,6 +41,67 @@ test('buildFileTree groups directories, sorts folders first and filters by query
   assert.equal(filtered.files.length,0)
 })
 
+test('worktree scope helpers highlight active chat, name other worktrees and strip display prefix',()=>{
+  const ctx=vm.createContext({})
+  vm.runInContext(part('function formatBytes','let fileBrowser='),ctx)
+  const proj={
+    id:'p1',
+    chats:[
+      {id:'main',name:'Hauptchat',lastReplyAt:100},
+      {id:'436589ea13ed4105b8979e9a9f276f43',name:'Dateien verbessern',lastReplyAt:300},
+      {id:'99887766554433221100aabbccddeeff',name:'Tests schreiben',lastReplyAt:250},
+      {id:'11112222333344445555666677778888',name:'Alter Entwurf',archived:true,lastReplyAt:400},
+    ],
+  }
+  const allFiles={
+    'README.md':{size:10},
+    'worktrees/436589ea13ed4105b8979e9a9f276f43/ai-controller/api.py':{size:200},
+    'worktrees/99887766554433221100aabbccddeeff/docs/test.md':{size:50},
+    'worktrees/11112222333344445555666677778888/old.txt':{size:12},
+    'worktrees/deadbeef12345678/orphan.txt':{size:8},
+  }
+  const activeId='436589ea13ed4105b8979e9a9f276f43'
+  const scopes=ctx.buildWorktreeScopes(proj,activeId,null,allFiles)
+  assert.equal(scopes.active.id,activeId)
+  assert.equal(scopes.active.label,'Dateien verbessern')
+  assert.equal(scopes.active.isActive,true)
+  assert.equal(scopes.active.badge,'Aktiver Chat')
+  assert.equal(scopes.hasOtherWorktrees,true)
+  assert.deepEqual(
+    Array.from(scopes.others,s=>[s.id,s.label,s.archived,s.isKnownChat]),
+    [
+      ['main','Hauptchat',false,true],
+      ['99887766554433221100aabbccddeeff','Tests schreiben',false,true],
+      ['11112222333344445555666677778888','Alter Entwurf',true,true],
+      ['deadbeef12345678','Worktree deadbeef…',false,false],
+    ]
+  )
+  assert.equal(scopes.allScope.id,'all')
+
+  // Scoped display strips worktrees/<cid>/ prefix while preserving realPath
+  const scopedActive=ctx.scopeFilesForDisplay(allFiles,activeId)
+  assert.deepEqual(Object.keys(scopedActive.displayFiles),['ai-controller/api.py'])
+  assert.equal(
+    scopedActive.displayFiles['ai-controller/api.py'].realPath,
+    'worktrees/436589ea13ed4105b8979e9a9f276f43/ai-controller/api.py'
+  )
+
+  const scopedMain=ctx.scopeFilesForDisplay(allFiles,'main')
+  assert.deepEqual(Object.keys(scopedMain.displayFiles),['README.md'])
+
+  // All-mode file tree prioritizes active worktree first and filters by chat name
+  const dirMeta=dirPath=>ctx.worktreeFolderInfo(dirPath,proj,activeId)
+  const treeAll=ctx.buildFileTree(allFiles,'',dirMeta)
+  const wtDir=treeAll.sortedDirs.find(d=>d.name==='worktrees')
+  assert.equal(wtDir.sortedDirs[0].name,activeId)
+  assert.equal(dirMeta('worktrees/'+activeId).label,'Dateien verbessern')
+  assert.equal(dirMeta('worktrees/'+activeId).isActive,true)
+
+  const byChatName=ctx.buildFileTree(allFiles,'tests schreiben',dirMeta)
+  assert.equal(byChatName.count,1)
+  assert.equal(byChatName.sortedDirs[0].sortedDirs[0].name,'99887766554433221100aabbccddeeff')
+})
+
 test('historyNodes renders secret grant and denial audit events safely',()=>{
   const el=(tag,text,cls='')=>({tag,text,cls,dataset:{},children:[],append(...xs){this.children.push(...xs)}})
   const ctx=vm.createContext({el,renderMessage(){},setInterval(){},document:{querySelectorAll:()=>[]}})

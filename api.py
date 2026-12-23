@@ -2317,6 +2317,35 @@ def validate_rel_path(rel_path):
     return rel_path
 
 
+def validate_files_scope(scope):
+    if scope is None or scope == "":
+        return None
+    if scope in ("main", "all"):
+        return scope
+    if not isinstance(scope, str) or scope == ".git" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", scope):
+        raise ValueError("Ungültiger Worktree")
+    return scope
+
+
+def extract_worktree_ids(files_map):
+    ids = set()
+    for path in (files_map or {}):
+        if path.startswith("worktrees/"):
+            parts = path.split("/", 2)
+            if len(parts) >= 3 and parts[1] and parts[1] != ".git":
+                ids.add(parts[1])
+    return sorted(ids)
+
+
+def filter_files_for_scope(files_map, scope):
+    if not scope or scope == "all":
+        return dict(files_map or {})
+    if scope == "main":
+        return {k: v for k, v in (files_map or {}).items() if not k.startswith("worktrees/")}
+    prefix = f"worktrees/{scope}/"
+    return {k: v for k, v in (files_map or {}).items() if k.startswith(prefix)}
+
+
 def preview_file(p, rel_path, source):
     validate_rel_path(rel_path)
     if source == "live":
@@ -3580,26 +3609,41 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "files":
                     qs = urllib.parse.parse_qs(url.query)
                     if qs.get("live", [""])[0] == "1":
+                        try:
+                            scope = validate_files_scope(qs.get("scope", [None])[0])
+                        except ValueError as exc:
+                            return self.reply(400, {"error": str(exc)})
                         if p["status"] == "running":
-                            live = worker.list_workspace_files(p)
-                            return self.reply(
-                                200,
-                                {
-                                    "source": "live",
-                                    "files": live["files"],
-                                    "truncated": bool(live.get("truncated")),
-                                    "hasSnapshot": bool(p.get("snapshot")),
-                                },
+                            live = (
+                                worker.list_workspace_files(p, scope=scope)
+                                if scope is not None
+                                else worker.list_workspace_files(p)
                             )
-                        return self.reply(
-                            200,
-                            {
-                                "source": "snapshot",
-                                "files": p.get("snapshot", {}).get("files", {}),
-                                "truncated": False,
+                            live_files = live["files"]
+                            worktrees = live.get("worktrees")
+                            if worktrees is None:
+                                worktrees = extract_worktree_ids(live_files)
+                            payload = {
+                                "source": "live",
+                                "files": live_files,
+                                "truncated": bool(live.get("truncated")),
                                 "hasSnapshot": bool(p.get("snapshot")),
-                            },
-                        )
+                                "worktrees": worktrees,
+                            }
+                            if scope is not None:
+                                payload["scope"] = scope
+                            return self.reply(200, payload)
+                        snap_files = p.get("snapshot", {}).get("files", {})
+                        payload = {
+                            "source": "snapshot",
+                            "files": filter_files_for_scope(snap_files, scope),
+                            "truncated": False,
+                            "hasSnapshot": bool(p.get("snapshot")),
+                            "worktrees": extract_worktree_ids(snap_files),
+                        }
+                        if scope is not None:
+                            payload["scope"] = scope
+                        return self.reply(200, payload)
                     return self.reply(200, p.get("snapshot", {}).get("files", {}))
                 if action == "file":
                     qs = urllib.parse.parse_qs(url.query)
