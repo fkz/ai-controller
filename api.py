@@ -365,14 +365,12 @@ def init():
     db.execute("CREATE INDEX IF NOT EXISTS by_project_chat_seq ON events(project, chat, seq)")
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
     push.init(db)
+    path = os.getenv("AI_PROJECTS")
+    configure_projects(json.loads(Path(path).read_text()) if path else None)
 
 
 def notify_push(event):
     push.notify(db, db_lock, event, "AI-Controller/" + VERSION)
-
-
-    path = os.getenv("AI_PROJECTS")
-    configure_projects(json.loads(Path(path).read_text()) if path else None)
 
 
 managed = None

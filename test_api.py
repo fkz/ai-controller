@@ -96,6 +96,30 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual([c["auth"] for c in self.call()[0]["chats"]], ["chatgpt", "google"])
         self.assertEqual(api.projects()[pid]["chats"][cid]["setup"], "empty")
 
+    def test_init_loads_managed_projects_from_env(self):
+        import os
+
+        self.addCleanup(api.configure_projects, None)
+        old_pid = self.call("", {"name": "legacy"}, 201)["id"]
+        manifest = worker.STATE / "projects.json"
+        spec = {"signal": dict(name="Signal", repositories={}, newChat="worktree")}
+        manifest.write_text(json.dumps(spec))
+        api.db.close()
+        api.lock_file.close()
+        with patch.dict(os.environ, {"AI_PROJECTS": str(manifest)}):
+            api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        listed = self.call()
+        self.assertEqual([p["id"] for p in listed], ["signal"])
+        self.assertNotIn(old_pid, [p["id"] for p in listed])
+        self.assertEqual(worker.specs, spec)
+        self.call("", {"name": "blocked"}, 403)
+        with patch.object(api, "configure_projects") as configure, patch.object(push, "notify") as notify:
+            api.notify_push("completed")
+        notify.assert_called_once()
+        configure.assert_not_called()
+
     def test_failed_install_removes_only_new_vm(self):
         pid = self.call("", {"name": "new"}, 201)["id"]
         server = dict(id=42, public_net={"ipv4": {"ip": "1.1.1.1"}, "ipv6": None})
