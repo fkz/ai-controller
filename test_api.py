@@ -99,7 +99,6 @@ class Lifecycle(unittest.TestCase):
     def test_init_loads_managed_projects_from_env(self):
         import os
 
-        self.addCleanup(api.configure_projects, None)
         old_pid = self.call("", {"name": "legacy"}, 201)["id"]
         manifest = worker.STATE / "projects.json"
         spec = {"signal": dict(name="Signal", repositories={}, newChat="worktree")}
@@ -110,6 +109,7 @@ class Lifecycle(unittest.TestCase):
             api.init()
         self.addCleanup(api.db.close)
         self.addCleanup(api.lock_file.close)
+        self.addCleanup(api.configure_projects, None)
         listed = self.call()
         self.assertEqual([p["id"] for p in listed], ["signal"])
         self.assertNotIn(old_pid, [p["id"] for p in listed])
