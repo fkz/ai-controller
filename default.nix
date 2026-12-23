@@ -41,6 +41,7 @@ let
     } // lib.optionalAttrs cached {
       # Only the worker should realise the project closure.
       targetSystem = builtins.unsafeDiscardStringContext (toString systems.${id}.toplevel);
+      snapshots = cfg.worker.snapshots;
     }
   ) cfg.projects;
   app = pkgs.runCommand "ai-controller" { } ''
@@ -81,6 +82,11 @@ in {
         options.name = lib.mkOption { type = strMatching "[a-z0-9][a-z0-9-]*"; };
         options.publicKey = lib.mkOption { type = strMatching "[A-Za-z0-9.-]+:[A-Za-z0-9+/]{43}="; };
       });
+    };
+    worker.snapshots = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Cache installed NixOS worker systems as Hetzner snapshots in Cachix mode for fast VM startups (~20-30s). Obsolete snapshots are deleted automatically.";
     };
     worker.configuration = lib.mkOption {
       type = lib.types.deferredModule;

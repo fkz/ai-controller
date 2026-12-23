@@ -991,10 +991,11 @@ def start(p):
 
     storage.check_config()
     worker.secret("hcloud")
-    with tempfile.TemporaryDirectory() as work:
-        phase(p, "restore" if p.get("snapshot") else "start")
-        archive = (
-            storage.restore(Path(work), p["snapshot"]) if p.get("snapshot") else None
+    with tempfile.TemporaryDirectory() as work, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        restore_future = (
+            pool.submit(storage.restore, Path(work), p["snapshot"])
+            if p.get("snapshot")
+            else None
         )
         phase(p, "start")
         fresh = p["status"] == "off"
@@ -1015,19 +1016,25 @@ def start(p):
         )
         event(p, dict(vmEvent="start", vm=p["vm"], at=at))
         nixos = worker.is_nixos(worker.specs.get(p["id"]))
+        from_snapshot = bool(p.get("from_snapshot"))
         try:
             p["ip"] = worker.address(p, server)
             checkpoint("starting")
-            phase(p, "bootstrap" if (nixos and fresh) else ("boot" if nixos else "setup"))
+            need_install = nixos and fresh and not from_snapshot
+            phase(p, "bootstrap" if need_install else ("boot" if nixos else "setup"))
             with worker.track_progress(lambda step: phase(p, step)):
-                if nixos and fresh:
+                if need_install:
                     worker.install(p)
+                if restore_future is not None and not restore_future.done():
+                    phase(p, "restore")
+                archive = restore_future.result() if restore_future is not None else None
                 worker.ready(p, archive)
         except Exception:
             # Never repeat a disk write on a recovered or existing server.
             if nixos and fresh:
                 stop(p)
             raise
+        p.pop("from_snapshot", None)
         checkpoint("running")
         if p.get("secrets"):
             phase(p, "secrets")

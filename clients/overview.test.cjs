@@ -326,7 +326,7 @@ test('setup progress steps expose fine-grained labels for NixOS worker startup',
   const steps=vm.runInNewContext(
     source.slice(source.indexOf('const steps='),source.indexOf('function tick'))+'steps'
   )
-  for(const key of ['restore','start','bootstrap','installer','image','boot','setup','system','unpack','secrets','connect']){
+  for(const key of ['restore','start','bootstrap','installer','image','boot','setup','system','snapshot','unpack','secrets','connect']){
     assert.equal(typeof steps[key],'string',key)
     assert.ok(steps[key].length>0,key)
   }

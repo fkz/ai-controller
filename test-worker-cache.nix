@@ -33,6 +33,8 @@ assert !(builtins.hasAttr "base" artifacts);
 assert manifest.one.installer == toString artifacts.installer;
 assert manifest.one.targetSystem == toString artifacts.project-one;
 assert manifest.two.targetSystem == toString artifacts.project-two;
+assert manifest.one.snapshots == true;
+assert manifest.two.snapshots == true;
 assert manifest.one.targetSystem != manifest.two.targetSystem;
 assert builtins.length inputs == 1;
 assert builtins.elem artifacts.installer.drvPath inputs;

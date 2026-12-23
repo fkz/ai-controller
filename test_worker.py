@@ -144,7 +144,7 @@ class IPv4Worker(unittest.TestCase):
         self.assertIn("2222", commands[2])
         install_script = commands[3][-1]
         self.assertIn("parted -s /dev/sda", install_script)
-        self.assertIn("mkfs.ext4 -F -L nixos /dev/sda1", install_script)
+        self.assertIn("mkfs.ext4 -F -L nixos -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 /dev/sda1", install_script)
         self.assertIn("nix-store --store /mnt", install_script)
         self.assertIn(target, install_script)
         self.assertIn("nixos-install --root /mnt --system", install_script)
@@ -173,3 +173,69 @@ class IPv4Worker(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.install(self.project)
         run.assert_not_called()
+
+    @patch("worker.time.sleep")
+    @patch("worker.subprocess.run", return_value=Mock(returncode=0))
+    def test_snapshot_create_poweron_and_cleanup_old(self, run, sleep):
+        target = "/nix/store/" + "c" * 32 + "-nixos-system-demo-26.05"
+        worker.specs["demo"].pop("image")
+        worker.specs["demo"]["targetSystem"] = target
+        worker.specs["demo"]["snapshots"] = True
+
+        self.cloud.side_effect = [
+            {"server": {"status": "off"}},  # poll after systemctl poweroff
+            {"image": {"id": 9002}, "action": {"id": 501}},  # create_image
+            {"action": {"id": 501, "status": "success"}},  # wait create_image
+            {"action": {"id": 502}},  # poweron
+            {"action": {"id": 502, "status": "success"}},  # wait poweron
+            {"images": [{"id": 9001}, {"id": 9002}]},  # list old project snapshots
+            None,  # DELETE old snapshot 9001
+        ]
+
+        seen = []
+        with worker.track_progress(seen.append):
+            worker.install(self.project)
+        self.assertEqual(seen, ["bootstrap", "installer", "system", "snapshot"])
+        # Last SSH command is poweroff (not reboot)
+        self.assertIn("poweroff", run.call_args_list[-1].args[0][-1])
+        # Verify create_image payload labels
+        create_call = self.cloud.call_args_list[1]
+        self.assertEqual(create_call.args[0], "POST")
+        self.assertEqual(create_call.args[1], "/42/actions/create_image")
+        labels = create_call.args[2]["labels"]
+        self.assertEqual(labels["ai-snapshot"], "1")
+        self.assertEqual(labels["ai-project"], "demo")
+        self.assertEqual(labels["ai-system"], "c" * 32)
+        self.assertEqual(labels["ai-controller"], "9-9-9-9")
+        # Old snapshot 9001 deleted, new 9002 kept
+        del_call = self.cloud.call_args_list[-1]
+        self.assertEqual(del_call.args, ("DELETE", "/9001"))
+        self.assertEqual(del_call.kwargs.get("resource"), "images")
+
+    def test_create_reuses_matching_snapshot(self):
+        target = "/nix/store/" + "d" * 32 + "-nixos-system-demo-26.05"
+        worker.specs["demo"].pop("image")
+        worker.specs["demo"]["targetSystem"] = target
+        worker.specs["demo"]["snapshots"] = True
+        expected_labels = worker._snapshot_labels(worker.specs["demo"])
+
+        fw = self.firewall()
+        self.cloud.side_effect = [
+            {"firewalls": [fw]},
+            {
+                "images": [
+                    {
+                        "id": 777,
+                        "status": "available",
+                        "created": "2026-12-23T09:00:00+00:00",
+                        "labels": expected_labels,
+                    }
+                ]
+            },
+            {"server": self.server},
+        ]
+        worker.create(self.project)
+        self.assertTrue(self.project.get("from_snapshot"))
+        payload = self.cloud.call_args.args[2]
+        self.assertEqual(payload["image"], "777")
+        self.assertNotIn("user_data", payload)

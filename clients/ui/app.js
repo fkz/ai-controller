@@ -19,8 +19,8 @@ const steps={
   start:'VM startet',setup:'Arbeitsumgebung wird eingerichtet',
   bootstrap:'Bootstrap-VM startet',installer:'NixOS-Installer startet',
   image:'Systemimage wird geschrieben',boot:'NixOS startet',
-  system:'Projektsystem wird geladen',unpack:'Sicherung wird entpackt',
-  secrets:'Secrets werden synchronisiert',connect:'Agent verbindet sich',
+  system:'Projektsystem wird geladen',snapshot:'Basis-Snapshot wird erstellt',
+  unpack:'Sicherung wird entpackt',secrets:'Secrets werden synchronisiert',connect:'Agent verbindet sich',
   session:'Sitzung wird geöffnet',working:'Agent arbeitet',thinking:'Agent denkt nach',
   tool:'Agent führt ein Werkzeug aus',answer:'Agent antwortet'
 }

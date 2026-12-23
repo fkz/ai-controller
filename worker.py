@@ -200,12 +200,130 @@ def is_nixos(spec):
     return bool(spec and (spec.get("image") or spec.get("targetSystem")))
 
 
+def snapshot_enabled(spec):
+    return bool(
+        spec
+        and spec.get("snapshots")
+        and spec.get("targetSystem")
+        and not spec.get("image")
+    )
+
+
 def validate_target_system(target):
     if not isinstance(target, str) or not re.fullmatch(
         r"/nix/store/[a-z0-9]{32}-nixos-system-[a-zA-Z0-9+._-]+", target
     ):
         raise ValueError("Invalid worker system path")
     return target
+
+
+def _system_hash(target):
+    return validate_target_system(target).split("/nix/store/", 1)[1][:32]
+
+
+def _key_fingerprint():
+    key = " ".join(SSH_KEY.with_suffix(".pub").read_text().split()[:2])
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def _snapshot_labels(spec):
+    return {
+        "ai-snapshot": "1",
+        "ai-system": _system_hash(spec["targetSystem"]),
+        "ai-controller": controller_address(spec).replace(".", "-"),
+        "ai-key": _key_fingerprint(),
+    }
+
+
+def _wait_action(action_id, timeout=600):
+    deadline = time.monotonic() + timeout
+    while True:
+        action = cloud("GET", "/" + str(action_id), resource="actions")["action"]
+        status = action.get("status")
+        if status == "success":
+            return action
+        if status == "error":
+            msg = (action.get("error") or {}).get("message") or "Hetzner action failed"
+            raise RuntimeError(msg)
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Hetzner action {action_id} timed out")
+        time.sleep(2)
+
+
+def find_snapshot(spec):
+    if not snapshot_enabled(spec):
+        return None
+    labels = _snapshot_labels(spec)
+    selector = ",".join(f"{k}={v}" for k, v in labels.items())
+    query = urllib.parse.urlencode(
+        {"type": "snapshot", "status": "available", "label_selector": selector}
+    )
+    images = cloud("GET", "?" + query, resource="images").get("images", [])
+    matches = [
+        img
+        for img in images
+        if img.get("status") == "available"
+        and all((img.get("labels") or {}).get(k) == v for k, v in labels.items())
+    ]
+    if not matches:
+        return None
+    matches.sort(key=lambda img: img.get("created") or "", reverse=True)
+    return matches[0]["id"]
+
+
+def _cleanup_old_snapshots(project_id, keep_id):
+    try:
+        query = urllib.parse.urlencode(
+            {
+                "type": "snapshot",
+                "label_selector": f"ai-snapshot=1,ai-project={project_id}",
+            }
+        )
+        images = cloud("GET", "?" + query, resource="images").get("images", [])
+        for img in images:
+            if img.get("id") and img["id"] != keep_id:
+                try:
+                    cloud("DELETE", "/" + str(img["id"]), resource="images")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def create_snapshot(p, spec, installer_ssh):
+    _report("snapshot")
+    labels = _snapshot_labels(spec)
+    labels["ai-project"] = p["id"]
+    subprocess.run(
+        ssh(installer_ssh, "systemctl poweroff --no-block"),
+        check=True,
+        timeout=30,
+    )
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if cloud("GET", "/" + str(p["vm"]))["server"].get("status") == "off":
+            break
+        time.sleep(2)
+    else:
+        off = cloud("POST", f"/{p['vm']}/actions/poweroff")
+        _wait_action(off["action"]["id"], timeout=120)
+
+    created = cloud(
+        "POST",
+        f"/{p['vm']}/actions/create_image",
+        dict(
+            type="snapshot",
+            description="ai-worker-" + labels["ai-system"][:12],
+            labels=labels,
+        ),
+    )
+    _wait_action(created["action"]["id"], timeout=600)
+    image_id = created["image"]["id"]
+
+    on = cloud("POST", f"/{p['vm']}/actions/poweron")
+    _wait_action(on["action"]["id"], timeout=120)
+    _cleanup_old_snapshots(p["id"], image_id)
+    return image_id
 
 
 def create(p):
@@ -215,12 +333,23 @@ def create(p):
         setup += "\n    apt-get install -y -- " + shlex.join(spec["packages"])
     boot = dict(image="ubuntu-24.04", user_data=BOOT.format(
         setup=setup, key=SSH_KEY.with_suffix(".pub").read_text().strip()))
+    p.pop("from_snapshot", None)
     if is_nixos(spec):
-        boot = dict(image="ubuntu-24.04", firewalls=[dict(firewall=worker_firewall(controller_address(spec)))],
-                    public_net=dict(enable_ipv4=True, enable_ipv6=False),
-                    user_data="#cloud-config\ndisable_root: false\nwrite_files:\n"
-                              "  - path: /etc/ai-instance\n"
-                              f"    content: '{p['instance']}'\n")
+        fw_id = worker_firewall(controller_address(spec))
+        snap_id = find_snapshot(spec)
+        if snap_id is not None:
+            p["from_snapshot"] = True
+            boot = dict(
+                image=str(snap_id),
+                firewalls=[dict(firewall=fw_id)],
+                public_net=dict(enable_ipv4=True, enable_ipv6=False),
+            )
+        else:
+            boot = dict(image="ubuntu-24.04", firewalls=[dict(firewall=fw_id)],
+                        public_net=dict(enable_ipv4=True, enable_ipv6=False),
+                        user_data="#cloud-config\ndisable_root: false\nwrite_files:\n"
+                                  "  - path: /etc/ai-instance\n"
+                                  f"    content: '{p['instance']}'\n")
     return cloud(
         "POST",
         "",
@@ -257,7 +386,7 @@ def wait_ready(p, target=None):
     probe = "test -f /var/lib/ai-ready"
     if target:
         probe += ' && test "$(readlink -f /run/booted-system)" = ' + shlex.quote(target)
-    for _ in range(90):
+    for _ in range(180):
         if (
             subprocess.run(
                 ssh(p, probe),
@@ -267,7 +396,7 @@ def wait_ready(p, target=None):
             == 0
         ):
             break
-        time.sleep(5)
+        time.sleep(2)
     else:
         raise TimeoutError("VM did not become ready")
 
@@ -663,11 +792,11 @@ def _wait_ram_installer(builder, instance):
     probe = (f"grep -qw ai_instance={shlex.quote(instance)} /proc/cmdline && "
              'test -b /dev/sda && mounts=$(lsblk -nr -o MOUNTPOINT /dev/sda) '
              '&& test -z "$mounts"')
-    for _ in range(60):
+    for _ in range(120):
         if subprocess.run(ssh(builder, probe), stderr=subprocess.DEVNULL,
                           timeout=20).returncode == 0:
             return probe
-        time.sleep(3)
+        time.sleep(2)
     raise TimeoutError("RAM installer unavailable or disk mounted")
 
 
@@ -701,7 +830,7 @@ wipefs -a /dev/sda
 parted -s /dev/sda -- mklabel msdos mkpart primary ext4 1MiB 100% set 1 boot on
 partprobe /dev/sda
 udevadm settle
-mkfs.ext4 -F -L nixos /dev/sda1
+mkfs.ext4 -F -L nixos -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 /dev/sda1
 udevadm settle
 mkdir -p /mnt
 chmod 755 /mnt
@@ -709,7 +838,7 @@ mount /dev/sda1 /mnt
 mkdir -p /mnt/tmp
 chmod 1777 /mnt/tmp
 export TMPDIR=/mnt/tmp
-NIX_REMOTE= nix-store --store /mnt --extra-substituters 'auto?trusted=1' --realise {shlex.quote(target)}
+NIX_REMOTE= nix-store --store /mnt --option max-substitution-jobs 32 --option http-connections 64 --extra-substituters 'auto?trusted=1' --realise {shlex.quote(target)}
 NIX_REMOTE= nixos-install --root /mnt --system {shlex.quote(target)} --no-channel-copy --no-root-passwd
 install -Dm600 /var/lib/ai-controller.nft /mnt/var/lib/ai-controller.nft
 install -d -m700 /mnt/root/.ssh
@@ -748,23 +877,26 @@ def install(p):
     bootstrap = dict(p, instance="bootstrap-" + instance)
     _report("bootstrap")
     probe = 'test "$(cat /etc/ai-instance)" = ' + shlex.quote(instance)
-    for _ in range(90):
+    for _ in range(120):
         if subprocess.run(ssh(bootstrap, probe), stderr=subprocess.DEVNULL,
                           timeout=20).returncode == 0:
             break
-        time.sleep(3)
+        time.sleep(2)
     else:
         raise TimeoutError("IPv4 bootstrap SSH unavailable")
     _report("installer")
     key = " ".join(SSH_KEY.with_suffix(".pub").read_text().split()[:2])
     args = shlex.join([key.split()[1], instance, controller_address(spec)])
     command = (probe + " && tar --no-same-owner --no-overwrite-dir -xf - -C / && "
-               "systemd-run --on-active=3s /bin/bash /root/ai-launch " + args)
+               "systemd-run --on-active=1s /bin/bash /root/ai-launch " + args)
     with open(spec["installer"], "rb") as stream:
         subprocess.run(ssh(bootstrap, command), stdin=stream, timeout=1800, check=True)
     installer = dict(p, instance="installer-" + instance, port=2222)
     if spec.get("targetSystem") and not spec.get("image"):
         install_system(installer, spec["targetSystem"], key, instance)
+        if snapshot_enabled(spec):
+            create_snapshot(p, spec, installer)
+            return
     else:
         write_image(installer, spec["image"], key, instance)
     subprocess.run(ssh(installer, "systemctl reboot --no-block"), check=True, timeout=30)

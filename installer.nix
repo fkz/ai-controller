@@ -10,6 +10,8 @@ let
           (modulesPath + "/installer/netboot/netboot.nix")
         ];
         system.stateVersion = "26.05";
+        documentation.enable = false;
+        hardware.enableRedistributableFirmware = false;
         environment.systemPackages = [ pkgs.parted pkgs.util-linux pkgs.gzip ]
           ++ lib.optionals (cachix != null) [ pkgs.e2fsprogs pkgs.nixos-install-tools ];
         nix.settings = lib.mkIf (cachix != null) {
