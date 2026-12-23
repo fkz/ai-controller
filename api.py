@@ -1065,21 +1065,6 @@ def disable_project_script(pid, name):
     ]
 
 
-def cleanup_deleted_script(name):
-    for pid, p in list(projects().items()):
-        if name not in (p.get("scripts") or {}):
-            continue
-        with writer(pid):
-            latest = projects().get(pid)
-            if not latest:
-                continue
-            enabled = dict(latest.get("scripts") or {})
-            if name in enabled:
-                enabled.pop(name, None)
-                latest["scripts"] = enabled
-                save(latest, latest["status"])
-
-
 def list_server_scripts_public():
     all_projects = projects()
     usage_by_script = {}
@@ -2318,26 +2303,9 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["projects", "scripts"]:
                 if not post:
                     return self.reply(200, list_server_scripts_public())
-                act = body.get("action", "set")
-                try:
-                    if act == "set":
-                        item = scripts_store.set_script(
-                            body.get("name"),
-                            body.get("content"),
-                            description=body.get("description", ""),
-                            target=body.get("target", "controller"),
-                            secrets=body.get("secrets", []),
-                            timeout=body.get("timeout", scripts_store.DEFAULT_TIMEOUT),
-                        )
-                        return self.reply(200, item)
-                    if act == "delete":
-                        name = scripts_store.validate_name(body.get("name"))
-                        scripts_store.delete_script(name)
-                        cleanup_deleted_script(name)
-                        return self.reply(200, {"ok": True})
-                    return self.reply(400, {"error": "Unknown action"})
-                except ValueError as exc:
-                    return self.reply(400, {"error": str(exc)})
+                return self.reply(
+                    403, {"error": "Skripte werden deklarativ über Nix verwaltet."}
+                )
             if parts == ["projects", "google"]:
                 if not post:
                     return self.reply(200, agy_login.status())
@@ -2455,7 +2423,6 @@ class Handler(BaseHTTPRequestHandler):
                         {
                             "enabled": enabled,
                             "available": scripts_store.list_metadata(include_content=True),
-                            "serverSecrets": secrets_store.list_metadata(),
                             "vmRunning": p["status"] == "running",
                             "chats": chats_list,
                         },
@@ -2507,18 +2474,9 @@ class Handler(BaseHTTPRequestHandler):
                         enabled = disable_project_script(pid, body.get("name"))
                         return self.reply(200, {"enabled": enabled})
                     if act == "create_and_enable":
-                        item = scripts_store.set_script(
-                            body.get("name"),
-                            body.get("content"),
-                            description=body.get("description", ""),
-                            target=body.get("target", "controller"),
-                            secrets=body.get("secrets", []),
-                            timeout=body.get("timeout", scripts_store.DEFAULT_TIMEOUT),
+                        return self.reply(
+                            403, {"error": "Skripte werden deklarativ über Nix verwaltet."}
                         )
-                        enabled = enable_project_script(
-                            pid, item["name"], auto_approve=bool(body.get("autoApprove"))
-                        )
-                        return self.reply(201, {"enabled": enabled, "name": item["name"]})
                     if act == "run":
                         name = scripts_store.validate_name(body.get("name"))
                         if name not in (p.get("scripts") or {}):

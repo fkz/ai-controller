@@ -1,4 +1,4 @@
-"""Controller-side isolated script storage, secret redaction, and controller execution."""
+"""Declarative controller-side script loader, secret redaction, and controller execution."""
 
 import base64
 import json
@@ -13,7 +13,6 @@ import time
 import urllib.parse
 
 import secrets_store
-import worker
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 TARGETS = ("controller", "worker")
@@ -146,41 +145,7 @@ def secret_env_value(raw_bytes):
     return text
 
 
-def _store_dir():
-    return worker.STATE / "scripts"
-
-
-def _meta_file():
-    return worker.STATE / "scripts.json"
-
-
-def _load_meta():
-    path = _meta_file()
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text("utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _save_meta(meta):
-    path = _meta_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".scripts.json.{os.getpid()}.{threading.get_ident()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(meta, handle, ensure_ascii=False, sort_keys=True)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-
-
-def _readonly_entries():
+def _all_entries():
     raw_path = os.getenv("AI_SCRIPTS", "").strip()
     if not raw_path:
         return {}
@@ -221,50 +186,6 @@ def _readonly_entries():
     return entries
 
 
-def _all_entries():
-    entries = _readonly_entries()
-    root = _store_dir()
-    meta = _load_meta()
-    if root.is_dir():
-        for item in root.iterdir():
-            if not NAME_RE.fullmatch(item.name) or ".." in item.name:
-                continue
-            if item.name in entries or not item.is_file() or item.is_symlink():
-                continue
-            try:
-                st = item.stat()
-                if st.st_size <= 0 or st.st_size > MAX_SCRIPT_SIZE:
-                    continue
-                content = item.read_text("utf-8")
-            except (OSError, UnicodeDecodeError):
-                continue
-            info = meta.get(item.name, {})
-            try:
-                target = validate_target(info.get("target", "controller"))
-            except ValueError:
-                target = "controller"
-            try:
-                sec_list = validate_secrets_list(info.get("secrets", []))
-            except ValueError:
-                sec_list = []
-            try:
-                timeout = validate_timeout(info.get("timeout", DEFAULT_TIMEOUT))
-            except ValueError:
-                timeout = DEFAULT_TIMEOUT
-            entries[item.name] = {
-                "name": item.name,
-                "description": info.get("description", "") if isinstance(info.get("description"), str) else "",
-                "target": target,
-                "secrets": sec_list,
-                "timeout": timeout,
-                "size": st.st_size,
-                "updatedAt": info.get("updatedAt", st.st_mtime),
-                "readonly": False,
-                "_content": content,
-            }
-    return entries
-
-
 def _public_entry(entry, include_content=False):
     out = {
         "name": entry["name"],
@@ -274,7 +195,7 @@ def _public_entry(entry, include_content=False):
         "timeout": entry["timeout"],
         "size": entry["size"],
         "updatedAt": entry["updatedAt"],
-        "readonly": entry["readonly"],
+        "readonly": True,
     }
     if include_content:
         out["content"] = entry["_content"]
@@ -304,76 +225,6 @@ def exists(name):
         return False
     with lock:
         return name in _all_entries()
-
-
-def set_script(
-    name,
-    content,
-    *,
-    description="",
-    target="controller",
-    secrets=(),
-    timeout=DEFAULT_TIMEOUT,
-):
-    name = validate_name(name)
-    content = validate_content(content)
-    desc = validate_description(description)
-    target = validate_target(target)
-    sec_list = validate_secrets_list(list(secrets) if secrets is not None else [])
-    timeout = validate_timeout(timeout)
-    raw = content.encode("utf-8")
-    with lock:
-        if name in _readonly_entries():
-            raise ValueError("Dieses Server-Skript ist schreibgeschützt.")
-        root = _store_dir()
-        root.mkdir(parents=True, exist_ok=True)
-        os.chmod(root, 0o700)
-        target_path = root / name
-        tmp = root / f".tmp-{name}-{os.getpid()}-{threading.get_ident()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(raw)
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            raise
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, target_path)
-        meta = _load_meta()
-        now = time.time()
-        meta[name] = {
-            "description": desc,
-            "target": target,
-            "secrets": sec_list,
-            "timeout": timeout,
-            "updatedAt": now,
-        }
-        _save_meta(meta)
-        return {
-            "name": name,
-            "description": desc,
-            "target": target,
-            "secrets": sec_list,
-            "timeout": timeout,
-            "size": len(raw),
-            "updatedAt": now,
-            "readonly": False,
-            "content": content,
-        }
-
-
-def delete_script(name):
-    validate_name(name)
-    with lock:
-        entry = _all_entries().get(name)
-        if not entry:
-            raise KeyError(name)
-        if entry["readonly"]:
-            raise ValueError("Dieses Server-Skript ist schreibgeschützt.")
-        (_store_dir() / name).unlink(missing_ok=True)
-        meta = _load_meta()
-        meta.pop(name, None)
-        _save_meta(meta)
 
 
 def resolve_bound_secrets(secret_names):

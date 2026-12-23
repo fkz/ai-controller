@@ -71,7 +71,7 @@ test('historyNodes renders script run and denial audit events cleanly',()=>{
 
 test('scriptSecretEnvName and parseScriptArgs format env vars and split quoted args',()=>{
   const ctx=vm.createContext({})
-  vm.runInContext(part('function scriptSecretEnvName','function renderSecretCheckboxes'),ctx)
+  vm.runInContext(part('function scriptSecretEnvName','function renderScriptCodePreview'),ctx)
   assert.equal(ctx.scriptSecretEnvName('deploy-token'),'AI_SECRET_DEPLOY_TOKEN')
   assert.equal(ctx.scriptSecretEnvName('prod.env'),'AI_SECRET_PROD_ENV')
   assert.equal(ctx.scriptSecretEnvName('123key'),'AI_SECRET_S_123KEY')

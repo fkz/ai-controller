@@ -657,7 +657,7 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.assertEqual(live_pv["kind"], "text")
             self.assertEqual(live_pv["content"], "hello")
 
-    def test_server_scripts_crud_readonly_and_controller_execution_with_redaction(self):
+    def test_declarative_scripts_readonly_api_and_controller_execution_with_redaction(self):
         # Create bound secrets (NOT granted to any project!)
         self.call(
             "/secrets",
@@ -677,7 +677,21 @@ class SecretsAndFilesTests(unittest.TestCase):
             },
         )
 
-        # Read-only NixOS script via AI_SCRIPTS
+        # Declarative NixOS scripts via AI_SCRIPTS
+        script_code = """#!/bin/sh
+set -eu
+echo "ARG1=$1"
+echo "TARGET=$AI_TARGET"
+echo "PROJ=$AI_PROJECT_ID"
+echo "CRED_DIR=${CREDENTIALS_DIRECTORY:-UNSET}"
+echo "SBOX=${STORAGE_BOX:-UNSET}"
+file_val=$(tr -d '\\n' < "$AI_SECRETS_DIR/deploy-token")
+test "$file_val" = "$AI_SECRET_DEPLOY_TOKEN"
+echo "LEAK_RAW=$AI_SECRET_DEPLOY_TOKEN"
+echo "LEAK_B64=$(printf '%s' "$AI_SECRET_DEPLOY_TOKEN" | base64 | tr -d '\\n')"
+echo "LEAK_ENV=env_secret_value_abc"
+echo "ERR_LEAK=plain_secret_xyz" >&2
+"""
         ro_file = self.tmp / "ro-scripts.json"
         ro_file.write_text(
             json.dumps(
@@ -688,7 +702,14 @@ class SecretsAndFilesTests(unittest.TestCase):
                         "secrets": ["deploy-token"],
                         "timeout": 60,
                         "content": "#!/bin/sh\necho nix-ok \"$1\"\n",
-                    }
+                    },
+                    "deploy-prod": {
+                        "description": "Deploy production",
+                        "target": "controller",
+                        "secrets": ["deploy-token", "deploy.env"],
+                        "timeout": 30,
+                        "content": script_code,
+                    },
                 }
             ),
             encoding="utf-8",
@@ -703,58 +724,37 @@ class SecretsAndFilesTests(unittest.TestCase):
             },
         ):
             listed = self.call("/scripts")
-            self.assertEqual([s["name"] for s in listed], ["nix-deploy"])
-            self.assertTrue(listed[0]["readonly"])
+            self.assertEqual([s["name"] for s in listed], ["deploy-prod", "nix-deploy"])
+            self.assertTrue(all(s["readonly"] for s in listed))
 
-            # Cannot overwrite or delete read-only script
+            # Creating, editing, or deleting scripts via API is strictly forbidden (403)
             self.call(
                 "/scripts",
-                {"action": "set", "name": "nix-deploy", "content": "echo hi"},
-                code=400,
+                {"action": "set", "name": "new-script", "content": "echo hi"},
+                code=403,
             )
-            self.call("/scripts", {"action": "delete", "name": "nix-deploy"}, code=400)
-
-            # Create editable controller script that tests secret access, env sanitization, and accidental leak redaction
-            script_code = """#!/bin/sh
-set -eu
-echo "ARG1=$1"
-echo "TARGET=$AI_TARGET"
-echo "PROJ=$AI_PROJECT_ID"
-echo "CRED_DIR=${CREDENTIALS_DIRECTORY:-UNSET}"
-echo "SBOX=${STORAGE_BOX:-UNSET}"
-file_val=$(tr -d '\\n' < "$AI_SECRETS_DIR/deploy-token")
-test "$file_val" = "$AI_SECRET_DEPLOY_TOKEN"
-echo "LEAK_RAW=$AI_SECRET_DEPLOY_TOKEN"
-echo "LEAK_B64=$(printf '%s' "$AI_SECRET_DEPLOY_TOKEN" | base64 | tr -d '\\n')"
-echo "LEAK_ENV=env_secret_value_abc"
-echo "ERR_LEAK=plain_secret_xyz" >&2
-"""
-            created = self.call(
+            self.call(
                 "/scripts",
-                {
-                    "action": "set",
-                    "name": "deploy-prod",
-                    "description": "Deploy production",
-                    "target": "controller",
-                    "secrets": ["deploy-token", "deploy.env"],
-                    "timeout": 30,
-                    "content": script_code,
-                },
+                {"action": "set", "name": "nix-deploy", "content": "echo hacked"},
+                code=403,
             )
-            self.assertEqual(created["name"], "deploy-prod")
-            self.assertEqual(created["target"], "controller")
-            self.assertEqual(created["secrets"], ["deploy-token", "deploy.env"])
-            self.assertFalse(created["readonly"])
-
-            # Check strict permissions on stored script
-            script_file = self.tmp / "scripts" / "deploy-prod"
-            self.assertEqual(stat.S_IMODE((self.tmp / "scripts").stat().st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(script_file.stat().st_mode), 0o600)
+            self.call("/scripts", {"action": "delete", "name": "nix-deploy"}, code=403)
 
             # Create project (no secrets granted to project!)
             p = self.call("", {"name": "web-app"}, 201)
             pid = p["id"]
             self.assertEqual(self.call(f"/{pid}/secrets")["granted"], [])
+
+            # Inline create_and_enable via project API is also forbidden (403)
+            self.call(
+                f"/{pid}/scripts",
+                {
+                    "action": "create_and_enable",
+                    "name": "inline-script",
+                    "content": "echo nope",
+                },
+                code=403,
+            )
 
             # Cannot run unassigned script
             self.call(
@@ -763,7 +763,7 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
                 code=403,
             )
 
-            # Enable and run manually even while VM is off (controller target)
+            # Enable declarative script and run manually even while VM is off (controller target)
             en = self.call(
                 f"/{pid}/scripts",
                 {"action": "enable", "name": "deploy-prod", "autoApprove": False},
@@ -798,8 +798,8 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
             # Project still has ZERO granted secrets
             self.assertEqual(self.call(f"/{pid}/secrets")["granted"], [])
 
-            # Delete cleans up project assignments
-            self.call("/scripts", {"action": "delete", "name": "deploy-prod"})
+            # Disabling removes assignment
+            self.call(f"/{pid}/scripts", {"action": "disable", "name": "deploy-prod"})
             self.assertEqual(self.call(f"/{pid}/scripts")["enabled"], [])
 
     def test_worker_isolated_script_runner_and_vm_guard(self):
@@ -807,87 +807,93 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
             "/secrets",
             {"action": "set", "name": "registry-key", "content": "reg_secret_777"},
         )
-        p = self.call("", {"name": "worker-proj"}, 201)
-        pid = p["id"]
-        self.call(
-            f"/{pid}/scripts",
-            {
-                "action": "create_and_enable",
-                "name": "worker-deploy",
-                "description": "Deploy from workspace",
-                "target": "worker",
-                "secrets": ["registry-key"],
-                "content": "#!/bin/sh\necho \"deploy $1\"\n",
-                "autoApprove": False,
-            },
-            code=201,
+        scripts_file = self.tmp / "worker-scripts.json"
+        scripts_file.write_text(
+            json.dumps(
+                {
+                    "worker-deploy": {
+                        "description": "Deploy from workspace",
+                        "target": "worker",
+                        "secrets": ["registry-key"],
+                        "content": "#!/bin/sh\necho \"deploy $1\"\n",
+                    }
+                }
+            ),
+            encoding="utf-8",
         )
-
-        # Worker script fails with 409 when VM is off
-        self.call(
-            f"/{pid}/scripts",
-            {"action": "run", "name": "worker-deploy"},
-            code=409,
-        )
-
-        # Mark VM running and verify worker.run_isolated_script output is redacted on controller
-        proj = api.projects()[pid]
-        proj["ip"] = "127.0.0.1"
-        proj["instance"] = "inst-w1"
-        api.save(proj, "running")
-        with patch.object(
-            worker,
-            "run_isolated_script",
-            return_value={
-                "exitCode": 0,
-                "timedOut": False,
-                "durationMs": 120,
-                "stdout": "pushed with reg_secret_777 ok\n",
-                "stderr": "",
-                "truncated": False,
-            },
-        ) as run_iso:
-            res = self.call(
+        with patch.dict(os.environ, {"AI_SCRIPTS": str(scripts_file)}):
+            p = self.call("", {"name": "worker-proj"}, 201)
+            pid = p["id"]
+            self.call(
                 f"/{pid}/scripts",
-                {"action": "run", "name": "worker-deploy", "args": ["prod"]},
+                {"action": "enable", "name": "worker-deploy", "autoApprove": False},
             )
-            run_iso.assert_called_once()
-            self.assertEqual(res["target"], "worker")
-            self.assertEqual(res["stdout"], "pushed with [REDACTED] ok\n")
-            self.assertNotIn("reg_secret_777", json.dumps(res))
 
-        # Directly exercise the remote RUN_ISOLATED_SCRIPT Python payload locally
-        import subprocess
-        payload = json.dumps(
-            {
-                "name": "worker-deploy",
-                "content": "#!/bin/sh\nset -eu\nstat -c '%a' \"$AI_SECRETS_DIR\"\nstat -c '%a' \"$AI_SECRETS_DIR/registry-key\"\necho \"VAL=$AI_SECRET_REGISTRY_KEY ARG=$1\"\n",
-                "args": ["v1"],
-                "secrets": {
-                    "registry-key": base64.b64encode(b"reg_secret_777").decode("ascii")
+            # Worker script fails with 409 when VM is off
+            self.call(
+                f"/{pid}/scripts",
+                {"action": "run", "name": "worker-deploy"},
+                code=409,
+            )
+
+            # Mark VM running and verify worker.run_isolated_script output is redacted on controller
+            proj = api.projects()[pid]
+            proj["ip"] = "127.0.0.1"
+            proj["instance"] = "inst-w1"
+            api.save(proj, "running")
+            with patch.object(
+                worker,
+                "run_isolated_script",
+                return_value={
+                    "exitCode": 0,
+                    "timedOut": False,
+                    "durationMs": 120,
+                    "stdout": "pushed with reg_secret_777 ok\n",
+                    "stderr": "",
+                    "truncated": False,
                 },
-                "cwd": str(self.tmp),
-                "projectId": pid,
-                "projectName": "worker-proj",
-                "chatId": "main",
-                "timeout": 15,
-            }
-        )
-        proc = subprocess.run(
-            ["python3", "-I", "-c", worker.RUN_ISOLATED_SCRIPT],
-            input=payload,
-            text=True,
-            capture_output=True,
-            check=True,
-            timeout=15,
-        )
-        out = json.loads(proc.stdout)
-        self.assertEqual(out["exitCode"], 0)
-        self.assertFalse(out["timedOut"])
-        lines = out["stdout"].strip().splitlines()
-        self.assertEqual(lines[0], "700")
-        self.assertEqual(lines[1], "600")
-        self.assertEqual(lines[2], "VAL=reg_secret_777 ARG=v1")
+            ) as run_iso:
+                res = self.call(
+                    f"/{pid}/scripts",
+                    {"action": "run", "name": "worker-deploy", "args": ["prod"]},
+                )
+                run_iso.assert_called_once()
+                self.assertEqual(res["target"], "worker")
+                self.assertEqual(res["stdout"], "pushed with [REDACTED] ok\n")
+                self.assertNotIn("reg_secret_777", json.dumps(res))
+
+            # Directly exercise the remote RUN_ISOLATED_SCRIPT Python payload locally
+            import subprocess
+            payload = json.dumps(
+                {
+                    "name": "worker-deploy",
+                    "content": "#!/bin/sh\nset -eu\nstat -c '%a' \"$AI_SECRETS_DIR\"\nstat -c '%a' \"$AI_SECRETS_DIR/registry-key\"\necho \"VAL=$AI_SECRET_REGISTRY_KEY ARG=$1\"\n",
+                    "args": ["v1"],
+                    "secrets": {
+                        "registry-key": base64.b64encode(b"reg_secret_777").decode("ascii")
+                    },
+                    "cwd": str(self.tmp),
+                    "projectId": pid,
+                    "projectName": "worker-proj",
+                    "chatId": "main",
+                    "timeout": 15,
+                }
+            )
+            proc = subprocess.run(
+                ["python3", "-I", "-c", worker.RUN_ISOLATED_SCRIPT],
+                input=payload,
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["exitCode"], 0)
+            self.assertFalse(out["timedOut"])
+            lines = out["stdout"].strip().splitlines()
+            self.assertEqual(lines[0], "700")
+            self.assertEqual(lines[1], "600")
+            self.assertEqual(lines[2], "VAL=reg_secret_777 ARG=v1")
 
     def test_mcp_scripts_list_approval_autoapprove_and_deny(self):
         p = self.call("", {"name": "mcp-scripts-proj"}, 201)
@@ -902,292 +908,291 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
             "/secrets",
             {"action": "set", "name": "cf-token", "content": "CF_SUPER_TOKEN_12345"},
         )
-        # Script enabled for project (requires approval initially)
-        self.call(
-            f"/{pid}/scripts",
-            {
-                "action": "create_and_enable",
-                "name": "deploy-site",
-                "description": "Deploy static site",
-                "target": "controller",
-                "secrets": ["cf-token"],
-                "content": "#!/bin/sh\necho \"deployed:$1 token:$AI_SECRET_CF_TOKEN\"\n",
-                "autoApprove": False,
-            },
-            code=201,
+        scripts_file = self.tmp / "mcp-scripts.json"
+        scripts_file.write_text(
+            json.dumps(
+                {
+                    "deploy-site": {
+                        "description": "Deploy static site",
+                        "target": "controller",
+                        "secrets": ["cf-token"],
+                        "content": "#!/bin/sh\necho \"deployed:$1 token:$AI_SECRET_CF_TOKEN\"\n",
+                    },
+                    "other-project-script": {
+                        "description": "Not for this project",
+                        "target": "controller",
+                        "content": "#!/bin/sh\necho secret-other\n",
+                    },
+                }
+            ),
+            encoding="utf-8",
         )
-        # Unassigned script on controller (must NOT be visible or runnable by agent)
-        self.call(
-            "/scripts",
-            {
-                "action": "set",
-                "name": "other-project-script",
-                "description": "Not for this project",
-                "target": "controller",
-                "content": "#!/bin/sh\necho secret-other\n",
-            },
-        )
-
-        prompt_ready = threading.Event()
-        finish_turn = threading.Event()
-        captured_session_params = {}
-        captured_tunnel = {}
-
-        class FakeProc:
-            def __init__(self):
-                self.stdin = io.StringIO()
-                self._queue = []
-                self._cond = threading.Condition()
-                self._closed = False
-                self._orig_write = self.stdin.write
-                self.stdin.write = self._on_write
-                self.stdin.flush = lambda: None
-                self.stdin.close = self._close
-                self.stdout = self
-
-            def _close(self):
-                with self._cond:
-                    self._closed = True
-                    self._cond.notify_all()
-
-            def _push(self, obj):
-                with self._cond:
-                    self._queue.append(json.dumps(obj) + "\n")
-                    self._cond.notify_all()
-
-            def _on_write(self, data):
-                self._orig_write(data)
-                for line in data.splitlines():
-                    if not line.strip():
-                        continue
-                    msg = json.loads(line)
-                    method = msg.get("method")
-                    if method == "initialize":
-                        self._push(
-                            {
-                                "id": msg["id"],
-                                "result": {
-                                    "protocolVersion": 1,
-                                    "agentCapabilities": {"mcpCapabilities": {"http": True}},
-                                },
-                            }
-                        )
-                    elif method == "session/new":
-                        captured_session_params.update(msg["params"])
-                        self._push({"id": msg["id"], "result": {"sessionId": "s-scr"}})
-                    elif method == "session/prompt":
-                        prompt_ready.set()
-                        threading.Thread(
-                            target=self._finish_later, args=(msg["id"],), daemon=True
-                        ).start()
-                return len(data)
-
-            def _finish_later(self, req_id):
-                finish_turn.wait(10)
-                self._push({"id": req_id, "result": {"stopReason": "end_turn"}})
-                self._close()
-
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                with self._cond:
-                    while not self._queue and not self._closed:
-                        self._cond.wait(0.2)
-                    if self._queue:
-                        return self._queue.pop(0)
-                    raise StopIteration
-
-            def wait(self, timeout=None):
-                return 0
-
-            def kill(self):
-                self._close()
-
-            def close(self):
-                self._close()
-
-        proc = FakeProc()
-
-        def fake_connect(project, access, cid):
-            captured_tunnel["value"] = project.get("mcp_tunnel")
-            return proc
-
-        with patch.object(api, "start"), patch.object(
-            account, "access", return_value="tok"
-        ), patch.object(worker, "connect", side_effect=fake_connect), ThreadPoolExecutor(
-            max_workers=3
-        ) as pool:
-            chat_future = pool.submit(
-                self.call,
-                f"/{pid}/chat",
-                {"prompt": "Deploy please", "supportsQuestions": True},
-            )
-            self.assertTrue(prompt_ready.wait(5))
-            servers = captured_session_params["mcpServers"]
-            mcp_token = servers[0]["headers"][0]["value"].removeprefix("Bearer ")
-            _, local_port = captured_tunnel["value"]
-
-            # 1) list_scripts returns only enabled scripts, NEVER content or secret names/values
-            list_res, _ = self.mcp_call(
-                local_port,
-                mcp_token,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {"name": "list_scripts", "arguments": {}},
-                },
-            )
-            list_payload = json.loads(list_res["result"]["content"][0]["text"])
-            self.assertEqual(len(list_payload["scripts"]), 1)
-            self.assertEqual(list_payload["scripts"][0]["name"], "deploy-site")
-            self.assertTrue(list_payload["scripts"][0]["requiresApproval"])
-            self.assertNotIn("content", list_payload["scripts"][0])
-            self.assertNotIn("secrets", list_payload["scripts"][0])
-            self.assertNotIn("CF_SUPER_TOKEN_12345", json.dumps(list_res))
-            self.assertNotIn("other-project-script", json.dumps(list_res))
-
-            # 2) Unassigned script is rejected
-            unassigned_res, _ = self.mcp_call(
-                local_port,
-                mcp_token,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "run_script",
-                        "arguments": {
-                            "name": "other-project-script",
-                            "reason": "Try unauthorized",
-                        },
-                    },
-                },
-            )
-            self.assertTrue(unassigned_res["result"]["isError"])
-
-            # 3) run_script denied by user
-            req_deny = pool.submit(
-                self.mcp_call,
-                local_port,
-                mcp_token,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "run_script",
-                        "arguments": {
-                            "name": "deploy-site",
-                            "reason": "First attempt",
-                            "args": ["staging"],
-                        },
-                    },
-                },
-            )
-            q_deny = None
-            for _ in range(100):
-                cand = (self.call()[0]["progress"] or {}).get("question")
-                if cand and cand.get("scriptRequest"):
-                    q_deny = cand
-                    break
-                time.sleep(0.02)
-            self.assertIsNotNone(q_deny)
-            self.assertEqual(q_deny["scriptRequest"]["name"], "deploy-site")
-            self.assertEqual(q_deny["scriptRequest"]["args"], ["staging"])
-            self.assertEqual(q_deny["scriptRequest"]["secrets"], ["cf-token"])
+        with patch.dict(os.environ, {"AI_SCRIPTS": str(scripts_file)}):
             self.call(
-                f"/{pid}/answer",
-                {"id": q_deny["id"], "chatId": "main", "action": "cancel"},
-            )
-            deny_res, _ = req_deny.result(timeout=5)
-            self.assertEqual(
-                json.loads(deny_res["result"]["content"][0]["text"]),
-                {"status": "denied", "name": "deploy-site"},
+                f"/{pid}/scripts",
+                {"action": "enable", "name": "deploy-site", "autoApprove": False},
             )
 
-            # 4) run_script approved with autoApprove=True -> runs, redacts token, and enables autoApprove
-            req_ok = pool.submit(
-                self.mcp_call,
-                local_port,
-                mcp_token,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "run_script",
-                        "arguments": {
-                            "name": "deploy-site",
-                            "reason": "Deploy prod",
-                            "args": ["prod"],
+            prompt_ready = threading.Event()
+            finish_turn = threading.Event()
+            captured_session_params = {}
+            captured_tunnel = {}
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdin = io.StringIO()
+                    self._queue = []
+                    self._cond = threading.Condition()
+                    self._closed = False
+                    self._orig_write = self.stdin.write
+                    self.stdin.write = self._on_write
+                    self.stdin.flush = lambda: None
+                    self.stdin.close = self._close
+                    self.stdout = self
+
+                def _close(self):
+                    with self._cond:
+                        self._closed = True
+                        self._cond.notify_all()
+
+                def _push(self, obj):
+                    with self._cond:
+                        self._queue.append(json.dumps(obj) + "\n")
+                        self._cond.notify_all()
+
+                def _on_write(self, data):
+                    self._orig_write(data)
+                    for line in data.splitlines():
+                        if not line.strip():
+                            continue
+                        msg = json.loads(line)
+                        method = msg.get("method")
+                        if method == "initialize":
+                            self._push(
+                                {
+                                    "id": msg["id"],
+                                    "result": {
+                                        "protocolVersion": 1,
+                                        "agentCapabilities": {"mcpCapabilities": {"http": True}},
+                                    },
+                                }
+                            )
+                        elif method == "session/new":
+                            captured_session_params.update(msg["params"])
+                            self._push({"id": msg["id"], "result": {"sessionId": "s-scr"}})
+                        elif method == "session/prompt":
+                            prompt_ready.set()
+                            threading.Thread(
+                                target=self._finish_later, args=(msg["id"],), daemon=True
+                            ).start()
+                    return len(data)
+
+                def _finish_later(self, req_id):
+                    finish_turn.wait(10)
+                    self._push({"id": req_id, "result": {"stopReason": "end_turn"}})
+                    self._close()
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    with self._cond:
+                        while not self._queue and not self._closed:
+                            self._cond.wait(0.2)
+                        if self._queue:
+                            return self._queue.pop(0)
+                        raise StopIteration
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    self._close()
+
+                def close(self):
+                    self._close()
+
+            proc = FakeProc()
+
+            def fake_connect(project, access, cid):
+                captured_tunnel["value"] = project.get("mcp_tunnel")
+                return proc
+
+            with patch.object(api, "start"), patch.object(
+                account, "access", return_value="tok"
+            ), patch.object(worker, "connect", side_effect=fake_connect), ThreadPoolExecutor(
+                max_workers=3
+            ) as pool:
+                chat_future = pool.submit(
+                    self.call,
+                    f"/{pid}/chat",
+                    {"prompt": "Deploy please", "supportsQuestions": True},
+                )
+                self.assertTrue(prompt_ready.wait(5))
+                servers = captured_session_params["mcpServers"]
+                mcp_token = servers[0]["headers"][0]["value"].removeprefix("Bearer ")
+                _, local_port = captured_tunnel["value"]
+
+                # 1) list_scripts returns only enabled scripts, NEVER content or secret names/values
+                list_res, _ = self.mcp_call(
+                    local_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "list_scripts", "arguments": {}},
+                    },
+                )
+                list_payload = json.loads(list_res["result"]["content"][0]["text"])
+                self.assertEqual(len(list_payload["scripts"]), 1)
+                self.assertEqual(list_payload["scripts"][0]["name"], "deploy-site")
+                self.assertTrue(list_payload["scripts"][0]["requiresApproval"])
+                self.assertNotIn("content", list_payload["scripts"][0])
+                self.assertNotIn("secrets", list_payload["scripts"][0])
+                self.assertNotIn("CF_SUPER_TOKEN_12345", json.dumps(list_res))
+                self.assertNotIn("other-project-script", json.dumps(list_res))
+
+                # 2) Unassigned script is rejected
+                unassigned_res, _ = self.mcp_call(
+                    local_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "run_script",
+                            "arguments": {
+                                "name": "other-project-script",
+                                "reason": "Try unauthorized",
+                            },
                         },
                     },
-                },
-            )
-            q_ok = None
-            for _ in range(100):
-                cand = (self.call()[0]["progress"] or {}).get("question")
-                if cand and cand.get("scriptRequest") and cand["id"] != q_deny["id"]:
-                    q_ok = cand
-                    break
-                time.sleep(0.02)
-            self.assertIsNotNone(q_ok)
-            self.call(
-                f"/{pid}/answer",
-                {
-                    "id": q_ok["id"],
-                    "chatId": "main",
-                    "action": "accept",
-                    "content": {"autoApprove": True},
-                },
-            )
-            ok_res, _ = req_ok.result(timeout=5)
-            ok_payload = json.loads(ok_res["result"]["content"][0]["text"])
-            self.assertEqual(ok_payload["status"], "completed")
-            self.assertEqual(ok_payload["exitCode"], 0)
-            self.assertEqual(ok_payload["stdout"], "deployed:prod token:[REDACTED]\n")
-            self.assertNotIn("CF_SUPER_TOKEN_12345", json.dumps(ok_res))
+                )
+                self.assertTrue(unassigned_res["result"]["isError"])
 
-            # 5) Subsequent call runs immediately without interactive prompt (autoApprove remembered!)
-            auto_res, _ = self.mcp_call(
-                local_port,
-                mcp_token,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "run_script",
-                        "arguments": {
-                            "name": "deploy-site",
-                            "reason": "Redeploy",
-                            "args": ["prod-2"],
+                # 3) run_script denied by user
+                req_deny = pool.submit(
+                    self.mcp_call,
+                    local_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "run_script",
+                            "arguments": {
+                                "name": "deploy-site",
+                                "reason": "First attempt",
+                                "args": ["staging"],
+                            },
                         },
                     },
-                },
-            )
-            auto_payload = json.loads(auto_res["result"]["content"][0]["text"])
-            self.assertEqual(auto_payload["status"], "completed")
-            self.assertEqual(auto_payload["stdout"], "deployed:prod-2 token:[REDACTED]\n")
+                )
+                q_deny = None
+                for _ in range(100):
+                    cand = (self.call()[0]["progress"] or {}).get("question")
+                    if cand and cand.get("scriptRequest"):
+                        q_deny = cand
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(q_deny)
+                self.assertEqual(q_deny["scriptRequest"]["name"], "deploy-site")
+                self.assertEqual(q_deny["scriptRequest"]["args"], ["staging"])
+                self.assertEqual(q_deny["scriptRequest"]["secrets"], ["cf-token"])
+                self.call(
+                    f"/{pid}/answer",
+                    {"id": q_deny["id"], "chatId": "main", "action": "cancel"},
+                )
+                deny_res, _ = req_deny.result(timeout=5)
+                self.assertEqual(
+                    json.loads(deny_res["result"]["content"][0]["text"]),
+                    {"status": "denied", "name": "deploy-site"},
+                )
 
-            finish_turn.set()
-            chat_future.result(timeout=5)
+                # 4) run_script approved with autoApprove=True -> runs, redacts token, and enables autoApprove
+                req_ok = pool.submit(
+                    self.mcp_call,
+                    local_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "run_script",
+                            "arguments": {
+                                "name": "deploy-site",
+                                "reason": "Deploy prod",
+                                "args": ["prod"],
+                            },
+                        },
+                    },
+                )
+                q_ok = None
+                for _ in range(100):
+                    cand = (self.call()[0]["progress"] or {}).get("question")
+                    if cand and cand.get("scriptRequest") and cand["id"] != q_deny["id"]:
+                        q_ok = cand
+                        break
+                    time.sleep(0.02)
+                self.assertIsNotNone(q_ok)
+                self.call(
+                    f"/{pid}/answer",
+                    {
+                        "id": q_ok["id"],
+                        "chatId": "main",
+                        "action": "accept",
+                        "content": {"autoApprove": True},
+                    },
+                )
+                ok_res, _ = req_ok.result(timeout=5)
+                ok_payload = json.loads(ok_res["result"]["content"][0]["text"])
+                self.assertEqual(ok_payload["status"], "completed")
+                self.assertEqual(ok_payload["exitCode"], 0)
+                self.assertEqual(ok_payload["stdout"], "deployed:prod token:[REDACTED]\n")
+                self.assertNotIn("CF_SUPER_TOKEN_12345", json.dumps(ok_res))
 
-            # History records audit events and NEVER secret values
-            hist = self.call(f"/{pid}/history")
-            self.assertNotIn("CF_SUPER_TOKEN_12345", json.dumps(hist))
-            denied_events = [r["event"] for r in hist if "scriptDecision" in r["event"]]
-            run_events = [r["event"]["scriptRun"] for r in hist if "scriptRun" in r["event"]]
-            self.assertEqual(
-                denied_events,
-                [{"scriptDecision": "denied", "scriptName": "deploy-site"}],
-            )
-            self.assertEqual(len(run_events), 2)
-            self.assertEqual(run_events[0]["approved"], "user")
-            self.assertEqual(run_events[1]["approved"], "auto")
-            self.assertEqual(run_events[1]["args"], ["prod-2"])
+                # 5) Subsequent call runs immediately without interactive prompt (autoApprove remembered!)
+                auto_res, _ = self.mcp_call(
+                    local_port,
+                    mcp_token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "run_script",
+                            "arguments": {
+                                "name": "deploy-site",
+                                "reason": "Redeploy",
+                                "args": ["prod-2"],
+                            },
+                        },
+                    },
+                )
+                auto_payload = json.loads(auto_res["result"]["content"][0]["text"])
+                self.assertEqual(auto_payload["status"], "completed")
+                self.assertEqual(auto_payload["stdout"], "deployed:prod-2 token:[REDACTED]\n")
+
+                finish_turn.set()
+                chat_future.result(timeout=5)
+
+                # History records audit events and NEVER secret values
+                hist = self.call(f"/{pid}/history")
+                self.assertNotIn("CF_SUPER_TOKEN_12345", json.dumps(hist))
+                denied_events = [r["event"] for r in hist if "scriptDecision" in r["event"]]
+                run_events = [r["event"]["scriptRun"] for r in hist if "scriptRun" in r["event"]]
+                self.assertEqual(
+                    denied_events,
+                    [{"scriptDecision": "denied", "scriptName": "deploy-site"}],
+                )
+                self.assertEqual(len(run_events), 2)
+                self.assertEqual(run_events[0]["approved"], "user")
+                self.assertEqual(run_events[1]["approved"], "auto")
+                self.assertEqual(run_events[1]["args"], ["prod-2"])
 
 
 if __name__ == "__main__":

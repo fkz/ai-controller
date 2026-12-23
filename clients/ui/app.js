@@ -2117,27 +2117,10 @@ function parseScriptArgs(raw){
   return args
 }
 
-function renderSecretCheckboxes(container,secretsList,selectedSet){
-  if(!secretsList||!secretsList.length){
-    container.replaceChildren(el('span','Noch keine Server-Secrets angelegt (Einstellungen → Secrets).','muted-note'))
-    return
-  }
-  const boxes=[]
-  for(const sec of secretsList){
-    const label=el('label','','script-secret-opt')
-    const cb=el('input','')
-    cb.type='checkbox'
-    cb.value=sec.name
-    cb.checked=selectedSet.has(sec.name)
-    label.append(cb,el('strong',sec.name),el('code','$'+scriptSecretEnvName(sec.name)))
-    if(sec.description)label.append(el('span',sec.description,'muted-note'))
-    boxes.push(label)
-  }
-  container.replaceChildren(...boxes)
-}
-
-function checkedSecretNames(container){
-  return Array.from(container.querySelectorAll('input[type="checkbox"]:checked')).map(cb=>cb.value)
+function renderScriptCodePreview(content){
+  const box=el('details','','script-code-preview')
+  box.append(el('summary','Skript-Inhalt anzeigen (schreibgeschützt, Nix)'),el('pre',content||''))
+  return box
 }
 
 function renderProjectScriptsView(data,p,feed){
@@ -2146,12 +2129,11 @@ function renderProjectScriptsView(data,p,feed){
   const enabledMap=new Map(enabledList.map(item=>[item.name,item]))
   const available=data.available||[]
   const byName=new Map(available.map(item=>[item.name,item]))
-  const serverSecs=data.serverSecrets||[]
   const chats=data.chats||[{id:'main',name:'Hauptchat'}]
 
   const banner=el('div','','secrets-banner')
   const info=el('p','')
-  info.append('Aktivierte Skripte können vom Agenten oder hier manuell ausgeführt werden. Gebundene Secrets landen isoliert nur im Skriptlauf (',el('code','$AI_SECRETS_DIR/<name>'),' / ',el('code','$AI_SECRET_*'),') – nie im Workspace oder für den Agenten sichtbar. Ausgaben werden automatisch redigiert.')
+  info.append('Skripte werden deklarativ über Nix (',el('code','services.ai-controller.scripts'),') definiert. Aktivierte Skripte können vom Agenten oder hier manuell ausgeführt werden. Gebundene Secrets landen isoliert nur im Skriptlauf (',el('code','$AI_SECRETS_DIR/<name>'),' / ',el('code','$AI_SECRET_*'),') – nie im Workspace oder für den Agenten sichtbar. Ausgaben werden automatisch redigiert.')
   const pill=el('span',data.vmRunning?'VM aktiv · Controller & Worker-VM verfügbar':'VM aus · Controller-Skripte verfügbar','source-badge'+(data.vmRunning?' live':''))
   banner.append(info,pill)
   wrap.append(banner)
@@ -2170,7 +2152,7 @@ function renderProjectScriptsView(data,p,feed){
       if(item){
         title.append(el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'))
         title.append(el('span',entry.autoApprove?'Ohne Rückfrage':'Mit Rückfrage','secret-pill'+(entry.autoApprove?' auto':' granted')))
-        if(item.readonly)title.append(el('span','Server','secret-pill'))
+        title.append(el('span','Nix','secret-pill'))
       }
       col.append(title)
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
@@ -2184,7 +2166,7 @@ function renderProjectScriptsView(data,p,feed){
           meta.append(el('span','Keine gebundenen Secrets'))
         }
       }else{
-        meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
+        meta.append(el('span','In der Nix-Konfiguration nicht mehr vorhanden'))
       }
       col.append(meta)
 
@@ -2276,6 +2258,7 @@ function renderProjectScriptsView(data,p,feed){
       }
 
       row.append(col,acts,runPanel)
+      if(item?.content)row.append(renderScriptCodePreview(item.content))
       enabledSec.append(row)
     }
   }
@@ -2283,16 +2266,15 @@ function renderProjectScriptsView(data,p,feed){
 
   const unused=available.filter(item=>!enabledMap.has(item.name))
   const availSec=el('section','','secrets-section')
-  availSec.append(el('h3','Weitere Server-Skripte ('+unused.length+')'))
+  availSec.append(el('h3','Weitere Nix-Skripte ('+unused.length+')'))
   if(!unused.length){
-    availSec.append(el('p',available.length?'Alle Server-Skripte sind bereits für dieses Projekt aktiviert.':'Noch keine zentralen Server-Skripte hinterlegt.','muted-note'))
+    availSec.append(el('p',available.length?'Alle konfigurierten Nix-Skripte sind bereits für dieses Projekt aktiviert.':'Noch keine Skripte über Nix (services.ai-controller.scripts) konfiguriert.','muted-note'))
   }else{
     for(const item of unused){
       const row=el('div','','secret-row')
       const col=el('div','','secret-info')
       const title=el('div','','secret-title')
-      title.append(el('strong',item.name),el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'))
-      if(item.readonly)title.append(el('span','Server','secret-pill'))
+      title.append(el('strong',item.name),el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'),el('span','Nix','secret-pill'))
       col.append(title)
       if(item.description)col.append(el('div',item.description,'secret-desc'))
       const meta=el('div','','secret-meta')
@@ -2312,115 +2294,16 @@ function renderProjectScriptsView(data,p,feed){
       const acts=el('div','','secret-actions')
       acts.append(enable)
       row.append(col,acts)
+      if(item.content)row.append(renderScriptCodePreview(item.content))
       availSec.append(row)
     }
   }
-  const manageBtn=el('button','Server-Skripte in den Einstellungen verwalten')
+  const manageBtn=el('button','Alle Nix-Skripte in den Einstellungen anzeigen')
   manageBtn.type='button'
   manageBtn.onclick=()=>{openSettings('scriptsSettings');loadServerScripts()}
   availSec.append(manageBtn)
   wrap.append(availSec)
 
-  const form=el('form','','secret-form')
-  form.append(el('h3','Neues Skript anlegen & für dieses Projekt aktivieren'))
-  const errBox=el('div','','inline-error')
-  errBox.setAttribute('role','alert')
-  errBox.hidden=true
-
-  const nameLabel=el('label','Name')
-  const nameInput=el('input','')
-  nameInput.required=true
-  nameInput.maxLength=128
-  nameInput.pattern='[A-Za-z0-9][A-Za-z0-9._-]*'
-  nameInput.placeholder='deploy-prod'
-  nameInput.autocomplete='off'
-  nameLabel.append(nameInput)
-
-  const descLabel=el('label','Beschreibung (optional)')
-  const descInput=el('input','')
-  descInput.maxLength=256
-  descInput.placeholder='Kurzbeschreibung (für dich und den Agenten)'
-  descInput.autocomplete='off'
-  descLabel.append(descInput)
-
-  const rowGrid=el('div','','script-form-row')
-  const tgtLabel=el('label','Ausführungsort')
-  const tgtSelect=el('select','')
-  tgtSelect.append(
-    new Option('Controller (Tokens verlassen Controller nie)','controller'),
-    new Option('Worker-VM (isoliert von runner, Zugriff auf Workspace)','worker')
-  )
-  tgtLabel.append(tgtSelect)
-  const toLabel=el('label','Timeout (Sek.)')
-  const toInput=el('input','')
-  toInput.type='number'
-  toInput.min=5
-  toInput.max=3600
-  toInput.value=300
-  toLabel.append(toInput)
-  rowGrid.append(tgtLabel,toLabel)
-
-  const secBlock=el('div','','script-secrets-block')
-  const secHead=el('div','','secret-input-head')
-  secHead.append(el('label','Gebundene Secrets (nur für dieses Skript, nicht für den Agenten)'))
-  const secPicker=el('div','','script-secrets-picker')
-  renderSecretCheckboxes(secPicker,serverSecs,new Set())
-  secBlock.append(secHead,secPicker)
-
-  const codeLabel=el('label','Skript-Inhalt')
-  const codeArea=el('textarea','','script-code')
-  codeArea.rows=6
-  codeArea.required=true
-  codeArea.autocomplete='off'
-  codeArea.spellcheck=false
-  codeArea.placeholder='#!/bin/sh\nset -eu\n# Secrets verfügbar über $AI_SECRET_<NAME> und $AI_SECRETS_DIR/<name>'
-  codeLabel.append(codeArea)
-
-  const autoLabel=el('label','','script-checkbox-inline')
-  const autoCheck=el('input','')
-  autoCheck.type='checkbox'
-  autoLabel.append(autoCheck,el('span','Agent darf dieses Skript ohne Rückfrage ausführen'))
-
-  const actionsDiv=el('div','','secret-form-actions')
-  const submit=el('button','Speichern & aktivieren','primary')
-  actionsDiv.append(submit)
-
-  form.append(errBox,nameLabel,descLabel,rowGrid,secBlock,codeLabel,autoLabel,actionsDiv)
-  form.onsubmit=async e=>{
-    e.preventDefault()
-    errBox.hidden=true
-    submit.disabled=true
-    try{
-      const name=nameInput.value.trim()
-      const description=descInput.value.trim()
-      const target=tgtSelect.value
-      const timeout=Number(toInput.value)||300
-      const content=codeArea.value
-      if(!content.trim())throw Error('Bitte Skript-Inhalt eingeben.')
-      const secrets=checkedSecretNames(secPicker)
-      await request('/'+p.id+'/scripts',{
-        action:'create_and_enable',
-        name,
-        description,
-        target,
-        timeout,
-        content,
-        secrets,
-        autoApprove:autoCheck.checked
-      })
-      nameInput.value=''
-      descInput.value=''
-      codeArea.value=''
-      autoCheck.checked=false
-      lastView=''
-      refresh()
-    }catch(err){
-      errBox.textContent=err.message
-      errBox.hidden=false
-      submit.disabled=false
-    }
-  }
-  wrap.append(form)
   feed.replaceChildren(wrap)
 }
 
@@ -2572,77 +2455,28 @@ async function loadServerSecrets(){
   }
 }
 
-let serverScripts=[], editingServerScript=null
-function resetServerScriptForm(){
-  editingServerScript=null
-  $('serverScriptHeading').textContent='Neues Skript anlegen'
-  $('serverScriptName').value=''
-  $('serverScriptName').readOnly=false
-  $('serverScriptDesc').value=''
-  $('serverScriptTarget').value='controller'
-  $('serverScriptTimeout').value='300'
-  $('serverScriptContent').value=''
-  renderSecretCheckboxes($('serverScriptSecrets'),serverSecrets,new Set())
-  $('serverScriptCancel').hidden=true
-  $('serverScriptSubmit').textContent='Skript speichern'
-}
+let serverScripts=[]
 function renderServerScripts(){
   const list=$('serverScriptsList')
   if(!serverScripts.length){
-    list.replaceChildren(el('p','Noch keine Server-Skripte angelegt.','muted-note'))
+    list.replaceChildren(el('p','Noch keine Skripte über Nix (services.ai-controller.scripts) konfiguriert.','muted-note'))
     return
   }
   list.replaceChildren(...serverScripts.map(item=>{
     const row=el('div','','secret-row')
     const col=el('div','','secret-info')
     const title=el('div','','secret-title')
-    title.append(el('strong',item.name),el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'))
-    if(item.readonly)title.append(el('span','Server','secret-pill'))
+    title.append(el('strong',item.name),el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'),el('span','Nix','secret-pill'))
     col.append(title)
     if(item.description)col.append(el('div',item.description,'secret-desc'))
     const used=(item.projects||[]).map(pr=>pr.name).join(', ')
-    const secText=item.secrets?.length?'Secrets: '+item.secrets.join(', '):'Keine Secrets'
-    const meta=el('div',secText+' · Timeout '+item.timeout+' s'+(used?' · Aktiv für: '+used:' · Noch keinem Projekt zugeordnet'),'secret-meta')
+    const secInfo=item.secrets?.length
+      ?'Secrets: '+item.secrets.map(s=>s+' ($'+scriptSecretEnvName(s)+')').join(', ')
+      :'Keine Secrets'
+    const meta=el('div',secInfo+' · Timeout '+item.timeout+' s'+(used?' · Aktiv für: '+used:' · Noch keinem Projekt zugeordnet'),'secret-meta')
     col.append(meta)
-    const acts=el('div','','secret-actions')
-    if(!item.readonly){
-      const edit=el('button','Bearbeiten')
-      edit.type='button'
-      edit.onclick=()=>{
-        editingServerScript=item.name
-        $('serverScriptHeading').textContent='Skript „'+item.name+'“ bearbeiten'
-        $('serverScriptName').value=item.name
-        $('serverScriptName').readOnly=true
-        $('serverScriptDesc').value=item.description||''
-        $('serverScriptTarget').value=item.target||'controller'
-        $('serverScriptTimeout').value=String(item.timeout||300)
-        $('serverScriptContent').value=item.content||''
-        renderSecretCheckboxes($('serverScriptSecrets'),serverSecrets,new Set(item.secrets||[]))
-        $('serverScriptCancel').hidden=false
-        $('serverScriptSubmit').textContent='Änderungen speichern'
-        $('serverScriptDesc').focus()
-      }
-      const del=el('button','Löschen','danger-btn')
-      del.type='button'
-      del.onclick=async()=>{
-        if(!confirm('Skript „'+item.name+'“ wirklich vom Controller löschen und allen Projekten entziehen?'))return
-        del.disabled=true
-        $('scriptsSettingsError').hidden=true
-        try{
-          await request('/scripts',{action:'delete',name:item.name})
-          if(editingServerScript===item.name)resetServerScriptForm()
-          await loadServerScripts()
-          lastView=''
-          refresh()
-        }catch(e){
-          $('scriptsSettingsError').textContent=e.message
-          $('scriptsSettingsError').hidden=false
-          del.disabled=false
-        }
-      }
-      acts.append(edit,del)
-    }
-    row.append(col,acts)
+    row.append(col)
+    if(item.content)row.append(renderScriptCodePreview(item.content))
     return row
   }))
 }
@@ -2650,14 +2484,10 @@ async function loadServerScripts(){
   const origin=config
   $('scriptsSettingsError').hidden=true
   try{
-    const [scriptsList, secretsList]=await Promise.all([request('/scripts'),request('/secrets')])
+    const list=await request('/scripts')
     if(config!==origin)return
-    serverScripts=Array.isArray(scriptsList)?scriptsList:[]
-    serverSecrets=Array.isArray(secretsList)?secretsList:[]
+    serverScripts=Array.isArray(list)?list:[]
     renderServerScripts()
-    if(!editingServerScript){
-      renderSecretCheckboxes($('serverScriptSecrets'),serverSecrets,new Set(checkedSecretNames($('serverScriptSecrets'))))
-    }
   }catch(e){
     if(config===origin){
       $('scriptsSettingsError').textContent=e.message
@@ -3072,30 +2902,6 @@ $('serverSecretForm').onsubmit=async e=>{
     $('secretsSettingsError').textContent=err.message
     $('secretsSettingsError').hidden=false
   }finally{$('serverSecretSubmit').disabled=false}
-}
-
-$('serverScriptCancel').onclick=resetServerScriptForm
-$('serverScriptForm').onsubmit=async e=>{
-  e.preventDefault()
-  $('scriptsSettingsError').hidden=true
-  $('serverScriptSubmit').disabled=true
-  try{
-    const name=$('serverScriptName').value.trim()
-    const description=$('serverScriptDesc').value.trim()
-    const target=$('serverScriptTarget').value
-    const timeout=Number($('serverScriptTimeout').value)||300
-    const content=$('serverScriptContent').value
-    const secrets=checkedSecretNames($('serverScriptSecrets'))
-    if(!content.trim())throw Error('Bitte Skript-Inhalt eingeben.')
-    await request('/scripts',{action:'set',name,description,target,timeout,content,secrets})
-    resetServerScriptForm()
-    await loadServerScripts()
-    lastView=''
-    refresh()
-  }catch(err){
-    $('scriptsSettingsError').textContent=err.message
-    $('scriptsSettingsError').hidden=false
-  }finally{$('serverScriptSubmit').disabled=false}
 }
 
 if(window.Android || window.desktop){
