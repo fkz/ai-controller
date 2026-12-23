@@ -196,3 +196,75 @@ test('desktop linux action notifications dispatch notification-action without st
   assert.equal(focusedWin,0)
   assert.deepEqual(plain(sent),[['notification-action',{projectId:'p1',chatId:'main',action}]])
 })
+
+test('desktop sets Wayland/X11 desktop name and passes PNG window and notification icon',async t=>{
+  const os=require('node:os')
+  const path=require('node:path')
+  const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'aic-icon-test-'))
+  t.after(()=>fs.rmSync(tmpDir,{recursive:true,force:true}))
+  const iconFile=path.join(tmpDir,'icon.png')
+  fs.writeFileSync(iconFile,Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]))
+  const argsFile=path.join(tmpDir,'notify-args.txt')
+  const fakeNotify=path.join(tmpDir,'notify-send')
+  fs.writeFileSync(fakeNotify,'#!/bin/sh\nprintf "%s\\n" "$@" > '+JSON.stringify(argsFile)+'\necho 7\n',{mode:0o755})
+  const prevEnv=process.env.AI_CONTROLLER_NOTIFY_SEND
+  process.env.AI_CONTROLLER_NOTIFY_SEND=fakeNotify
+  t.after(()=>{
+    if(prevEnv===undefined)delete process.env.AI_CONTROLLER_NOTIFY_SEND
+    else process.env.AI_CONTROLLER_NOTIFY_SEND=prevEnv
+  })
+
+  const desktopNames=[]
+  const winOpts=[]
+  const notifOpts=[]
+  const mainFrame={}
+  let handler,ready
+  const electron={
+    app:{
+      setDesktopName(name){desktopNames.push(name)},
+      whenReady:()=>({then(fn){ready=fn}}),
+      on(){}
+    },
+    BrowserWindow:class{
+      constructor(opts){
+        winOpts.push(opts)
+        this.webContents={mainFrame,setWindowOpenHandler(){},on(){},session:{setPermissionRequestHandler(){}},send(){}}
+      }
+      on(){} loadFile(){} isFocused(){return false} isDestroyed(){return false}
+    },
+    ipcMain:{handle(_ch,fn){handler=fn}},
+    Notification:class{
+      static isSupported(){return true}
+      constructor(opts){notifOpts.push(opts)}
+      on(){} show(){} close(){}
+    },
+    safeStorage:{},dialog:{},shell:{}
+  }
+  vm.runInNewContext(
+    fs.readFileSync(require.resolve('./desktop/main.cjs'),'utf8'),
+    {URL,__dirname:tmpDir,require:name=>name==='electron'?electron:require(name)}
+  )
+  ready()
+
+  if(process.platform==='linux'){
+    assert.deepEqual(desktopNames,['ai-controller.desktop'])
+  }
+  assert.equal(winOpts.length,1)
+  assert.equal(winOpts[0].icon,iconFile)
+
+  handler({senderFrame:mainFrame},{
+    notify:{key:'p1/main',projectId:'p1',chatId:'main',title:'Fertig',body:'Antwort bereit',viewing:false,useElectron:true}
+  })
+  assert.equal(notifOpts.length,1)
+  assert.equal(notifOpts[0].icon,iconFile)
+
+  if(process.platform==='linux'){
+    handler({senderFrame:mainFrame},{
+      notify:{key:'p1/act',projectId:'p1',chatId:'main',title:'Frage',body:'Weiter?',actions:[{id:'yes',label:'Ja'}],viewing:false}
+    })
+    await new Promise(resolve=>setTimeout(resolve,150))
+    const args=fs.readFileSync(argsFile,'utf8').trim().split('\n')
+    assert.ok(args.includes('--icon='+iconFile))
+    assert.ok(args.includes('--hint=string:desktop-entry:ai-controller'))
+  }
+})

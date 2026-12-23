@@ -271,8 +271,12 @@ function request({url,token,body,path:route,download,uploadImage,binaryDataUrl})
     req.end(uploadBuf||(body?JSON.stringify(body):undefined))
   })
 }
+if(process.platform==='linux')app.setDesktopName?.('ai-controller.desktop')
 app.whenReady().then(()=>{
+  const iconPath=path.join(__dirname,'icon.png')
+  const windowIcon=fs.existsSync(iconPath)?iconPath:undefined
   const win=new BrowserWindow({title:'AI Controller',width:1160,height:800,minWidth:380,minHeight:520,
+    ...(windowIcon?{icon:windowIcon}:{}),
     backgroundColor:'#ffffff',autoHideMenuBar:true,webPreferences:{
       preload:path.join(__dirname,'preload.cjs'),sandbox:true,contextIsolation:true,nodeIntegration:false}})
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
@@ -310,6 +314,7 @@ app.whenReady().then(()=>{
   }
   function showElectronNotification(id,{projectId,chatId,title,body,actions}){
     const opts={title:String(title||'AI Controller'),body:String(body||'')}
+    if(windowIcon)opts.icon=windowIcon
     if(process.platform==='darwin'&&Array.isArray(actions)&&actions.length){
       opts.actions=actions.map(a=>({type:'button',text:String(a.label||a.id)}))
     }
@@ -328,7 +333,13 @@ app.whenReady().then(()=>{
   function showLinuxActionNotification(id,payload){
     const {projectId,chatId,title,body,actions}=payload
     const bin=process.env.AI_CONTROLLER_NOTIFY_SEND||'notify-send'
-    const args=['--app-name=AI Controller','--print-id','--action=default=Öffnen']
+    const args=[
+      '--app-name=AI Controller',
+      '--icon='+(windowIcon||'ai-controller'),
+      '--hint=string:desktop-entry:ai-controller',
+      '--print-id',
+      '--action=default=Öffnen'
+    ]
     for(const a of actions){
       if(!a||!a.id||!a.label)continue
       args.push('--action='+String(a.id).replace(/[=\r\n]/g,'_')+'='+String(a.label).replace(/[\r\n]/g,' '))

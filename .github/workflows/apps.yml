@@ -29,6 +29,10 @@ jobs:
           nix build --no-update-lock-file .#ai-controller
           test -x result/bin/ai-controller
           test -s result/share/applications/ai-controller.desktop
+          grep -Fx 'Icon=ai-controller' result/share/applications/ai-controller.desktop
+          grep -Fx 'StartupWMClass=ai-controller' result/share/applications/ai-controller.desktop
+          test -s result/share/icons/hicolor/scalable/apps/ai-controller.svg
+          test -s result/share/icons/hicolor/256x256/apps/ai-controller.png
           node --check clients/desktop/main.cjs
           node --check clients/desktop/preload.cjs
           node --check clients/ui/app.js
