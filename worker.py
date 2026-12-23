@@ -74,6 +74,69 @@ PROFILE
     touch /run/ai-agy-profile-loaded
 fi
 """
+# Ensures NixOS system and store paths are mounted read-only inside agy's
+# Linux pivot_root sandbox so /proc/self/exe (dynamic linker) and tools resolve.
+AGY_NIX_SANDBOX_PATHS = (
+    "/nix/store",
+    "/run/current-system",
+    "/nix/var/nix/profiles",
+)
+AGY_NIX_SETTINGS = (
+    """
+import json, os, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+paths = sys.argv[2:] or """
+    + repr(list(AGY_NIX_SANDBOX_PATHS))
+    + """
+rules = [f'read_file({p})' for p in paths if os.path.exists(p)]"""
+) + """
+if not rules or path.is_symlink():
+    sys.exit(0)
+data = {}
+if path.exists():
+    try:
+        raw = path.read_text(encoding='utf-8')
+        if raw.strip():
+            data = json.loads(raw)
+    except (OSError, ValueError):
+        sys.exit(0)
+    if not isinstance(data, dict):
+        sys.exit(0)
+perms = data.get('permissions')
+if perms is None:
+    perms = {}
+    data['permissions'] = perms
+elif not isinstance(perms, dict):
+    sys.exit(0)
+allow = perms.get('allow')
+if allow is None:
+    allow = []
+    perms['allow'] = allow
+elif not isinstance(allow, list):
+    sys.exit(0)
+changed = False
+for rule in rules:
+    if rule not in allow:
+        allow.append(rule)
+        changed = True
+if not changed and path.exists():
+    sys.exit(0)
+os.umask(0o077)
+path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+tmp = path.parent / ('.settings.json.tmp-' + str(os.getpid()))
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, 'w', encoding='utf-8') as out:
+        json.dump(data, out, indent=2)
+        out.write('\\n')
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+except Exception:
+    tmp.unlink(missing_ok=True)
+    raise
+"""
 BOOT = """#cloud-config
 ssh_pwauth: false
 disable_root: false
@@ -706,6 +769,9 @@ def connect(p, access=None, chat_id="main"):
         umask 077
         dir="$HOME/.gemini/antigravity-cli"
         mkdir -p "$dir"
+        if [ -d /nix/store ]; then
+            python3 -I -c """ + shlex.quote(AGY_NIX_SETTINGS) + """ "$dir/settings.json" </dev/null
+        fi
         token="$dir/antigravity-oauth-token"
         trap 'rm -f -- "$token" "$token-unified" "$token-unified-session"' EXIT
         rm -f -- "$token" "$token-unified" "$token-unified-session"

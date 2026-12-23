@@ -889,6 +889,152 @@ class WorkerSandbox(unittest.TestCase):
             self.assertIn("profile ai-controller-agy /usr/local/bin/agy flags=(unconfined)", profile)
             self.assertIn("  userns,", profile)
 
+    def test_agy_nix_sandbox_settings_merge_and_edge_cases(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            store = root / "nix-store"
+            store.mkdir()
+            system_target = store / "nixos-system"
+            system_target.mkdir()
+            current_system = root / "current-system"
+            current_system.symlink_to(system_target)
+            profiles = root / "profiles"
+            profiles.mkdir()
+            dangling = root / "dangling"
+            dangling.symlink_to(root / "missing-target")
+            missing = root / "missing"
+
+            def run_merge(settings_path, *candidate_paths):
+                subprocess.run(
+                    [sys.executable, "-I", "-c", worker.AGY_NIX_SETTINGS, str(settings_path), *map(str, candidate_paths)],
+                    check=True,
+                )
+
+            # Non-Nix host: no candidate paths exist -> do not create settings.json.
+            ubuntu_settings = root / "ubuntu/.gemini/antigravity-cli/settings.json"
+            run_merge(ubuntu_settings, missing, dangling)
+            self.assertFalse(ubuntu_settings.exists())
+
+            # Fresh NixOS chat profile: creates 0600 settings.json with existing paths only.
+            fresh = root / "fresh/.gemini/antigravity-cli/settings.json"
+            run_merge(fresh, store, current_system, profiles, missing, dangling)
+            self.assertEqual(fresh.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(
+                json.loads(fresh.read_text(encoding="utf-8")),
+                {
+                    "permissions": {
+                        "allow": [
+                            f"read_file({store})",
+                            f"read_file({current_system})",
+                            f"read_file({profiles})",
+                        ]
+                    }
+                },
+            )
+
+            # Preserves existing settings and permission rules, and is idempotent.
+            existing = root / "existing/.gemini/antigravity-cli/settings.json"
+            existing.parent.mkdir(parents=True)
+            existing.write_text(
+                json.dumps(
+                    {
+                        "agentMode": "auto",
+                        "permissions": {
+                            "allow": ["command(git diff)", f"read_file({store})"],
+                            "deny": ["command(sudo)"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            run_merge(existing, store, current_system)
+            run_merge(existing, store, current_system)
+            parsed = json.loads(existing.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["agentMode"], "auto")
+            self.assertEqual(parsed["permissions"]["deny"], ["command(sudo)"])
+            self.assertEqual(
+                parsed["permissions"]["allow"],
+                ["command(git diff)", f"read_file({store})", f"read_file({current_system})"],
+            )
+
+            # Malformed JSON or non-standard permissions shape is left untouched without failing.
+            malformed = root / "malformed/settings.json"
+            malformed.parent.mkdir(parents=True)
+            malformed.write_text("{not valid json", encoding="utf-8")
+            run_merge(malformed, store)
+            self.assertEqual(malformed.read_text(encoding="utf-8"), "{not valid json")
+
+            for name, content in [
+                ("bad-perms", '{"permissions": "invalid"}'),
+                ("bad-allow", '{"permissions": {"allow": "invalid"}}'),
+            ]:
+                bad = root / name / "settings.json"
+                bad.parent.mkdir(parents=True)
+                bad.write_text(content, encoding="utf-8")
+                run_merge(bad, store)
+                self.assertEqual(bad.read_text(encoding="utf-8"), content)
+
+            # Symlinked settings.json is never overwritten.
+            target_file = root / "real-settings.json"
+            target_file.write_text("{}", encoding="utf-8")
+            symlinked = root / "symlinked/settings.json"
+            symlinked.parent.mkdir(parents=True)
+            symlinked.symlink_to(target_file)
+            run_merge(symlinked, store)
+            self.assertEqual(target_file.read_text(encoding="utf-8"), "{}")
+
+    def test_connect_configures_agy_nix_settings_for_both_auth_modes(self):
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            fake_nix = root / "nix-store"
+            fake_nix.mkdir()
+            for auth, access, stdin_payload in [
+                ("google", "unified dGVzdC1vbmx5", "unified dGVzdC1vbmx5\nrpc\n"),
+                ("gemini-api-key", None, "fake-gemini-key\nrpc\n"),
+            ]:
+                with patch.object(worker, "ssh", side_effect=lambda p, cmd: cmd), \
+                        patch.object(worker, "secret", return_value="fake-gemini-key"), \
+                        patch.object(subprocess, "run"), \
+                        patch.object(subprocess, "Popen") as start:
+                    worker.connect({"auth": auth}, access, "abc")
+                    script = shlex.split(start.call_args.args[0])[-1]
+                    data = start.return_value.stdin.write.call_args.args[0]
+                self.assertEqual(data + "rpc\n", stdin_payload)
+                chat_root = root / f"profiles-{auth}"
+                test_script = script.replace("/home/runner/.agy-chats", str(chat_root))
+                test_script = test_script.replace("[ -d /nix/store ]", f"[ -d {shlex.quote(str(fake_nix))} ]")
+                test_script = test_script.replace(
+                    '"$dir/settings.json"',
+                    f'"$dir/settings.json" {shlex.quote(str(fake_nix))}',
+                )
+                test_script = test_script.replace("/usr/local/bin/agy acp", """
+                    read -r line
+                    test "$line" = rpc
+                """)
+                subprocess.run(["/bin/sh", "-c", test_script], input=stdin_payload, text=True, check=True)
+                settings_file = chat_root / "abc/.gemini/antigravity-cli/settings.json"
+                self.assertTrue(settings_file.is_file())
+                self.assertEqual(
+                    json.loads(settings_file.read_text(encoding="utf-8")),
+                    {"permissions": {"allow": [f"read_file({fake_nix})"]}},
+                )
+
+            # Without /nix/store (e.g. Ubuntu worker), settings.json is not created.
+            missing_nix = root / "no-nix-store"
+            ubuntu_root = root / "profiles-ubuntu"
+            ubuntu_script = script.replace("/home/runner/.agy-chats", str(ubuntu_root))
+            ubuntu_script = ubuntu_script.replace("[ -d /nix/store ]", f"[ -d {shlex.quote(str(missing_nix))} ]")
+            ubuntu_script = ubuntu_script.replace("/usr/local/bin/agy acp", """
+                read -r line
+                test "$line" = rpc
+            """)
+            subprocess.run(["/bin/sh", "-c", ubuntu_script], input="fake-gemini-key\nrpc\n", text=True, check=True)
+            self.assertFalse((ubuntu_root / "abc/.gemini/antigravity-cli/settings.json").exists())
+
 
 class WorkerKey(unittest.TestCase):
     def test_create_registers_and_reuses_controller_key(self):

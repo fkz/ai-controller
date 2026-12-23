@@ -75,6 +75,8 @@ Beide Apps erwarten die Basisadresse ohne Pfad und den Controller-Token aus `.st
 
 Auf Ubuntu-Workern mit eingeschränkten User-Namespaces lädt der Controller beim ersten Antigravity-Auftrag pro VM-Start das AppArmor-Profil `/etc/apparmor.d/ai-controller-agy`. Es erlaubt dem unter `/usr/local/bin/agy` installierten Programm, User-Namespaces für die Terminal-Sandbox anzulegen. Die systemweite Einschränkung bleibt aktiv. Das gilt auch für bereits laufende VMs nach einem Controller-Update.
 
+Auf NixOS-Workern ergänzt der Controller vor jedem Antigravity-Start die vorhandenen schreibgeschützten Pfade (`/nix/store`, `/run/current-system`, `/nix/var/nix/profiles`) in `$HOME/.gemini/antigravity-cli/settings.json` unter `permissions.allow`, damit die Linux-Sandbox den dynamischen Linker und System-Tools auflösen kann. Bestehende Einstellungen bleiben erhalten.
+
 Unter dem Eingabefeld wählst du pro Chat den Modus. Die Auswahl gilt ab dem nächsten Auftrag. **Auto** erlaubt Änderungen und von Antigravity als sicher eingestufte Befehle. Fehlt Auto, verwendet der Controller **Änderungen erlauben**, sofern angeboten, sonst den Standardmodus **Nachfragen**. Bietet die CLI keine Modusauswahl, bleibt ihre Einstellung erhalten. Sicherheitsregeln und Rückfragen für riskante Aktionen bleiben aktiv.
 
 ### Interaktive Rückfragen
