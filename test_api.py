@@ -932,7 +932,16 @@ class WorkerSandbox(unittest.TestCase):
 
             def run_merge(settings_path, *candidate_paths):
                 subprocess.run(
-                    [sys.executable, "-I", "-c", worker.AGY_NIX_SETTINGS, str(settings_path), *map(str, candidate_paths)],
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        worker.AGY_SANDBOX_SETTINGS,
+                        str(settings_path),
+                        "",
+                        "",
+                        *map(str, candidate_paths),
+                    ],
                     check=True,
                 )
 
@@ -1009,11 +1018,133 @@ class WorkerSandbox(unittest.TestCase):
             run_merge(symlinked, store)
             self.assertEqual(target_file.read_text(encoding="utf-8"), "{}")
 
+    def test_agy_worktree_git_dirs_and_security_boundaries(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            ws = root / "workspace"
+            ws.mkdir()
+            demo = ws / "demo"
+            demo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=demo, check=True)
+            (demo / "f.txt").write_text("hi", encoding="utf-8")
+            subprocess.run(["git", "add", "f.txt"], cwd=demo, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=test", "-c", "user.email=t@example.org", "commit", "-qm", "init"],
+                cwd=demo,
+                check=True,
+            )
+            # Prepare worktree chat 'aaa' and empty chat 'bbb' via worker.PREPARE.
+            subprocess.run([sys.executable, "-I", "-c", worker.PREPARE, "aaa"], cwd=root, check=True)
+            subprocess.run(
+                [sys.executable, "-I", "-c", worker.PREPARE, "bbb", json.dumps([{}, "empty"])],
+                cwd=root,
+                check=True,
+            )
+            missing_nix = root / "no-nix"
+
+            def run_for(settings_path, cwd_path):
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        worker.AGY_SANDBOX_SETTINGS,
+                        str(settings_path),
+                        str(cwd_path),
+                        str(ws),
+                        str(missing_nix),
+                    ],
+                    check=True,
+                )
+
+            # Main chat needs no extra .git rules.
+            main_settings = root / "s-main.json"
+            run_for(main_settings, ws)
+            self.assertFalse(main_settings.exists())
+
+            # Empty chat has its own .git dir inside cwd -> no extra rules.
+            empty_settings = root / "s-empty.json"
+            run_for(empty_settings, root / "worktrees/bbb")
+            self.assertFalse(empty_settings.exists())
+
+            # Worktree chat gets write_file(...) for top-level and nested common .git dirs only.
+            wt = root / "worktrees/aaa"
+            wt_settings = root / "s-wt.json"
+            run_for(wt_settings, wt)
+            self.assertEqual(
+                json.loads(wt_settings.read_text(encoding="utf-8")),
+                {
+                    "permissions": {
+                        "allow": [
+                            f"write_file({ws / '.git'})",
+                            f"write_file({demo / '.git'})",
+                        ]
+                    }
+                },
+            )
+
+            # Relative gitdir pointers also resolve cleanly to a valid workspace repo.
+            demo2 = ws / "demo2"
+            demo2.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=demo2, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=test", "-c", "user.email=t@example.org", "commit", "--allow-empty", "-qm", "init"],
+                cwd=demo2,
+                check=True,
+            )
+            rel_wt = wt / "rel-demo2"
+            subprocess.run(["git", "-C", str(demo2), "worktree", "add", "--no-track", "-b", "chat/aaa", str(rel_wt)], check=True)
+            rel_wt_name = (rel_wt / ".git").read_text(encoding="utf-8").strip().split("/")[-1]
+            (rel_wt / ".git").write_text(
+                f"gitdir: ../../../workspace/demo2/.git/worktrees/{rel_wt_name}\n",
+                encoding="utf-8",
+            )
+            # Malicious or out-of-bounds .git pointers must be ignored.
+            outside = root / "secrets"
+            outside.mkdir()
+            outside_git = root / "other/.git"
+            outside_git.mkdir(parents=True)
+            (ws / "symlinked-repo").symlink_to(root / "other")
+            for name, content in [
+                ("evil-secrets", f"gitdir: {outside}\n"),
+                ("evil-outside-git", f"gitdir: {outside_git}\n"),
+                ("evil-symlinked-ws-repo", f"gitdir: {ws / 'symlinked-repo' / '.git'}\n"),
+                ("evil-objects", f"gitdir: {demo / '.git' / 'objects'}\n"),
+            ]:
+                d = wt / name
+                d.mkdir()
+                (d / ".git").write_text(content, encoding="utf-8")
+            sym_dir = wt / "evil-symlink"
+            sym_dir.mkdir()
+            (sym_dir / ".git").symlink_to(wt / "demo/.git")
+
+            wt_settings2 = root / "s-wt2.json"
+            run_for(wt_settings2, wt)
+            self.assertEqual(
+                json.loads(wt_settings2.read_text(encoding="utf-8")),
+                {
+                    "permissions": {
+                        "allow": [
+                            f"write_file({ws / '.git'})",
+                            f"write_file({demo / '.git'})",
+                            f"write_file({demo2 / '.git'})",
+                        ]
+                    }
+                },
+            )
+
     def test_connect_configures_agy_nix_settings_for_both_auth_modes(self):
         import shlex
         import subprocess
+        import sys
         with tempfile.TemporaryDirectory() as work:
-            root = Path(work)
+            root = Path(work).resolve()
+            ws = root / "workspace"
+            ws.mkdir()
+            subprocess.run([sys.executable, "-I", "-c", worker.PREPARE, "abc"], cwd=root, check=True)
+            wt = root / "worktrees/abc"
             fake_nix = root / "nix-store"
             fake_nix.mkdir()
             for auth, access, stdin_payload in [
@@ -1030,10 +1161,9 @@ class WorkerSandbox(unittest.TestCase):
                 self.assertEqual(data + "rpc\n", stdin_payload)
                 chat_root = root / f"profiles-{auth}"
                 test_script = script.replace("/home/runner/.agy-chats", str(chat_root))
-                test_script = test_script.replace("[ -d /nix/store ]", f"[ -d {shlex.quote(str(fake_nix))} ]")
                 test_script = test_script.replace(
-                    '"$dir/settings.json"',
-                    f'"$dir/settings.json" {shlex.quote(str(fake_nix))}',
+                    '"$dir/settings.json" "$PWD" /home/runner/workspace',
+                    f'"$dir/settings.json" {shlex.quote(str(wt))} {shlex.quote(str(ws))} {shlex.quote(str(fake_nix))}',
                 )
                 test_script = test_script.replace("/usr/local/bin/agy acp", """
                     read -r line
@@ -1044,14 +1174,24 @@ class WorkerSandbox(unittest.TestCase):
                 self.assertTrue(settings_file.is_file())
                 self.assertEqual(
                     json.loads(settings_file.read_text(encoding="utf-8")),
-                    {"permissions": {"allow": [f"read_file({fake_nix})"]}},
+                    {
+                        "permissions": {
+                            "allow": [
+                                f"read_file({fake_nix})",
+                                f"write_file({ws / '.git'})",
+                            ]
+                        }
+                    },
                 )
 
-            # Without /nix/store (e.g. Ubuntu worker), settings.json is not created.
+            # On Ubuntu main chat (no /nix/store, cwd == workspace), settings.json is not created.
             missing_nix = root / "no-nix-store"
             ubuntu_root = root / "profiles-ubuntu"
             ubuntu_script = script.replace("/home/runner/.agy-chats", str(ubuntu_root))
-            ubuntu_script = ubuntu_script.replace("[ -d /nix/store ]", f"[ -d {shlex.quote(str(missing_nix))} ]")
+            ubuntu_script = ubuntu_script.replace(
+                '"$dir/settings.json" "$PWD" /home/runner/workspace',
+                f'"$dir/settings.json" {shlex.quote(str(ws))} {shlex.quote(str(ws))} {shlex.quote(str(missing_nix))}',
+            )
             ubuntu_script = ubuntu_script.replace("/usr/local/bin/agy acp", """
                 read -r line
                 test "$line" = rpc

@@ -74,24 +74,88 @@ PROFILE
     touch /run/ai-agy-profile-loaded
 fi
 """
-# Ensures NixOS system and store paths are mounted read-only inside agy's
-# Linux pivot_root sandbox so /proc/self/exe (dynamic linker) and tools resolve.
+# Ensures NixOS system/store paths (read-only) and chat worktree common .git
+# directories (read-write) are mounted inside agy's Linux pivot_root sandbox.
 AGY_NIX_SANDBOX_PATHS = (
     "/nix/store",
     "/run/current-system",
     "/nix/var/nix/profiles",
 )
-AGY_NIX_SETTINGS = (
+AGY_SANDBOX_SETTINGS = (
     """
 import json, os, sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
-paths = sys.argv[2:] or """
+cwd_arg = sys.argv[2] if len(sys.argv) > 2 else ''
+workspace_arg = sys.argv[3] if len(sys.argv) > 3 else ''
+nix_paths = sys.argv[4:] or """
     + repr(list(AGY_NIX_SANDBOX_PATHS))
     + """
-rules = [f'read_file({p})' for p in paths if os.path.exists(p)]"""
+rules = [f'read_file({p})' for p in nix_paths if os.path.exists(p)]"""
 ) + """
+
+def worktree_git_dirs(cwd_str, ws_str):
+    if not cwd_str or not ws_str:
+        return []
+    cwd_path = Path(cwd_str).resolve()
+    ws_path = Path(ws_str).resolve()
+    if cwd_path == ws_path or not cwd_path.is_dir() or not ws_path.is_dir():
+        return []
+    candidates = [cwd_path]
+    try:
+        children = sorted(cwd_path.iterdir(), key=lambda p: p.name)
+    except OSError:
+        children = []
+    for child in children:
+        if not child.is_symlink() and child.is_dir():
+            candidates.append(child)
+    found = []
+    for repo in candidates:
+        dotgit = repo / '.git'
+        if dotgit.is_symlink() or not dotgit.is_file():
+            continue
+        try:
+            lines = dotgit.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            continue
+        if not lines or not lines[0].startswith('gitdir:'):
+            continue
+        raw = lines[0][len('gitdir:'):].strip()
+        if not raw:
+            continue
+        gitdir = (repo / raw).resolve()
+        if not gitdir.is_dir():
+            continue
+        common = gitdir
+        commondir_file = gitdir / 'commondir'
+        if not commondir_file.is_symlink() and commondir_file.is_file():
+            try:
+                raw_common = commondir_file.read_text(encoding='utf-8', errors='replace').strip()
+            except OSError:
+                raw_common = ''
+            if raw_common:
+                common = (gitdir / raw_common).resolve()
+        if common.name != '.git' or common.is_symlink() or not common.is_dir():
+            continue
+        parent = common.parent
+        allowed_parent = (
+            parent == ws_path
+            or (parent.parent == ws_path and not parent.is_symlink())
+        )
+        if not allowed_parent:
+            continue
+        worktrees_dir = common / 'worktrees'
+        if gitdir != common and worktrees_dir not in gitdir.parents:
+            continue
+        s = str(common)
+        if s not in found:
+            found.append(s)
+    return found
+
+for git_common in worktree_git_dirs(cwd_arg, workspace_arg):
+    rules.append(f'write_file({git_common})')
+
 if not rules or path.is_symlink():
     sys.exit(0)
 data = {}
@@ -769,9 +833,7 @@ def connect(p, access=None, chat_id="main"):
         umask 077
         dir="$HOME/.gemini/antigravity-cli"
         mkdir -p "$dir"
-        if [ -d /nix/store ]; then
-            python3 -I -c """ + shlex.quote(AGY_NIX_SETTINGS) + """ "$dir/settings.json" </dev/null
-        fi
+        python3 -I -c """ + shlex.quote(AGY_SANDBOX_SETTINGS) + """ "$dir/settings.json" "$PWD" /home/runner/workspace </dev/null
         token="$dir/antigravity-oauth-token"
         trap 'rm -f -- "$token" "$token-unified" "$token-unified-session"' EXIT
         rm -f -- "$token" "$token-unified" "$token-unified-session"
