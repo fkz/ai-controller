@@ -34,6 +34,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import uuid
 
@@ -1000,7 +1001,18 @@ def start(p):
         if fresh:
             p.update(instance=uuid.uuid4().hex, vm=None)
             checkpoint("starting")
-            server = worker.create(p)
+            try:
+                server = worker.create(p)
+            except Exception as exc:
+                if (
+                    isinstance(exc, ValueError)
+                    or (isinstance(exc, worker.CloudError) and 400 <= exc.status < 500)
+                    or (isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500)
+                ):
+                    for k in ("instance", "vm", "ip", "from_snapshot"):
+                        p.pop(k, None)
+                    checkpoint("off")
+                raise
         else:
             server = worker.find(p)
             if not server:
@@ -4222,6 +4234,22 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, result)
         except AgentError as exc:
             self.reply(502, {"error": str(exc)})
+        except worker.CloudError as exc:
+            print(
+                "Cloud operation failed",
+                exc.method,
+                exc.resource,
+                exc.status,
+                exc.code,
+                flush=True,
+            )
+            self.reply(
+                502,
+                {
+                    "error": str(exc),
+                    "detail": "Check project status and VM billing",
+                },
+            )
         except account.LoginRequired as exc:
             self.reply(409, {"error": str(exc)})
         except Conflict as exc:

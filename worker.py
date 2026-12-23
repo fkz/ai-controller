@@ -12,6 +12,7 @@ import shlex
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import urllib.parse
 
@@ -227,6 +228,41 @@ def secret(name):
     return value
 
 
+class CloudError(Exception):
+    """Structured Hetzner Cloud API error without sensitive request metadata."""
+
+    def __init__(self, status, code="", message="", *, resource="servers", method="GET"):
+        self.status = int(status)
+        self.code = str(code or "").strip()
+        self.message = " ".join(str(message or "").split())[:240]
+        self.resource = resource
+        self.method = method
+        label = f"Hetzner HTTP {self.status}"
+        if self.code:
+            label += f" ({self.code})"
+        if self.message:
+            label += f": {self.message}"
+        super().__init__(label)
+
+
+def _parse_cloud_error(exc, *, resource="servers", method="GET"):
+    code = ""
+    message = ""
+    try:
+        raw = exc.read(16384)
+        if raw:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            err = data.get("error") if isinstance(data, dict) else None
+            if isinstance(err, dict):
+                code = str(err.get("code") or "")
+                message = str(err.get("message") or "")
+    except Exception:
+        pass
+    if not message and getattr(exc, "reason", None):
+        message = str(exc.reason)
+    return CloudError(exc.code, code, message, resource=resource, method=method)
+
+
 def cloud(method, path, body=None, *, resource="servers"):
     req = urllib.request.Request(
         "https://api.hetzner.cloud/v1/" + resource + path,
@@ -237,8 +273,14 @@ def cloud(method, path, body=None, *, resource="servers"):
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=40) as response:
-        return None if response.status == 204 else json.load(response)
+    try:
+        with urllib.request.urlopen(req, timeout=40) as response:
+            return None if response.status == 204 else json.load(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            raise _parse_cloud_error(exc, resource=resource, method=method) from None
+        finally:
+            exc.close()
 
 
 def find(p):
@@ -377,25 +419,72 @@ def _wait_action(action_id, timeout=600):
         time.sleep(2)
 
 
-def find_snapshot(spec):
+_server_type_lock = threading.Lock()
+_server_type_cache = {}
+
+
+def _server_type_info(server_type):
+    with _server_type_lock:
+        if server_type in _server_type_cache:
+            return _server_type_cache[server_type]
+    rows = cloud(
+        "GET",
+        "?" + urllib.parse.urlencode({"name": server_type}),
+        resource="server_types",
+    ).get("server_types", [])
+    match = next((st for st in rows if st.get("name") == server_type), None)
+    if not match:
+        return None, None
+    info = (match.get("disk"), match.get("architecture"))
+    with _server_type_lock:
+        _server_type_cache[server_type] = info
+    return info
+
+
+def _list_snapshots(spec):
     if not snapshot_enabled(spec):
-        return None
+        return []
     labels = _snapshot_labels(spec)
     selector = ",".join(f"{k}={v}" for k, v in labels.items())
     query = urllib.parse.urlencode(
         {"type": "snapshot", "status": "available", "label_selector": selector}
     )
     images = cloud("GET", "?" + query, resource="images").get("images", [])
-    matches = [
+    return [
         img
         for img in images
         if img.get("status") == "available"
         and all((img.get("labels") or {}).get(k) == v for k, v in labels.items())
     ]
+
+
+def _select_snapshot(matches, server_type=None):
     if not matches:
         return None
-    matches.sort(key=lambda img: img.get("created") or "", reverse=True)
-    return matches[0]["id"]
+    compatible = matches
+    if server_type and any(
+        img.get("disk_size") is not None or img.get("architecture") is not None
+        for img in matches
+    ):
+        st_disk, st_arch = _server_type_info(server_type)
+        compatible = [
+            img
+            for img in matches
+            if (st_arch is None or img.get("architecture") in (None, st_arch))
+            and (
+                st_disk is None
+                or img.get("disk_size") is None
+                or img["disk_size"] <= st_disk
+            )
+        ]
+    if not compatible:
+        return None
+    compatible = sorted(compatible, key=lambda img: img.get("created") or "", reverse=True)
+    return int(compatible[0]["id"])
+
+
+def find_snapshot(spec, server_type=None):
+    return _select_snapshot(_list_snapshots(spec), server_type=server_type)
 
 
 def _cleanup_old_snapshots(project_id, keep_id):
@@ -453,42 +542,113 @@ def create_snapshot(p, spec, installer_ssh):
     return image_id
 
 
+def server_types(spec):
+    primary = (spec.get("serverType") or os.getenv("SERVER_TYPE", "cx23")).strip()
+    candidates = [primary]
+    for item in spec.get("fallbackServerTypes") or ():
+        if isinstance(item, str):
+            name = item.strip()
+            if name and name not in candidates:
+                candidates.append(name)
+    return candidates
+
+
+def _is_unavailable_error(exc):
+    return isinstance(exc, CloudError) and (
+        exc.code in ("resource_unavailable", "placement_error")
+        or exc.status == 412
+    )
+
+
 def create(p):
     spec = specs.get(p["id"], {})
-    setup = CODEX_SETUP + "\n" + ANTIGRAVITY_SETUP
-    if spec.get("packages"):
-        setup += "\n    apt-get install -y -- " + shlex.join(spec["packages"])
-    boot = dict(image="ubuntu-24.04", user_data=BOOT.format(
-        setup=setup, key=SSH_KEY.with_suffix(".pub").read_text().strip()))
+    nixos = is_nixos(spec)
     p.pop("from_snapshot", None)
-    if is_nixos(spec):
+    fw_id = None
+    snapshots = []
+    ubuntu_boot = None
+    if nixos:
         fw_id = worker_firewall(controller_address(spec))
-        snap_id = find_snapshot(spec)
-        if snap_id is not None:
-            p["from_snapshot"] = True
-            boot = dict(
-                image=str(snap_id),
-                firewalls=[dict(firewall=fw_id)],
-                public_net=dict(enable_ipv4=True, enable_ipv6=False),
-            )
+        snapshots = _list_snapshots(spec)
+    else:
+        setup = CODEX_SETUP + "\n" + ANTIGRAVITY_SETUP
+        if spec.get("packages"):
+            setup += "\n    apt-get install -y -- " + shlex.join(spec["packages"])
+        ubuntu_boot = dict(
+            image="ubuntu-24.04",
+            user_data=BOOT.format(
+                setup=setup, key=SSH_KEY.with_suffix(".pub").read_text().strip()
+            ),
+        )
+    ssh_key_id = registered_key()
+    location = spec.get("location", os.getenv("LOCATION", "hel1"))
+    candidates = server_types(spec)
+    tried = []
+    for idx, server_type in enumerate(candidates):
+        tried.append(server_type)
+        if nixos:
+            snap_id = _select_snapshot(snapshots, server_type)
+            if snap_id is not None:
+                p["from_snapshot"] = True
+                boot = dict(
+                    image=snap_id,
+                    firewalls=[dict(firewall=fw_id)],
+                    public_net=dict(enable_ipv4=True, enable_ipv6=False),
+                )
+            else:
+                p.pop("from_snapshot", None)
+                boot = dict(
+                    image="ubuntu-24.04",
+                    firewalls=[dict(firewall=fw_id)],
+                    public_net=dict(enable_ipv4=True, enable_ipv6=False),
+                    user_data="#cloud-config\ndisable_root: false\nwrite_files:\n"
+                              "  - path: /etc/ai-instance\n"
+                              f"    content: '{p['instance']}'\n",
+                )
         else:
-            boot = dict(image="ubuntu-24.04", firewalls=[dict(firewall=fw_id)],
-                        public_net=dict(enable_ipv4=True, enable_ipv6=False),
-                        user_data="#cloud-config\ndisable_root: false\nwrite_files:\n"
-                                  "  - path: /etc/ai-instance\n"
-                                  f"    content: '{p['instance']}'\n")
-    return cloud(
-        "POST",
-        "",
-        dict(
-            name="ai-" + p["instance"],
-            **boot,
-            ssh_keys=[registered_key()],
-            server_type=spec.get("serverType", os.getenv("SERVER_TYPE", "cx23")),
-            location=spec.get("location", os.getenv("LOCATION", "hel1")),
-            labels={"ai-project": p["id"], "ai-instance": p["instance"]},
-        ),
-    )["server"]
+            boot = ubuntu_boot
+        try:
+            server = cloud(
+                "POST",
+                "",
+                dict(
+                    name="ai-" + p["instance"],
+                    **boot,
+                    ssh_keys=[ssh_key_id],
+                    server_type=server_type,
+                    location=location,
+                    labels={"ai-project": p["id"], "ai-instance": p["instance"]},
+                ),
+            )["server"]
+            if idx > 0:
+                print(
+                    f"Worker {p['id']}: fell back from {candidates[0]} to {server_type} in {location}",
+                    flush=True,
+                )
+            return server
+        except CloudError as exc:
+            p.pop("from_snapshot", None)
+            if idx + 1 < len(candidates) and _is_unavailable_error(exc):
+                print(
+                    f"Worker {p['id']}: server type {server_type} unavailable in {location} "
+                    f"({exc.status} {exc.code}); trying fallback {candidates[idx + 1]}",
+                    flush=True,
+                )
+                continue
+            if len(tried) > 1 and _is_unavailable_error(exc):
+                detail = (
+                    f"{exc.message} (tried {', '.join(tried)} in {location})"
+                    if exc.message
+                    else f"tried {', '.join(tried)} in {location}"
+                )
+                raise CloudError(
+                    exc.status,
+                    exc.code,
+                    detail,
+                    resource=exc.resource,
+                    method=exc.method,
+                ) from None
+            raise
 
 
 def ssh(p, command):

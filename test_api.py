@@ -134,6 +134,35 @@ class Lifecycle(unittest.TestCase):
             backup.assert_not_called()
             self.assertEqual(api.projects()[pid]["status"], "off")
 
+    def test_start_resets_status_on_4xx_cloud_error_and_keeps_starting_on_5xx(self):
+        pid = self.call("", {"name": "signal"}, 201)["id"]
+        unavail = worker.CloudError(412, "resource_unavailable", "error during placement")
+        server_err = worker.CloudError(500, "server_error", "internal failure")
+        with patch.object(worker, "secret", return_value="key"), patch.object(
+            worker, "create", side_effect=[unavail, server_err]
+        ) as create, patch.object(worker, "find", return_value=None) as find:
+            res = self.call(f"/{pid}/start", {}, 502)
+            self.assertEqual(
+                res["error"],
+                "Hetzner HTTP 412 (resource_unavailable): error during placement",
+            )
+            proj = api.projects()[pid]
+            self.assertEqual(proj["status"], "off")
+            self.assertNotIn("instance", proj)
+
+            res2 = self.call(f"/{pid}/start", {}, 502)
+            self.assertEqual(
+                res2["error"],
+                "Hetzner HTTP 500 (server_error): internal failure",
+            )
+            self.assertEqual(api.projects()[pid]["status"], "starting")
+            self.assertEqual(create.call_count, 2)
+            find.assert_not_called()
+
+            res3 = self.call(f"/{pid}/start", {}, 409)
+            self.assertIn("No VM found", res3["error"])
+            find.assert_called_once()
+
     def test_chat_name(self):
         pid = self.call("", {"name": "demo"}, 201)["id"]
         path = "/" + pid

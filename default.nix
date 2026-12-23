@@ -106,6 +106,11 @@ in {
           name = lib.mkOption { type = str; default = name; };
           newChat = lib.mkOption { type = enum [ "worktree" "empty" ]; default = "worktree"; };
           serverType = lib.mkOption { type = str; default = "cx23"; };
+          fallbackServerTypes = lib.mkOption {
+            type = listOf str;
+            default = [];
+            description = "Fallback Hetzner server types tried in order if serverType is unavailable in the chosen location.";
+          };
           location = lib.mkOption { type = str; default = "hel1"; };
           packages = lib.mkOption {
             type = listOf (strMatching "[a-z0-9][a-z0-9+.-]*");

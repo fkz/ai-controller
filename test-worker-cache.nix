@@ -14,8 +14,12 @@ let
             publicKey = "test.cachix.org-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
           };
           projects.one = {};
-          projects.two.vm.configuration = { pkgs, ... }: {
-            environment.systemPackages = [ pkgs.hello ];
+          projects.two = {
+            serverType = "cx43";
+            fallbackServerTypes = [ "cx23" ];
+            vm.configuration = { pkgs, ... }: {
+              environment.systemPackages = [ pkgs.hello ];
+            };
           };
         };
       }
@@ -27,6 +31,9 @@ let
   inputs = builtins.attrNames (builtins.getContext aiWorkerManifest.text);
 in
 assert manifest.one.location == "hel1";
+assert manifest.one.fallbackServerTypes == [];
+assert manifest.two.serverType == "cx43";
+assert manifest.two.fallbackServerTypes == [ "cx23" ];
 assert !(builtins.hasAttr "image" manifest.one);
 assert !(builtins.hasAttr "image" manifest.two);
 assert !(builtins.hasAttr "base" artifacts);

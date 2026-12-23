@@ -1,7 +1,9 @@
+import io
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
+import urllib.error
 
 import worker
 
@@ -12,6 +14,7 @@ class IPv4Worker(unittest.TestCase):
         (root / "worker.pub").write_text("ssh-ed25519 test")
         self.enterContext(patch.object(worker, "SSH_KEY", root / "worker"))
         self.enterContext(patch.object(worker, "registered_key", return_value=7))
+        self.enterContext(patch.dict(worker._server_type_cache, {}, clear=True))
         self.cloud = self.enterContext(patch.object(worker, "cloud"))
         self.project = dict(id="demo", instance="abc", vm=42, ip="1.1.1.1")
         self.server = dict(id=42, public_net=dict(ipv4={"ip": "1.1.1.1"}, ipv6=None))
@@ -237,5 +240,139 @@ class IPv4Worker(unittest.TestCase):
         worker.create(self.project)
         self.assertTrue(self.project.get("from_snapshot"))
         payload = self.cloud.call_args.args[2]
-        self.assertEqual(payload["image"], "777")
+        self.assertEqual(payload["image"], 777)
         self.assertNotIn("user_data", payload)
+
+    def test_snapshot_filters_by_disk_size_and_architecture(self):
+        target = "/nix/store/" + "e" * 32 + "-nixos-system-demo-26.05"
+        worker.specs["demo"].pop("image")
+        worker.specs["demo"]["targetSystem"] = target
+        worker.specs["demo"]["snapshots"] = True
+        worker.specs["demo"]["serverType"] = "cx43"
+        expected_labels = worker._snapshot_labels(worker.specs["demo"])
+
+        images = [
+            {
+                "id": 801,
+                "status": "available",
+                "created": "2026-12-23T10:00:00+00:00",
+                "disk_size": 40,
+                "architecture": "arm",
+                "labels": expected_labels,
+            },
+            {
+                "id": 802,
+                "status": "available",
+                "created": "2026-12-23T09:00:00+00:00",
+                "disk_size": 40,
+                "architecture": "x86",
+                "labels": expected_labels,
+            },
+        ]
+        self.cloud.side_effect = [
+            {"images": images},
+            {"server_types": [{"name": "cx43", "disk": 160, "architecture": "x86"}]},
+        ]
+        self.assertEqual(worker.find_snapshot(worker.specs["demo"], "cx43"), 802)
+
+    def test_server_type_fallback_on_unavailable_and_skips_oversized_snapshot(self):
+        target = "/nix/store/" + "f" * 32 + "-nixos-system-demo-26.05"
+        worker.specs["demo"].pop("image")
+        worker.specs["demo"]["targetSystem"] = target
+        worker.specs["demo"]["snapshots"] = True
+        worker.specs["demo"]["serverType"] = "cx43"
+        worker.specs["demo"]["fallbackServerTypes"] = ["cx23"]
+        expected_labels = worker._snapshot_labels(worker.specs["demo"])
+
+        fw = self.firewall()
+        snap_160 = {
+            "id": 999,
+            "status": "available",
+            "created": "2026-12-23T09:00:00+00:00",
+            "disk_size": 160,
+            "architecture": "x86",
+            "labels": expected_labels,
+        }
+        unavail = worker.CloudError(412, "resource_unavailable", "error during placement")
+        self.cloud.side_effect = [
+            {"firewalls": [fw]},
+            {"images": [snap_160]},
+            {"server_types": [{"name": "cx43", "disk": 160, "architecture": "x86"}]},
+            unavail,
+            {"server_types": [{"name": "cx23", "disk": 40, "architecture": "x86"}]},
+            {"server": self.server},
+        ]
+        server = worker.create(self.project)
+        self.assertEqual(server["id"], 42)
+        self.assertFalse(self.project.get("from_snapshot"))
+        first_create = self.cloud.call_args_list[3].args[2]
+        second_create = self.cloud.call_args_list[5].args[2]
+        self.assertEqual(first_create["server_type"], "cx43")
+        self.assertEqual(first_create["image"], 999)
+        self.assertEqual(second_create["server_type"], "cx23")
+        self.assertEqual(second_create["image"], "ubuntu-24.04")
+        self.assertIn("user_data", second_create)
+
+    def test_server_type_no_fallback_on_quota_error(self):
+        worker.specs["demo"]["serverType"] = "cx43"
+        worker.specs["demo"]["fallbackServerTypes"] = ["cx23"]
+        fw = self.firewall()
+        quota = worker.CloudError(403, "resource_limit_exceeded", "project limit exceeded")
+        self.cloud.side_effect = [{"firewalls": [fw]}, quota]
+        with self.assertRaises(worker.CloudError) as ctx:
+            worker.create(self.project)
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(ctx.exception.code, "resource_limit_exceeded")
+        self.assertEqual(self.cloud.call_count, 2)
+
+    def test_server_type_all_fallbacks_unavailable_reports_tried_types(self):
+        worker.specs["demo"]["serverType"] = "cx43"
+        worker.specs["demo"]["fallbackServerTypes"] = ["cx23", "cpx42"]
+        fw = self.firewall()
+        unavail = worker.CloudError(412, "resource_unavailable", "error during placement")
+        placement = worker.CloudError(422, "placement_error", "no host available")
+        self.cloud.side_effect = [{"firewalls": [fw]}, unavail, placement, unavail]
+        with self.assertRaises(worker.CloudError) as ctx:
+            worker.create(self.project)
+        self.assertEqual(ctx.exception.status, 412)
+        self.assertEqual(ctx.exception.code, "resource_unavailable")
+        self.assertIn("cx43, cx23, cpx42", str(ctx.exception))
+        self.assertIn("fsn1", str(ctx.exception))
+
+
+class CloudErrorParsing(unittest.TestCase):
+    def test_cloud_wraps_hetzner_http_error(self):
+        body = io.BytesIO(
+            b'{"error":{"code":"resource_unavailable","message":"error during placement"}}'
+        )
+        err = urllib.error.HTTPError(
+            "https://api.hetzner.cloud/v1/servers", 412, "Precondition Failed", {}, body
+        )
+        with patch.object(worker, "secret", return_value="tok"), patch.object(
+            worker.urllib.request, "urlopen", side_effect=err
+        ):
+            with self.assertRaises(worker.CloudError) as ctx:
+                worker.cloud("POST", "", {"name": "test"})
+        self.assertEqual(ctx.exception.status, 412)
+        self.assertEqual(ctx.exception.code, "resource_unavailable")
+        self.assertEqual(
+            str(ctx.exception),
+            "Hetzner HTTP 412 (resource_unavailable): error during placement",
+        )
+
+    def test_cloud_wraps_non_json_http_error(self):
+        err = urllib.error.HTTPError(
+            "https://api.hetzner.cloud/v1/servers",
+            503,
+            "Service Unavailable",
+            {},
+            io.BytesIO(b"upstream unavailable"),
+        )
+        with patch.object(worker, "secret", return_value="tok"), patch.object(
+            worker.urllib.request, "urlopen", side_effect=err
+        ):
+            with self.assertRaises(worker.CloudError) as ctx:
+                worker.cloud("POST", "", {"name": "test"})
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertEqual(ctx.exception.code, "")
+        self.assertEqual(str(ctx.exception), "Hetzner HTTP 503: Service Unavailable")

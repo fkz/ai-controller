@@ -293,6 +293,7 @@ services.ai-controller.projects = {
       branch = "main";
     };
     serverType = "cx23";
+    fallbackServerTypes = [ "cpx22" ];
     location = "hel1";
     packages = [ "ripgrep" "jq" ];
   };
@@ -319,6 +320,7 @@ services.ai-controller = {
   };
   projects.werkstatt = {
     serverType = "cx23";
+    fallbackServerTypes = [ "cpx22" ];
     location = "hel1";
     vm.configuration = { pkgs, ... }: {
       environment.systemPackages = [ pkgs.nodejs ];
