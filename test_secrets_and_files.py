@@ -910,6 +910,89 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
             self.call(f"/{pid}/scripts", {"action": "disable", "name": "deploy-prod"})
             self.assertEqual(self.call(f"/{pid}/scripts")["enabled"], [])
 
+    def test_secrets_list_includes_associated_projects_and_scripts(self):
+        p = self.call("", {"name": "alpha-proj"}, 201)
+        pid = p["id"]
+        for name, val in (
+            ("both-secret", "val-both"),
+            ("script-only", "val-script"),
+            ("project-only", "val-project"),
+            ("unused-secret", "val-unused"),
+        ):
+            self.call("/secrets", {"action": "set", "name": name, "content": val})
+
+        self.call(f"/{pid}/secrets", {"action": "grant", "name": "both-secret"})
+        self.call(f"/{pid}/secrets", {"action": "grant", "name": "project-only"})
+
+        scripts_file = self.tmp / "assoc-scripts.json"
+        scripts_file.write_text(
+            json.dumps(
+                {
+                    "zeta-deploy": {
+                        "target": "worker",
+                        "secrets": ["both-secret", "script-only"],
+                        "content": "#!/bin/sh\necho z\n",
+                    },
+                    "alpha-check": {
+                        "target": "controller",
+                        "secrets": ["both-secret"],
+                        "content": "#!/bin/sh\necho a\n",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with patch.dict(os.environ, {"AI_SCRIPTS": str(scripts_file)}):
+            server_items = {item["name"]: item for item in self.call("/secrets")}
+            self.assertEqual(
+                server_items["both-secret"]["projects"],
+                [{"id": pid, "name": "alpha-proj"}],
+            )
+            self.assertEqual(
+                server_items["both-secret"]["scripts"],
+                [
+                    {"name": "alpha-check", "target": "controller"},
+                    {"name": "zeta-deploy", "target": "worker"},
+                ],
+            )
+            self.assertEqual(server_items["script-only"]["projects"], [])
+            self.assertEqual(
+                server_items["script-only"]["scripts"],
+                [{"name": "zeta-deploy", "target": "worker"}],
+            )
+            self.assertEqual(
+                server_items["project-only"]["projects"],
+                [{"id": pid, "name": "alpha-proj"}],
+            )
+            self.assertEqual(server_items["project-only"]["scripts"], [])
+            self.assertEqual(server_items["unused-secret"]["projects"], [])
+            self.assertEqual(server_items["unused-secret"]["scripts"], [])
+
+            # Project secrets view also annotates available secrets with associated scripts
+            proj_view = self.call(f"/{pid}/secrets")
+            proj_avail = {item["name"]: item for item in proj_view["available"]}
+            self.assertEqual(
+                proj_avail["both-secret"]["scripts"],
+                [
+                    {"name": "alpha-check", "target": "controller"},
+                    {"name": "zeta-deploy", "target": "worker"},
+                ],
+            )
+            self.assertEqual(
+                proj_avail["script-only"]["scripts"],
+                [{"name": "zeta-deploy", "target": "worker"}],
+            )
+            self.assertEqual(proj_avail["project-only"]["scripts"], [])
+
+            # MCP list_secrets must NOT expose controller script bindings to the agent
+            mcp_view = api.mcp_list_secrets(pid)
+            for group in ("granted", "available"):
+                for entry in mcp_view[group]:
+                    self.assertNotIn("scripts", entry)
+            self.assertNotIn("alpha-check", json.dumps(mcp_view))
+            self.assertNotIn("zeta-deploy", json.dumps(mcp_view))
+
     def test_worker_isolated_script_runner_and_vm_guard(self):
         self.call(
             "/secrets",

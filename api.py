@@ -1238,6 +1238,16 @@ def sync_running_projects_for_secret(name, *, deleted=False):
                 print("Secret sync failed", pid, type(exc).__name__, flush=True)
 
 
+def _scripts_by_secret():
+    usage = {}
+    for script in scripts_store.list_metadata(include_content=False):
+        for sname in script.get("secrets", []):
+            usage.setdefault(sname, []).append(
+                {"name": script["name"], "target": script["target"]}
+            )
+    return usage
+
+
 def list_server_secrets_public():
     all_projects = projects()
     usage_by_secret = {}
@@ -1246,9 +1256,11 @@ def list_server_secrets_public():
             usage_by_secret.setdefault(name, []).append(
                 {"id": pid, "name": p["name"]}
             )
+    scripts_by_secret = _scripts_by_secret()
     items = secrets_store.list_metadata()
     for item in items:
         item["projects"] = usage_by_secret.get(item["name"], [])
+        item["scripts"] = scripts_by_secret.get(item["name"], [])
     return items
 
 
@@ -3973,11 +3985,15 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError as exc:
                         return self.reply(400, {"error": str(exc)})
                 if action == "secrets":
+                    scripts_by_secret = _scripts_by_secret()
+                    available = secrets_store.list_metadata()
+                    for item in available:
+                        item["scripts"] = scripts_by_secret.get(item["name"], [])
                     return self.reply(
                         200,
                         {
                             "granted": sorted(p.get("secrets", [])),
-                            "available": secrets_store.list_metadata(),
+                            "available": available,
                             "vmRunning": p["status"] == "running",
                             "directory": secrets_store.VM_SECRETS_DIR,
                         },

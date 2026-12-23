@@ -2236,8 +2236,11 @@ function renderProjectSecretsView(data,p,feed){
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
       const meta=el('div','','secret-meta')
       meta.append(el('code',dir+'/'+name))
-      if(item)meta.append(el('span',formatBytes(item.size)))
-      else meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
+      if(item){
+        meta.append(el('span',formatBytes(item.size)))
+        const usedScripts=secretScriptNames(item)
+        if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
+      }else meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
       col.append(meta)
       const acts=el('div','','secret-actions')
       if(navigator.clipboard?.writeText){
@@ -2281,7 +2284,11 @@ function renderProjectSecretsView(data,p,feed){
       if(item.readonly)title.append(el('span','Server','secret-pill'))
       col.append(title)
       if(item.description)col.append(el('div',item.description,'secret-desc'))
-      col.append(el('div',formatBytes(item.size),'secret-meta'))
+      const meta=el('div','','secret-meta')
+      meta.append(el('span',formatBytes(item.size)))
+      const usedScripts=secretScriptNames(item)
+      if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
+      col.append(meta)
       const grant=el('button','Freigeben','primary')
       grant.type='button'
       grant.onclick=async()=>{
@@ -3009,6 +3016,18 @@ function resetServerSecretForm(){
   $('serverSecretCancel').hidden=true
   $('serverSecretSubmit').textContent='Secret speichern'
 }
+function secretScriptNames(item){
+  return (item?.scripts||[]).map(sc=>typeof sc==='string'?sc:sc?.name).filter(Boolean)
+}
+function formatServerSecretMeta(item){
+  const parts=[formatBytes(item.size)]
+  const usedProjects=(item.projects||[]).map(pr=>pr.name).filter(Boolean)
+  const usedScripts=secretScriptNames(item)
+  if(usedProjects.length)parts.push('Projekte: '+usedProjects.join(', '))
+  if(usedScripts.length)parts.push('Skripte: '+usedScripts.join(', '))
+  if(!usedProjects.length&&!usedScripts.length)parts.push('Noch keinem Projekt oder Skript zugeordnet')
+  return parts.join(' · ')
+}
 function renderServerSecrets(){
   const list=$('serverSecretsList')
   if(!serverSecrets.length){
@@ -3023,8 +3042,7 @@ function renderServerSecrets(){
     if(item.readonly)title.append(el('span','Server','secret-pill'))
     col.append(title)
     if(item.description)col.append(el('div',item.description,'secret-desc'))
-    const used=(item.projects||[]).map(pr=>pr.name).join(', ')
-    const meta=el('div',formatBytes(item.size)+(used?' · Freigegeben für: '+used:' · Noch keinem Projekt freigegeben'),'secret-meta')
+    const meta=el('div',formatServerSecretMeta(item),'secret-meta')
     col.append(meta)
     const acts=el('div','','secret-actions')
     if(!item.readonly){
@@ -3047,7 +3065,11 @@ function renderServerSecrets(){
       const del=el('button','Löschen','danger-btn')
       del.type='button'
       del.onclick=async()=>{
-        if(!confirm('Secret „'+item.name+'“ wirklich vom Controller löschen und allen Projekten entziehen?'))return
+        const scriptNames=secretScriptNames(item)
+        const confirmMsg=scriptNames.length
+          ?'Secret „'+item.name+'“ wirklich vom Controller löschen? Es wird allen Projekten entzogen und fehlt anschließend den Skripten: '+scriptNames.join(', ')+'.'
+          :'Secret „'+item.name+'“ wirklich vom Controller löschen und allen Projekten entziehen?'
+        if(!confirm(confirmMsg))return
         del.disabled=true
         $('secretsSettingsError').hidden=true
         try{

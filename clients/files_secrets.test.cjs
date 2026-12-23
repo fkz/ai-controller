@@ -160,3 +160,89 @@ test('formatRunSource and formatRunStatusBadge format cron and script run status
   assert.deepEqual({...ctx.formatRunStatusBadge({status:'running'})},{text:'Läuft …',cls:'running'})
   assert.deepEqual({...ctx.formatRunStatusBadge({status:'error'})},{text:'Fehler',cls:'err'})
 })
+
+test('formatServerSecretMeta and secret views display associated projects and scripts',()=>{
+  const makeEl=(tag,text='',cls='')=>{
+    const node={
+      tag,
+      textContent:text,
+      className:cls,
+      children:[],
+      attrs:{},
+      hidden:false,
+      append(...xs){for(const x of xs)this.children.push(typeof x==='string'?{textContent:x,children:[]}:x)},
+      replaceChildren(...xs){this.children=[];this.append(...xs)},
+      setAttribute(k,v){this.attrs[k]=v},
+      get lastChild(){return this.children[this.children.length-1]},
+    }
+    return node
+  }
+  const collectText=node=>!node?'':[node.textContent||'',...(node.children||[]).map(collectText)].filter(Boolean).join(' ')
+  const listNode=makeEl('div')
+  const confirmed=[]
+  const ctx=vm.createContext({
+    el:makeEl,
+    $:id=>id==='serverSecretsList'?listNode:makeEl('div'),
+    confirm:msg=>{confirmed.push(msg);return false},
+    navigator:{},
+    request:async()=>({}),
+    refresh(){},
+    openSettings(){},
+    loadServerSecrets(){},
+    lastView:'',
+  })
+  vm.runInContext(part('function formatBytes','let fileBrowser='),ctx)
+  vm.runInContext(part('function renderProjectSecretsView','function renderSecretQuestion'),ctx)
+  vm.runInContext(part('let serverSecrets=','async function loadServerSecrets'),ctx)
+
+  assert.equal(
+    ctx.formatServerSecretMeta({
+      size:28,
+      projects:[{id:'p1',name:'Werkstatt'}],
+      scripts:[{name:'deploy-prod',target:'controller'},{name:'check-issues',target:'controller'}],
+    }),
+    '28 B · Projekte: Werkstatt · Skripte: deploy-prod, check-issues'
+  )
+  assert.equal(
+    ctx.formatServerSecretMeta({size:10,projects:[{id:'p1',name:'Blog'}],scripts:[]}),
+    '10 B · Projekte: Blog'
+  )
+  assert.equal(
+    ctx.formatServerSecretMeta({size:12,projects:[],scripts:[{name:'nightly',target:'worker'}]}),
+    '12 B · Skripte: nightly'
+  )
+  assert.equal(
+    ctx.formatServerSecretMeta({size:5,projects:[],scripts:[]}),
+    '5 B · Noch keinem Projekt oder Skript zugeordnet'
+  )
+
+  ctx._seedSecrets=[
+    {name:'deploy-token',size:42,readonly:false,description:'Token',projects:[{id:'p1',name:'Werkstatt'}],scripts:[{name:'deploy-prod',target:'controller'}]},
+    {name:'script-only',size:16,readonly:false,description:'',projects:[],scripts:[{name:'nightly',target:'worker'}]},
+  ]
+  vm.runInContext('serverSecrets = _seedSecrets; renderServerSecrets()',ctx)
+  const renderedText=collectText(listNode)
+  assert.match(renderedText,/42 B · Projekte: Werkstatt · Skripte: deploy-prod/)
+  assert.match(renderedText,/16 B · Skripte: nightly/)
+
+  // Clicking delete on a secret bound to scripts warns about affected scripts
+  const delBtn=listNode.children[0].children[1].children[1]
+  delBtn.onclick()
+  assert.equal(confirmed.length,1)
+  assert.match(confirmed[0],/Skripten: deploy-prod/)
+
+  // Project secrets view shows associated scripts for both granted and ungranted server secrets
+  const feed=makeEl('div')
+  ctx.renderProjectSecretsView({
+    directory:'/home/runner/.secrets',
+    vmRunning:false,
+    granted:['deploy-token'],
+    available:[
+      {name:'deploy-token',size:42,readonly:false,scripts:[{name:'deploy-prod',target:'controller'}]},
+      {name:'script-only',size:16,readonly:false,scripts:[{name:'nightly',target:'worker'}]},
+    ],
+  },{id:'p1',name:'Werkstatt'},feed)
+  const projText=collectText(feed)
+  assert.match(projText,/Skripte: deploy-prod/)
+  assert.match(projText,/Skripte: nightly/)
+})
