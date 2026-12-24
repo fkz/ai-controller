@@ -1,0 +1,179 @@
+const test=require('node:test')
+const assert=require('node:assert/strict')
+const vm=require('node:vm')
+const fs=require('node:fs')
+const source=fs.readFileSync(__dirname+'/ui/app.js','utf8')
+
+function loadUsageHelpers(extra={}){
+  const make=(tag,text='',cls='')=>({
+    tag,text,cls,style:{},attrs:{},children:[],disabled:false,
+    append(...items){this.children.push(...items)},
+    setAttribute(k,v){this.attrs[k]=v}
+  })
+  const part=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)))
+  const selectedChats=new Map()
+  const calls=[]
+  const ctx=vm.createContext({
+    el:make,
+    current:'p1',
+    usage:true,
+    files:false,
+    secretsTab:false,
+    scriptsTab:false,
+    usageScope:'chat',
+    selectedChats,
+    fileBrowser:{scope:''},
+    chatId:()=>selectedChats.get('p1')||'main',
+    limitsNodes:()=>[make('div','LIMITS','quota-section')],
+    loadLimits(){calls.push('loadLimits')},
+    render(){calls.push('render')},
+    resetView(){calls.push('resetView')},
+    refreshView(){calls.push('refreshView')},
+    ...extra
+  })
+  vm.runInNewContext(part('const tabName=','function resetView(')+';this.viewKey=viewKey;',ctx)
+  vm.runInNewContext(part('function formatUsd','function formatBytes'),ctx)
+  return {ctx,calls,selectedChats}
+}
+
+function collectText(node){
+  if(!node)return ''
+  const parts=[node.text||'',...(node.children||[]).map(collectText)]
+  return parts.filter(Boolean).join(' ')
+}
+
+function findAll(nodes,pred){
+  const out=[]
+  const walk=n=>{
+    if(!n)return
+    if(pred(n))out.push(n)
+    for(const c of n.children||[])walk(c)
+  }
+  for(const n of Array.isArray(nodes)?nodes:[nodes])walk(n)
+  return out
+}
+
+test('formatUsd and formatBudgetPercent format edge values cleanly',()=>{
+  const {ctx}=loadUsageHelpers()
+  assert.equal(ctx.formatUsd(null),'–')
+  assert.equal(ctx.formatUsd(0),'0,00 $')
+  assert.equal(ctx.formatUsd(0.0004),'< 0,001 $')
+  assert.equal(ctx.formatUsd(0.004),'0,004 $')
+  assert.equal(ctx.formatUsd(1.42),'1,42 $')
+
+  assert.equal(ctx.formatBudgetPercent(null),'–')
+  assert.equal(ctx.formatBudgetPercent(0),'0 %')
+  assert.equal(ctx.formatBudgetPercent(0.04),'< 0,1 %')
+  assert.equal(ctx.formatBudgetPercent(3.45),'~3,5 %')
+  assert.equal(ctx.formatBudgetPercent(24.6),'~25 %')
+})
+
+test('viewKey includes chatId in chat scope and omits it in project scope',()=>{
+  const {ctx,selectedChats}=loadUsageHelpers()
+  assert.equal(ctx.viewKey(),'p1/usage?chatId=main')
+  selectedChats.set('p1','c2')
+  assert.equal(ctx.viewKey(),'p1/usage?chatId=c2')
+  ctx.setUsageScope('project')
+  assert.equal(ctx.viewKey(),'p1/usage')
+  ctx.setUsageScope('chat')
+  assert.equal(ctx.viewKey(),'p1/usage?chatId=c2')
+})
+
+test('usageViewNodes renders per-chat view with API cost and weekly budget heuristic',()=>{
+  const {ctx,calls,selectedChats}=loadUsageHelpers()
+  selectedChats.set('p1','c2')
+  const proj={
+    id:'p1',auth:'chatgpt',
+    chats:[
+      {id:'main',name:'Hauptchat',auth:'chatgpt'},
+      {id:'c2',name:'Refactor',auth:'chatgpt'}
+    ]
+  }
+  const data={
+    scope:'chat',
+    chatId:'c2',
+    measured:1,
+    vmSeconds:3600,
+    vmHours:1,
+    totals:{totalTokens:500000,inputTokens:200000,cachedReadTokens:200000,cachedWriteTokens:0,outputTokens:100000,thoughtTokens:20000},
+    cost:{currency:'USD',totalUsd:2.05,inputUsd:0.5,cachedReadUsd:0.05,cachedWriteUsd:0,outputUsd:1.5,pricedPrompts:1,fallbackPrompts:0,unpricedPrompts:0},
+    weeklyBudget:{
+      providers:[{
+        provider:'chatgpt',label:'ChatGPT (Codex)',plan:'Plus',
+        estimatedWeeklyUsd:100,source:'calibrated',
+        usd:2.05,percent:2.05,windowUsd:2.05,windowPercent:2.05
+      }],
+      apiKeyUsd:0,
+      hasSubscriptionUsage:true
+    },
+    prompts:[{
+      seq:10,chatId:'c2',chatName:'Refactor',time:1766400000,model:'gpt-5.4',auth:'chatgpt',
+      usage:{totalTokens:500000,inputTokens:200000,cachedReadTokens:200000,outputTokens:100000},
+      cost:{usd:2.05,rateModel:'gpt-5.4',fallback:false},
+      weeklyBudgetPercent:2.05
+    }]
+  }
+
+  const nodes=ctx.usageViewNodes(data,proj)
+  const text=nodes.map(collectText).join(' ')
+  assert.match(text,/Aktueller Chat · Refactor/)
+  assert.match(text,/Ganzes Projekt/)
+  assert.match(text,/≈ 2,05 \$/)
+  assert.match(text,/~2,1 %/)
+  assert.match(text,/Kalibriert aus aktuellem Wochenfenster/)
+  assert.doesNotMatch(text,/VM-Laufzeit/)
+  assert.doesNotMatch(text,/PRO CHAT/)
+
+  // Clicking "Ganzes Projekt" switches scope and refreshes view
+  const buttons=findAll(nodes,n=>n.tag==='button')
+  const projBtn=buttons.find(b=>b.text==='Ganzes Projekt')
+  assert.equal(projBtn.attrs['aria-pressed'],'false')
+  projBtn.onclick()
+  assert.equal(ctx.usageScope,'project')
+  assert.deepEqual(calls,['resetView','refreshView'])
+})
+
+test('usageViewNodes renders project view with clickable per-chat breakdown and API-key notice',()=>{
+  const {ctx,calls,selectedChats}=loadUsageHelpers({usageScope:'project'})
+  const proj={
+    id:'p1',auth:'api-key',
+    chats:[
+      {id:'main',name:'Hauptchat',auth:'api-key'},
+      {id:'c2',name:'Bugfix',auth:'api-key'}
+    ]
+  }
+  const data={
+    scope:'project',
+    chatId:null,
+    measured:2,
+    vmSeconds:5400,
+    vmHours:2,
+    totals:{totalTokens:300000,inputTokens:200000,cachedReadTokens:0,cachedWriteTokens:0,outputTokens:100000,thoughtTokens:null},
+    cost:{currency:'USD',totalUsd:2.0,inputUsd:0.5,cachedReadUsd:0,cachedWriteUsd:0,outputUsd:1.5,pricedPrompts:2,fallbackPrompts:0,unpricedPrompts:0},
+    weeklyBudget:{providers:[],apiKeyUsd:2.0,hasSubscriptionUsage:false},
+    chats:[
+      {chatId:'c2',name:'Bugfix',auth:'api-key',prompts:1,measured:1,totalTokens:200000,costUsd:1.4,weeklyBudgetPercent:null,lastTime:200},
+      {chatId:'main',name:'Hauptchat',auth:'api-key',prompts:1,measured:1,totalTokens:100000,costUsd:0.6,weeklyBudgetPercent:null,lastTime:100}
+    ],
+    prompts:[
+      {seq:1,chatId:'main',chatName:'Hauptchat',time:1766400000,model:'gpt-5.4',auth:'api-key',usage:{totalTokens:100000},cost:{usd:0.6},weeklyBudgetPercent:null},
+      {seq:2,chatId:'c2',chatName:'Bugfix',time:1766400100,model:'gpt-5.4',auth:'api-key',usage:{totalTokens:200000},cost:{usd:1.4},weeklyBudgetPercent:null}
+    ]
+  }
+
+  const nodes=ctx.usageViewNodes(data,proj)
+  const text=nodes.map(collectText).join(' ')
+  assert.match(text,/API-Kosten \(Schätzung\)/)
+  assert.match(text,/Nach Verbrauch/)
+  assert.match(text,/VM-Laufzeit/)
+  assert.match(text,/PRO CHAT/)
+  assert.match(text,/Bugfix/)
+
+  // Clicking a chat row opens that chat's usage view directly
+  const chatRows=findAll(nodes,n=>n.cls.includes('usage-chat-row'))
+  assert.equal(chatRows.length,2)
+  chatRows[0].onclick()
+  assert.equal(selectedChats.get('p1'),'c2')
+  assert.equal(ctx.usageScope,'chat')
+  assert.deepEqual(calls,['render','resetView','refreshView'])
+})

@@ -112,7 +112,7 @@ function renderModels(p,busy){
   level.disabled=busy||!levels.length
 }
 let account={state:'disconnected'}
-let seq = 0, config, projects = [], current, files = false, usage=false, secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
+let seq = 0, config, projects = [], current, files = false, usage=false, usageScope='chat', secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
 const slowLimit=1000, runningRequests=new Set()
 const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
@@ -449,6 +449,7 @@ function select(id,cid) {
   $('prompt').value=drafts.get(draftKey())||''
   files=false
   usage=false
+  usageScope='chat'
   secretsTab=false
   scriptsTab=false
   resetFileBrowser()
@@ -1250,7 +1251,7 @@ function show(data,p) {
   const filesChatsSnap=files?(p?.chats||[]).map(c=>[c.id,c.name,!!c.archived]):null
   const signature=isHistory
     ?null
-    :JSON.stringify([key,files,usage,secretsTab,scriptsTab,data,task?.requestId,limitsSnap,filesChatsSnap,files?filesScope():null])
+    :JSON.stringify([key,files,usage,usage?usageScope:null,secretsTab,scriptsTab,data,task?.requestId,limitsSnap,filesChatsSnap,files?filesScope():null])
   if(!isHistory&&signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
@@ -1284,28 +1285,7 @@ function show(data,p) {
   }
   const nodes=[]
   if(usage) {
-    nodes.push(...limitsNodes(()=>loadLimits(true),true))
-    const fmt=n=>n==null?'–':n.toLocaleString('de-DE')
-    const row=(label,n)=>{
-      const line=el('div','','file metric')
-      line.append(el('span',label),el('b',n))
-      nodes.push(line)
-    }
-    nodes.push(el('small','PROJEKT GESAMT'))
-    row('Gemessene Token',fmt(data.totals.totalTokens))
-    row('Prompts mit Messwert',data.measured+' / '+data.prompts.length)
-    row('Eingabe ohne Cache',fmt(data.totals.inputTokens))
-    row('Cache gelesen',fmt(data.totals.cachedReadTokens))
-    row('Cache geschrieben',fmt(data.totals.cachedWriteTokens))
-    row('Ausgabe',fmt(data.totals.outputTokens))
-    row('Reasoning',fmt(data.totals.thoughtTokens))
-    nodes.push(el('time','Reasoning kann in der Ausgabe enthalten sein. Fehlende Werte sind mit – markiert. Token entsprechen keinem festen Anteil am Abo.'))
-    row('VM-Laufzeit',fmt(Math.round(data.vmSeconds/60))+' min')
-    row('Angefangene VM-Stunden',fmt(data.vmHours))
-    nodes.push(el('small','EINZELNE AUFTRÄGE'))
-    for(const entry of [...data.prompts].reverse()){
-      row(new Date(entry.time*1000).toLocaleString('de-DE')+' · '+(entry.model||'Standardmodell'),entry.usage?fmt(entry.usage.totalTokens)+' Token':'Keine Messung')
-    }
+    nodes.push(...usageViewNodes(data,p))
   } else {
     const forkOpts=typeof forkChat==='function'?{
       onFork:(afterSeq,btn)=>forkChat(afterSeq,btn),
@@ -1339,7 +1319,7 @@ function show(data,p) {
 }
 const tabName=()=>usage?'usage':files?'files':secretsTab?'secrets':scriptsTab?'scripts':'history'
 const filesScope=()=>fileBrowser.scope||chatId()
-const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
+const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):tabName()==='usage'&&usageScope==='chat'?'?chatId='+encodeURIComponent(chatId()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
 function resetView(){
   lastView=''
   loadedView=''
@@ -1657,6 +1637,7 @@ async function loadLimits(force=false){
       limitsLoading=false
       renderLimitsDialog()
       if(usage&&current&&lastUsageData)show(lastUsageData,project())
+      if(usage&&current&&!limitsError&&typeof refreshView==='function')refreshView()
     }
   }
 }
@@ -1701,6 +1682,201 @@ $('chatTab').onclick=()=>selectTab('history')
 $('filesTab').onclick=()=>selectTab('files')
 $('secretsTab').onclick=()=>selectTab('secrets')
 $('scriptsTab').onclick=()=>selectTab('scripts')
+
+function formatUsd(usd){
+  if(!Number.isFinite(usd))return '–'
+  if(usd===0)return '0,00 $'
+  if(usd>0&&usd<0.001)return '< 0,001 $'
+  if(usd<0.01)return usd.toLocaleString('de-DE',{minimumFractionDigits:3,maximumFractionDigits:3})+' $'
+  return usd.toLocaleString('de-DE',{minimumFractionDigits:2,maximumFractionDigits:2})+' $'
+}
+function formatBudgetPercent(pct){
+  if(!Number.isFinite(pct))return '–'
+  if(pct===0)return '0 %'
+  if(pct>0&&pct<0.1)return '< 0,1 %'
+  if(pct<10)return '~'+pct.toLocaleString('de-DE',{minimumFractionDigits:1,maximumFractionDigits:1})+' %'
+  return '~'+Math.round(pct).toLocaleString('de-DE')+' %'
+}
+function budgetSourceNote(provider){
+  const weekly=Math.round(provider.estimatedWeeklyUsd).toLocaleString('de-DE')+' $/Woche'
+  if(provider.source==='calibrated'){
+    return 'Kalibriert aus aktuellem Wochenfenster ('+(provider.plan?provider.plan+' · ':'')+'≈ '+weekly+')'
+  }
+  if(provider.source==='plan'){
+    return 'Heuristik für '+provider.plan+' (≈ '+weekly+' API-Äquivalent)'
+  }
+  return 'Heuristik ohne Abo-Abfrage (Annahme ≈ '+weekly+' · Kontingente aktualisieren für Plan)'
+}
+function setUsageScope(nextScope){
+  if(nextScope!=='chat'&&nextScope!=='project')return
+  if(usageScope===nextScope)return
+  usageScope=nextScope
+  resetView()
+  refreshView()
+}
+function openChatUsage(cid){
+  if(!current||!cid)return
+  selectedChats.set(current,cid)
+  usageScope='chat'
+  render()
+  resetView()
+  refreshView()
+}
+function usageViewNodes(data,p){
+  const nodes=[]
+  nodes.push(...limitsNodes(()=>loadLimits(true),true))
+  const fmt=n=>n==null?'–':n.toLocaleString('de-DE')
+  const activeCid=chatId()
+  const activeChat=p?.chats?.find(c=>c.id===activeCid)
+  const activeChatName=activeChat?.name||(activeCid==='main'?'Hauptchat':activeCid)
+  const activeAuth=activeChat?.auth||p?.auth
+  const isChatScope=(data.scope||usageScope)==='chat'
+
+  const switcher=el('div','','mode-switch usage-scope')
+  switcher.setAttribute?.('role','group')
+  switcher.setAttribute?.('aria-label','Verbrauchsansicht')
+  const chatBtn=el('button','Aktueller Chat · '+activeChatName)
+  chatBtn.type='button'
+  chatBtn.setAttribute?.('aria-pressed',String(usageScope==='chat'))
+  chatBtn.onclick=()=>setUsageScope('chat')
+  const projBtn=el('button','Ganzes Projekt')
+  projBtn.type='button'
+  projBtn.setAttribute?.('aria-pressed',String(usageScope==='project'))
+  projBtn.onclick=()=>setUsageScope('project')
+  switcher.append(chatBtn,projBtn)
+  nodes.push(switcher)
+
+  const cards=el('div','','usage-cards')
+  const cost=data.cost||{}
+  const weekly=data.weeklyBudget||{}
+  const providers=Array.isArray(weekly.providers)?weekly.providers:[]
+  const apiOnly=!providers.length&&(weekly.apiKeyUsd>0||activeAuth==='api-key'||activeAuth==='gemini-api-key')
+
+  const priceCard=el('div','','usage-card')
+  const priceHead=el('div','','usage-card-head')
+  priceHead.append(el('span',apiOnly?'API-Kosten (Schätzung)':'API-Preisäquivalent','usage-card-label'))
+  if(cost.pricedPrompts>0&&cost.fallbackPrompts>0){
+    priceHead.append(el('span','ca. Tarif','quota-badge'))
+  }
+  priceCard.append(priceHead)
+  const priceVal=cost.totalUsd!=null?(cost.totalUsd===0?'0,00 $':'≈ '+formatUsd(cost.totalUsd)):'–'
+  priceCard.append(el('strong',priceVal,'usage-card-value'))
+  const breakdown=[]
+  if(cost.inputUsd>0)breakdown.push('Eingabe '+formatUsd(cost.inputUsd))
+  const cacheUsd=(cost.cachedReadUsd||0)+(cost.cachedWriteUsd||0)
+  if(cacheUsd>0)breakdown.push('Cache '+formatUsd(cacheUsd))
+  if(cost.outputUsd>0)breakdown.push('Ausgabe '+formatUsd(cost.outputUsd))
+  if(breakdown.length)priceCard.append(el('p',breakdown.join(' · '),'quota-note'))
+  else if(data.measured===0)priceCard.append(el('p','Noch keine gemessenen Token.','quota-note'))
+  if(cost.unpricedPrompts>0){
+    priceCard.append(el('p',cost.pricedPrompts+' von '+data.measured+' gemessenen Prompts bepreist.','quota-note'))
+  }
+  cards.append(priceCard)
+
+  if(providers.length){
+    for(const prov of providers){
+      const card=el('div','','usage-card')
+      const head=el('div','','usage-card-head')
+      head.append(el('span',providers.length>1?'Wochenbudget · '+prov.label:'Wochenbudget (Heuristik)','usage-card-label'))
+      if(prov.plan)head.append(el('span',prov.plan,'quota-badge'))
+      card.append(head)
+      const pct=Number.isFinite(prov.percent)?prov.percent:null
+      const level=pct==null?'':pct>=90?'high':pct>=70?'warn':''
+      card.append(el('strong',formatBudgetPercent(pct),'usage-card-value'+(level?' '+level:'')))
+      if(pct!=null){
+        const bar=el('div','','quota-bar')
+        const fill=el('div','','quota-fill'+(level?' '+level:''))
+        fill.style.width=Math.max(0,Math.min(100,Math.round(pct)))+'%'
+        bar.append(fill)
+        card.append(bar)
+      }
+      if(pct!=null&&pct>100){
+        const mult=(pct/100).toLocaleString('de-DE',{minimumFractionDigits:1,maximumFractionDigits:1})
+        card.append(el('p','Entspricht ca. '+mult+' Wochenbudgets insgesamt.','quota-note'))
+      }
+      if(Number.isFinite(prov.windowUsd)&&Math.abs(prov.windowUsd-(prov.usd||0))>0.0005){
+        card.append(el('p','Aktuelles Wochenfenster: '+formatBudgetPercent(prov.windowPercent)+' (≈ '+formatUsd(prov.windowUsd)+')','quota-note'))
+      }
+      card.append(el('p',budgetSourceNote(prov),'quota-note'))
+      cards.append(card)
+    }
+  }else if(apiOnly){
+    const apiCard=el('div','','usage-card')
+    const head=el('div','','usage-card-head')
+    head.append(el('span','Wochenbudget','usage-card-label'),el('span','API-Key','quota-badge'))
+    apiCard.append(head)
+    apiCard.append(el('strong','Nach Verbrauch','usage-card-value'))
+    apiCard.append(el('p','Direkte API-Abrechnung – kein Abo-Wochenbudget.','quota-note'))
+    cards.append(apiCard)
+  }
+  nodes.push(cards)
+
+  const row=(label,val,sub='')=>{
+    const line=el('div','','file metric')
+    line.append(el('span',label))
+    if(sub){
+      const right=el('div','','metric-right')
+      right.append(el('b',val),el('span',sub,'metric-sub'))
+      line.append(right)
+    }else{
+      line.append(el('b',val))
+    }
+    nodes.push(line)
+  }
+
+  nodes.push(el('small',isChatScope?'AKTUELLER CHAT · '+activeChatName.toUpperCase():'PROJEKT GESAMT'))
+  row('Gemessene Token',fmt(data.totals.totalTokens))
+  row('Prompts mit Messwert',data.measured+' / '+data.prompts.length)
+  row('Eingabe ohne Cache',fmt(data.totals.inputTokens),cost.inputUsd>0?'≈ '+formatUsd(cost.inputUsd):'')
+  row('Cache gelesen',fmt(data.totals.cachedReadTokens),cost.cachedReadUsd>0?'≈ '+formatUsd(cost.cachedReadUsd):'')
+  row('Cache geschrieben',fmt(data.totals.cachedWriteTokens),cost.cachedWriteUsd>0?'≈ '+formatUsd(cost.cachedWriteUsd):'')
+  row('Ausgabe',fmt(data.totals.outputTokens),cost.outputUsd>0?'≈ '+formatUsd(cost.outputUsd):'')
+  row('Reasoning',fmt(data.totals.thoughtTokens))
+  nodes.push(el('time','API-Preise sind Listenpreis-Schätzungen pro Modell. Wochenbudget-Prozente sind Heuristiken (kein offizieller Abo-Zähler). Reasoning kann in der Ausgabe enthalten sein. Fehlende Werte sind mit – markiert.'))
+  if(!isChatScope){
+    row('VM-Laufzeit',fmt(Math.round(data.vmSeconds/60))+' min')
+    row('Angefangene VM-Stunden',fmt(data.vmHours))
+  }
+
+  if(!isChatScope&&Array.isArray(data.chats)&&data.chats.length){
+    nodes.push(el('small','PRO CHAT'))
+    const list=el('div','','usage-chat-list')
+    for(const c of data.chats){
+      const btn=el('button','','usage-chat-row'+(c.chatId===activeCid?' current':''))
+      btn.type='button'
+      const left=el('div','','usage-chat-left')
+      const titleRow=el('div','','usage-chat-title')
+      titleRow.append(el('span',c.name||(c.chatId==='main'?'Hauptchat':c.chatId)))
+      if(c.chatId===activeCid)titleRow.append(el('span','aktuell','quota-badge'))
+      left.append(titleRow,el('span',c.measured+' / '+c.prompts+' Prompts','metric-sub'))
+      const right=el('div','','metric-right')
+      right.append(el('b',c.totalTokens!=null?fmt(c.totalTokens)+' Token':'Keine Messung'))
+      const subParts=[]
+      if(c.costUsd!=null)subParts.push('≈ '+formatUsd(c.costUsd))
+      if(c.weeklyBudgetPercent!=null)subParts.push(formatBudgetPercent(c.weeklyBudgetPercent)+' Woche')
+      if(subParts.length)right.append(el('span',subParts.join(' · '),'metric-sub'))
+      btn.append(left,right)
+      btn.onclick=()=>openChatUsage(c.chatId)
+      list.append(btn)
+    }
+    nodes.push(list)
+  }
+
+  nodes.push(el('small','EINZELNE AUFTRÄGE'))
+  const multiChat=!isChatScope&&Array.isArray(data.chats)&&data.chats.length>1
+  if(!data.prompts.length){
+    nodes.push(el('p',isChatScope?'Noch keine Aufträge in diesem Chat.':'Noch keine Aufträge in diesem Projekt.','quota-note'))
+  }
+  for(const entry of [...data.prompts].reverse()){
+    const labelParts=[new Date(entry.time*1000).toLocaleString('de-DE'),entry.model||'Standardmodell']
+    if(multiChat)labelParts.push(entry.chatName||(entry.chatId==='main'?'Hauptchat':entry.chatId))
+    const subParts=[]
+    if(entry.cost?.usd!=null)subParts.push('≈ '+formatUsd(entry.cost.usd))
+    if(entry.weeklyBudgetPercent!=null)subParts.push(formatBudgetPercent(entry.weeklyBudgetPercent)+' Woche')
+    row(labelParts.join(' · '),entry.usage?fmt(entry.usage.totalTokens)+' Token':'Keine Messung',subParts.join(' · '))
+  }
+  return nodes
+}
 
 function formatBytes(bytes){
   if(!Number.isFinite(bytes))return '–'

@@ -46,6 +46,7 @@ import worker
 IDLE_SECONDS = int(os.getenv("IDLE_MINUTES", "30")) * 60
 if IDLE_SECONDS < 60:
     raise ValueError("IDLE_MINUTES must be positive")
+db = None
 locks = {}
 active = {}
 project_progress = {}
@@ -57,14 +58,20 @@ turn = threading.local()
 LIMITS_TTL = 60
 limits_lock = threading.Lock()
 limits_cache = None
+last_known_limits = None
 MODEL_OPTIONS_TTL = 300
 models_lock = threading.Lock()
 antigravity_models_cache = {}
 
 
-def invalidate_limits():
-    global limits_cache
+def invalidate_limits(clear_persisted=True):
+    global limits_cache, last_known_limits
     limits_cache = None
+    last_known_limits = None
+    if clear_persisted and db is not None:
+        with contextlib.suppress(sqlite3.Error):
+            with db_lock, db:
+                db.execute("DELETE FROM controller_meta WHERE key='limits'")
 
 
 def invalidate_models(auth=None):
@@ -166,6 +173,111 @@ def read_antigravity_models(auth, refresh=False):
     return {m: list(efforts.get(m, [])) for m in models_list}
 
 
+def _persist_limits(payload):
+    global last_known_limits
+    if not isinstance(payload, dict):
+        return
+    merged = dict(last_known_limits or {})
+    merged["fetchedAt"] = payload.get("fetchedAt")
+    for key in ("chatgpt", "antigravity"):
+        info = payload.get(key)
+        if isinstance(info, dict) and info.get("state") != "error":
+            merged[key] = info
+    last_known_limits = merged
+    if db is not None:
+        with contextlib.suppress(sqlite3.Error):
+            with db_lock, db:
+                db.execute(
+                    "INSERT OR REPLACE INTO controller_meta(key, value) VALUES('limits', ?)",
+                    (json.dumps(merged),),
+                )
+
+
+def _load_persisted_limits():
+    global last_known_limits
+    if db is None:
+        return None
+    try:
+        with db_lock:
+            row = db.execute(
+                "SELECT value FROM controller_meta WHERE key='limits'"
+            ).fetchone()
+        if row and row[0]:
+            parsed = json.loads(row[0])
+            if isinstance(parsed, dict):
+                last_known_limits = parsed
+                return parsed
+    except (sqlite3.Error, ValueError):
+        pass
+    return None
+
+
+def _project_chat_meta(p):
+    meta = {
+        "main": {
+            "name": p.get("main_name", "Hauptchat"),
+            "auth": chat_auth(p, "main"),
+        }
+    }
+    for cid, thread in (p.get("chats") or {}).items():
+        if isinstance(thread, dict):
+            meta[cid] = {
+                "name": thread.get("name") or cid,
+                "auth": chat_auth(p, cid),
+            }
+    return meta
+
+
+def _controller_weekly_spend(limits, now):
+    windows = usage.active_weekly_windows(limits, now=now)
+    if not windows:
+        return {}
+    min_start = min(windows.values()) - 3600
+    all_projs = projects()
+    with db_lock:
+        rows = db.execute(
+            "SELECT project, seq, ts, body, chat FROM events WHERE ts >= ? ORDER BY seq",
+            (min_start,),
+        ).fetchall()
+    by_proj = {}
+    for pid, seq, ts, body, cid in rows:
+        try:
+            ev = json.loads(body)
+        except ValueError:
+            continue
+        by_proj.setdefault(pid, []).append(
+            dict(seq=seq, time=ts, event=ev, chatId=cid or "main")
+        )
+    totals = {k: 0.0 for k in windows}
+    for pid, proj_events in by_proj.items():
+        proj = all_projs.get(pid)
+        if not proj:
+            continue
+        rep = usage.report(proj_events, now=now, chat_meta=_project_chat_meta(proj))
+        for prompt in rep["prompts"]:
+            cost = prompt.get("cost")
+            auth = prompt.get("auth")
+            if not cost or auth not in windows:
+                continue
+            if prompt["time"] >= windows[auth]:
+                totals[auth] += cost["usd"]
+    return {k: round(v, 6) for k, v in totals.items()}
+
+
+def project_usage(p, chat_id=None, now=None):
+    now = time.time() if now is None else now
+    limits_snap = last_known_limits
+    ctrl_spend = _controller_weekly_spend(limits_snap, now) if limits_snap else {}
+    return usage.report(
+        history(p),
+        now=now,
+        chat_id=chat_id,
+        chat_meta=_project_chat_meta(p),
+        limits=limits_snap,
+        controller_window_usd=ctrl_spend,
+    )
+
+
 def read_limits(refresh=False):
     global limits_cache
     with limits_lock:
@@ -180,6 +292,7 @@ def read_limits(refresh=False):
                 chatgpt=chatgpt.result(),
                 antigravity=antigravity.result(),
             )
+        _persist_limits(payload)
         if (
             payload["chatgpt"].get("state") != "error"
             and payload["antigravity"].get("state") != "error"
@@ -273,7 +386,7 @@ REPLY_FILTER = """
 
 def init():
     global db, token, lock_file
-    invalidate_limits()
+    invalidate_limits(clear_persisted=False)
     invalidate_models()
     os.umask(0o077)
     worker.STATE.mkdir(exist_ok=True)
@@ -350,6 +463,7 @@ def init():
             last_scheduled_for REAL,
             last_run_id INTEGER
         );
+        CREATE TABLE IF NOT EXISTS controller_meta(key TEXT PRIMARY KEY, value TEXT);
     """
     )
 
@@ -364,7 +478,9 @@ def init():
     if "chat" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
         db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
     db.execute("CREATE INDEX IF NOT EXISTS by_project_chat_seq ON events(project, chat, seq)")
+    db.execute("CREATE INDEX IF NOT EXISTS events_by_ts ON events(ts)")
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
+    _load_persisted_limits()
     push.init(db)
     path = os.getenv("AI_PROJECTS")
     configure_projects(json.loads(Path(path).read_text()) if path else None)
@@ -3921,7 +4037,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {})
             if not post:
                 if action == "usage":
-                    return self.reply(200, usage.report(history(p)))
+                    qs = urllib.parse.parse_qs(url.query)
+                    cid = qs.get("chatId", [None])[0]
+                    if cid is not None and cid != "main" and cid not in p.get("chats", {}):
+                        return self.reply(404, {"error": "Unknown chat"})
+                    return self.reply(200, project_usage(p, chat_id=cid))
                 if action == "history":
                     qs = urllib.parse.parse_qs(url.query)
                     cid = qs.get("chatId", ["main"])[0]

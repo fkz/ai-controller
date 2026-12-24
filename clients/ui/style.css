@@ -25,6 +25,25 @@ footer{justify-content:flex-end;margin-top:20px}#warning,#login{padding:14px 5%;
 @media(max-width:740px){aside{position:fixed;inset:0 auto 0 0;width:min(85%,310px);display:none;z-index:5;box-shadow:0 0 0 100vw #0005}body.drawer aside{display:flex}#menu{display:block}header{padding:10px;gap:7px;min-height:60px}header button{padding:9px}h2{font-size:16px}#tabs{padding:0 10px}#feed{padding:18px 14px}#composer{padding:8px 10px}#hint{font-size:11px}dialog{padding:22px}#login p{margin-bottom:8px}#toggle{max-width:104px;line-height:1.25}#status{font-size:11px}}
 .metric{padding:10px 0;border-bottom:1px solid var(--stroke);font-variant-numeric:tabular-nums}
 .metric b{text-align:right}
+.metric-right{display:flex;flex-direction:column;align-items:flex-end;gap:2px;text-align:right;flex-shrink:0}
+.metric-sub{font-size:12px;color:var(--mute);font-weight:450;font-variant-numeric:tabular-nums}
+.usage-scope{margin:4px 0 0}
+.usage-scope button{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.usage-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.usage-card{background:var(--panel);border:1px solid var(--stroke);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.usage-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.usage-card-label{font-size:13px;font-weight:600;color:var(--mute)}
+.usage-card-value{font-size:22px;line-height:1.2;color:var(--accent);font-variant-numeric:tabular-nums}
+.usage-card-value.warn{color:#9a5b00}
+.usage-card-value.high{color:#c92a2a}
+.usage-chat-list{display:flex;flex-direction:column;gap:8px}
+.usage-chat-row{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:10px 14px;background:var(--panel);border:1px solid var(--stroke);border-radius:11px;text-align:left}
+.usage-chat-row:hover{background:#e7ecf0}
+.usage-chat-row.current{border-color:#a8d5c6;background:#edf7f3}
+.usage-chat-row.current:hover{background:#e0f2eb}
+.usage-chat-left{display:flex;flex-direction:column;gap:2px;min-width:0}
+.usage-chat-title{display:flex;align-items:center;gap:8px;font-weight:600;min-width:0}
+.usage-chat-title>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media(max-width:520px){#auth{display:none}#tabs{gap:4px}#tabs button{padding:10px 8px}}
 .options,#progress{display:flex;align-items:center;gap:12px}
 .options{margin-top:8px;justify-content:space-between}

@@ -736,6 +736,344 @@ class Lifecycle(unittest.TestCase):
             self.call("/" + other["id"] + "/usage")["totals"]["totalTokens"]
         )
 
+    def test_usage_per_chat_and_api_pricing(self):
+        p = self.call("", {"name": "costs", "auth": "chatgpt"}, 201)
+        pid = p["id"]
+        c2 = self.call(f"/{pid}/chats", {"name": "Backend", "auth": "google"}, 201)
+        c3 = self.call(f"/{pid}/chats", {"name": "API-Key-Chat", "auth": "api-key"}, 201)
+
+        # main (chatgpt): gpt-5.4 -> 1M input ($2.50), 2M cached read ($0.50), 0.2M output ($3.00) = $6.00
+        # thoughtTokens=50_000 is included in outputTokens (1M + 2M + 0.2M == 3.2M), must not double-count.
+        api.event(p, {"role": "user", "text": "p1", "model": "gpt-5.4"}, "main")
+        api.event(
+            p,
+            {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 3_200_000,
+                    "inputTokens": 1_000_000,
+                    "cachedReadTokens": 2_000_000,
+                    "outputTokens": 200_000,
+                    "thoughtTokens": 50_000,
+                },
+            },
+            "main",
+        )
+        # c2 (google): gemini-4-neon -> 1M input ($3.00), 0.1M output ($1.50) = $4.50
+        api.event(p, {"role": "user", "text": "p2", "model": "gemini-4-neon"}, c2["id"])
+        api.event(
+            p,
+            {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 1_100_000,
+                    "inputTokens": 1_000_000,
+                    "outputTokens": 100_000,
+                },
+            },
+            c2["id"],
+        )
+        # c3 (api-key): gpt-5.4-mini -> 1M input ($0.75), 0.1M output ($0.45) = $1.20
+        api.event(p, {"role": "user", "text": "p3", "model": "gpt-5.4-mini"}, c3["id"])
+        api.event(
+            p,
+            {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 1_100_000,
+                    "inputTokens": 1_000_000,
+                    "outputTokens": 100_000,
+                },
+            },
+            c3["id"],
+        )
+
+        # Per-chat: main
+        main_rep = self.call(f"/{pid}/usage?chatId=main")
+        self.assertEqual(main_rep["scope"], "chat")
+        self.assertEqual(main_rep["chatId"], "main")
+        self.assertEqual(main_rep["totals"]["totalTokens"], 3_200_000)
+        self.assertEqual(len(main_rep["prompts"]), 1)
+        self.assertAlmostEqual(main_rep["cost"]["totalUsd"], 6.0, places=4)
+        self.assertAlmostEqual(main_rep["cost"]["inputUsd"], 2.5, places=4)
+        self.assertAlmostEqual(main_rep["cost"]["cachedReadUsd"], 0.5, places=4)
+        self.assertAlmostEqual(main_rep["cost"]["outputUsd"], 3.0, places=4)
+        # Default ChatGPT Plus heuristic ($80/week): $6 / $80 = 7.5%
+        self.assertEqual(len(main_rep["weeklyBudget"]["providers"]), 1)
+        wb_main = main_rep["weeklyBudget"]["providers"][0]
+        self.assertEqual(wb_main["provider"], "chatgpt")
+        self.assertEqual(wb_main["source"], "default")
+        self.assertAlmostEqual(wb_main["percent"], 7.5, places=2)
+        self.assertAlmostEqual(main_rep["prompts"][0]["weeklyBudgetPercent"], 7.5, places=2)
+
+        # Per-chat: c2 (google)
+        c2_rep = self.call(f"/{pid}/usage?chatId={c2['id']}")
+        self.assertEqual(c2_rep["totals"]["totalTokens"], 1_100_000)
+        self.assertAlmostEqual(c2_rep["cost"]["totalUsd"], 4.5, places=4)
+        wb_c2 = c2_rep["weeklyBudget"]["providers"][0]
+        self.assertEqual(wb_c2["provider"], "google")
+        # Default Google AI Pro heuristic ($90/week): $4.50 / $90 = 5.0%
+        self.assertAlmostEqual(wb_c2["percent"], 5.0, places=2)
+
+        # Per-chat: c3 (api-key -> no subscription weekly budget)
+        c3_rep = self.call(f"/{pid}/usage?chatId={c3['id']}")
+        self.assertAlmostEqual(c3_rep["cost"]["totalUsd"], 1.2, places=4)
+        self.assertEqual(c3_rep["weeklyBudget"]["providers"], [])
+        self.assertAlmostEqual(c3_rep["weeklyBudget"]["apiKeyUsd"], 1.2, places=4)
+        self.assertIsNone(c3_rep["prompts"][0]["weeklyBudgetPercent"])
+
+        # Unknown chat -> 404
+        self.call(f"/{pid}/usage?chatId=missing", code=404)
+
+        # Whole project report includes all 3 chats, combined USD, and per-chat summary
+        proj_rep = self.call(f"/{pid}/usage")
+        self.assertEqual(proj_rep["scope"], "project")
+        self.assertIsNone(proj_rep["chatId"])
+        self.assertEqual(proj_rep["totals"]["totalTokens"], 5_400_000)
+        self.assertAlmostEqual(proj_rep["cost"]["totalUsd"], 11.7, places=4)
+        self.assertEqual(len(proj_rep["weeklyBudget"]["providers"]), 2)
+        self.assertEqual(len(proj_rep["chats"]), 3)
+        by_id = {c["chatId"]: c for c in proj_rep["chats"]}
+        self.assertAlmostEqual(by_id["main"]["costUsd"], 6.0, places=4)
+        self.assertEqual(by_id[c2["id"]]["name"], "Backend")
+        self.assertAlmostEqual(by_id[c2["id"]]["costUsd"], 4.5, places=4)
+        self.assertIsNone(by_id[c3["id"]]["weeklyBudgetPercent"])
+
+    def test_usage_weekly_budget_calibration_and_guards(self):
+        now = api.time.time()
+        reset_at = int(now + 3 * 86400)
+        p1 = self.call("", {"name": "proj1", "auth": "chatgpt"}, 201)
+        p2 = self.call("", {"name": "proj2", "auth": "chatgpt"}, 201)
+
+        # Spend $25 in p1 and $25 in p2 during the current weekly window (total $50).
+        # Using gpt-5.4: 2M input ($5) + 1.333333M output? Easier: 10M input = $25.
+        for proj in (p1, p2):
+            api.event(proj, {"role": "user", "text": "x", "model": "gpt-5.4"}, "main")
+            api.event(
+                proj,
+                {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "totalTokens": 10_000_000,
+                        "inputTokens": 10_000_000,
+                        "outputTokens": 0,
+                    },
+                },
+                "main",
+            )
+
+        # Case 1: Live limits say Plus with 50% used -> controller spent $50 => calibrated $100/week!
+        limits_live = {
+            "chatgpt": {
+                "state": "connected",
+                "plan": "Plus",
+                "groups": [
+                    {
+                        "name": "Codex",
+                        "windows": [
+                            {
+                                "label": "Wochenfenster",
+                                "usedPercent": 50,
+                                "windowMins": 10080,
+                                "resetsAt": reset_at,
+                            }
+                        ],
+                    }
+                ],
+            },
+            "antigravity": {"state": "disconnected"},
+        }
+        with patch.object(account, "limits", return_value=limits_live["chatgpt"]), patch.object(
+            agy_login, "limits", return_value=limits_live["antigravity"]
+        ):
+            self.call("/limits")
+
+        rep = self.call(f"/{p1['id']}/usage?chatId=main")
+        wb = rep["weeklyBudget"]["providers"][0]
+        self.assertEqual(wb["source"], "calibrated")
+        self.assertEqual(wb["plan"], "Plus")
+        self.assertAlmostEqual(wb["estimatedWeeklyUsd"], 100.0, places=2)
+        self.assertAlmostEqual(wb["percent"], 25.0, places=2)
+        self.assertAlmostEqual(wb["controllerWindowUsd"], 50.0, places=2)
+
+        # Case 2: External usage guard — Pro plan ($600 baseline), live says 80% used,
+        # but controller only spent $50 => implied $62.50 < 0.5 * $600 => must NOT calibrate down!
+        pro_limits = {
+            "state": "connected",
+            "plan": "Pro",
+            "groups": [
+                {
+                    "name": "Codex",
+                    "windows": [
+                        {
+                            "label": "Wochenfenster",
+                            "usedPercent": 80,
+                            "windowMins": 10080,
+                            "resetsAt": reset_at,
+                        }
+                    ],
+                }
+            ],
+        }
+        with patch.object(account, "limits", return_value=pro_limits), patch.object(
+            agy_login, "limits", return_value={"state": "disconnected"}
+        ):
+            self.call("/limits?refresh=1")
+
+        rep_pro = self.call(f"/{p1['id']}/usage?chatId=main")
+        wb_pro = rep_pro["weeklyBudget"]["providers"][0]
+        self.assertEqual(wb_pro["source"], "plan")
+        self.assertEqual(wb_pro["plan"], "Pro")
+        self.assertAlmostEqual(wb_pro["estimatedWeeklyUsd"], 600.0, places=2)
+        self.assertAlmostEqual(wb_pro["percent"], 4.17, places=2)
+
+        # Case 3: Logout / invalidate_limits clears persisted limits too.
+        api.invalidate_limits()
+        self.assertIsNone(api._load_persisted_limits())
+
+    def test_usage_pricing_edge_cases(self):
+        # Additive thoughtTokens (total == input + output + thought)
+        c_add = usage.prompt_cost(
+            {
+                "totalTokens": 180_000,
+                "inputTokens": 100_000,
+                "outputTokens": 50_000,
+                "thoughtTokens": 30_000,
+            },
+            model="gemini-3-pro",
+        )
+        # 0.1M * $2.00 + 0.08M * $12.00 = $0.20 + $0.96 = $1.16
+        self.assertAlmostEqual(c_add["usd"], 1.16, places=4)
+
+        # Inclusive inputTokens (inputTokens already includes cachedReadTokens)
+        c_inc = usage.prompt_cost(
+            {
+                "totalTokens": 1_200_000,
+                "inputTokens": 1_000_000,
+                "cachedReadTokens": 800_000,
+                "outputTokens": 200_000,
+            },
+            model="gpt-5.4",
+        )
+        # uncached = 200k ($0.50), cached = 800k ($0.20), output = 200k ($3.00) = $3.70
+        self.assertAlmostEqual(c_inc["usd"], 3.70, places=4)
+
+        # Claude cache write premium (1.25x base input)
+        c_claude = usage.prompt_cost(
+            {
+                "totalTokens": 1_500_000,
+                "inputTokens": 200_000,
+                "cachedReadTokens": 800_000,
+                "cachedWriteTokens": 400_000,
+                "outputTokens": 100_000,
+            },
+            model="claude-sonnet-4-6",
+        )
+        # 0.2*3 + 0.8*0.3 + 0.4*3.75 + 0.1*15 = 0.6 + 0.24 + 1.5 + 1.5 = $3.84
+        self.assertAlmostEqual(c_claude["usd"], 3.84, places=4)
+
+        # GPT-6 models (Astra, Sol, Terra, Luna, and future 6.x fallback) & Claude 5.6
+        c_astra = usage.prompt_cost(
+            {
+                "totalTokens": 2_100_000,
+                "inputTokens": 1_000_000,
+                "cachedReadTokens": 1_000_000,
+                "outputTokens": 100_000,
+            },
+            model="gpt-6.3-astra",
+        )
+        # 1M * $8.00 + 1M * $0.40 + 0.1M * $40.00 = $8.00 + $0.40 + $4.00 = $12.40
+        self.assertFalse(c_astra["fallback"])
+        self.assertAlmostEqual(c_astra["usd"], 12.40, places=4)
+
+        c_sol = usage.prompt_cost(
+            {
+                "totalTokens": 2_200_000,
+                "inputTokens": 1_000_000,
+                "cachedReadTokens": 1_000_000,
+                "outputTokens": 200_000,
+            },
+            model="gpt-6.2-sol",
+        )
+        # 1M * $2.00 + 1M * $0.10 + 0.2M * $10.00 = $2.00 + $0.10 + $2.00 = $4.10
+        self.assertFalse(c_sol["fallback"])
+        self.assertAlmostEqual(c_sol["usd"], 4.10, places=4)
+
+        c_terra = usage.prompt_cost(
+            {"totalTokens": 1_100_000, "inputTokens": 1_000_000, "outputTokens": 100_000},
+            model="gpt-6.1-terra",
+        )
+        self.assertAlmostEqual(c_terra["usd"], 1.50, places=4)
+
+        c_luna = usage.prompt_cost(
+            {"totalTokens": 2_000_000, "inputTokens": 1_000_000, "outputTokens": 1_000_000},
+            model="gpt-6-luna",
+        )
+        self.assertAlmostEqual(c_luna["usd"], 0.60, places=4)
+
+        c_gpt6_fb = usage.prompt_cost(
+            {"totalTokens": 1_000_000, "inputTokens": 1_000_000, "outputTokens": 0},
+            model="gpt-6.5-astra",
+        )
+        self.assertTrue(c_gpt6_fb["fallback"])
+        self.assertEqual(c_gpt6_fb["rateModel"], "gpt-6.3-astra")
+        self.assertAlmostEqual(c_gpt6_fb["usd"], 8.00, places=4)
+
+        c_claude5 = usage.prompt_cost(
+            {
+                "totalTokens": 2_100_000,
+                "inputTokens": 1_000_000,
+                "cachedReadTokens": 1_000_000,
+                "outputTokens": 100_000,
+            },
+            model="claude-sonnet-5-6",
+        )
+        # 1M * $2.00 + 1M * $0.10 + 0.1M * $10.00 = $3.10
+        self.assertFalse(c_claude5["fallback"])
+        self.assertAlmostEqual(c_claude5["usd"], 3.10, places=4)
+
+        # Fallback model rate for unknown minor version and Standardmodell
+        c_fb = usage.prompt_cost(
+            {"totalTokens": 1_000_000, "inputTokens": 1_000_000, "outputTokens": 0},
+            model="gpt-5.9-mini",
+        )
+        self.assertTrue(c_fb["fallback"])
+        self.assertAlmostEqual(c_fb["usd"], 0.75, places=4)
+
+        # Unpriceable when only totalTokens is reported (no input/output split)
+        self.assertIsNone(usage.prompt_cost({"totalTokens": 5000}, model="gpt-5.4"))
+
+        # Old prompt outside 7-day window counted in total percent, excluded from windowPercent
+        now = 2_000_000_000
+        events = [
+            {"seq": 1, "time": now - 10 * 86400, "chatId": "main", "event": {"role": "user", "model": "gpt-5.4"}},
+            {
+                "seq": 2,
+                "time": now - 10 * 86400,
+                "chatId": "main",
+                "event": {"stopReason": "end_turn", "usage": {"totalTokens": 4_000_000, "inputTokens": 4_000_000, "outputTokens": 0}},
+            },
+            {"seq": 3, "time": now - 3600, "chatId": "main", "event": {"role": "user", "model": "gpt-5.4"}},
+            {
+                "seq": 4,
+                "time": now - 3600,
+                "chatId": "main",
+                "event": {"stopReason": "end_turn", "usage": {"totalTokens": 1_600_000, "inputTokens": 1_600_000, "outputTokens": 0}},
+            },
+        ]
+        rep = usage.report(
+            events,
+            now=now,
+            chat_id="main",
+            chat_meta={"main": {"name": "Hauptchat", "auth": "chatgpt"}},
+        )
+        wb = rep["weeklyBudget"]["providers"][0]
+        # Total = $10 + $4 = $14 => 17.5% of $80; window = $4 => 5.0% of $80
+        self.assertAlmostEqual(wb["usd"], 14.0, places=4)
+        self.assertAlmostEqual(wb["percent"], 17.5, places=2)
+        self.assertAlmostEqual(wb["windowUsd"], 4.0, places=4)
+        self.assertAlmostEqual(wb["windowPercent"], 5.0, places=2)
+
     def test_vm_hours(self):
         events = [
             {"time": 0, "event": {"vmEvent": "start", "vm": 1, "at": 0}},
