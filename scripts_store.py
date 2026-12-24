@@ -682,9 +682,13 @@ def _build_bwrap_command(
                     "--ro-bind", "/nix/store", "/nix/store",
                     "--bind-try", "/nix/var/nix/daemon-socket", "/nix/var/nix/daemon-socket",
                     "--ro-bind-try", "/etc/nix", "/etc/nix",
+                    # On NixOS the files in /etc/nix are symlinks into /etc/static/nix, which
+                    # itself points into the (already mounted) store. Without it nix.conf
+                    # dangles and flakes/nix-command are reported as disabled.
+                    "--ro-bind-try", "/etc/static/nix", "/etc/static/nix",
                 ]
             )
-            mounted_roots.extend(["/nix/store", "/nix/var/nix/daemon-socket", "/etc/nix"])
+            mounted_roots.extend(["/nix/store", "/nix/var/nix/daemon-socket", "/etc/nix", "/etc/static/nix"])
         else:
             for sp in store_paths:
                 argv.extend(["--ro-bind", sp, sp])

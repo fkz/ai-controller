@@ -1095,6 +1095,9 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
         self.assertNotIn("--unshare-net", argv_nix)
         self.assertIn("/nix/var/nix/daemon-socket", argv_nix)
         self.assertIn("/etc/nix", argv_nix)
+        # NixOS: /etc/nix/nix.conf is a symlink into /etc/static/nix, so it must be mounted too.
+        self.assertIn("/etc/static/nix", argv_nix)
+        self.assertNotIn("/etc/static/nix", argv)
         self.assertIn("/etc/resolv.conf", argv_nix)
         self.assertIn("/etc/ssl/certs/ca-certificates.crt", argv_nix)
 
