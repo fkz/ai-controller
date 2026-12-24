@@ -1901,6 +1901,7 @@ def execute_project_script(
                 vm_running=(p["status"] == "running") if p is not None else False,
                 trigger_url=trig_url,
                 trigger_token=trig_token,
+                trigger_socket=trigger_server.socket_path,
                 job_name=job_name or "",
                 source=source,
             )

@@ -246,3 +246,42 @@ test('formatServerSecretMeta and secret views display associated projects and sc
   assert.match(projText,/Skripte: deploy-prod/)
   assert.match(projText,/Skripte: nightly/)
 })
+
+test('formatScriptPolicyParts summarizes sandbox mode, opt-ins, and cgroup resource limits',()=>{
+  const ctx=vm.createContext({})
+  vm.runInContext(part('function scriptSecretEnvName','function renderScriptCodePreview'),ctx)
+  assert.deepEqual(
+    Array.from(ctx.formatScriptPolicyParts({
+      target:'controller',
+      sandbox:true,
+      network:false,
+      nixDaemon:false,
+      storePathCount:18,
+      readPaths:['/run/ai-controller-deploy/status'],
+      writePaths:[],
+      memoryMax:'256M',
+      cpuQuota:'50%',
+      tasksMax:32,
+    })),
+    ['Sandbox (18 Store-Pfade)','Offline','Lesen: /run/ai-controller-deploy/status','RAM ≤ 256M','CPU ≤ 50%','Tasks ≤ 32']
+  )
+  assert.deepEqual(
+    Array.from(ctx.formatScriptPolicyParts({
+      target:'controller',
+      sandbox:true,
+      network:true,
+      nixDaemon:true,
+      writePaths:['/var/lib/ai-controller'],
+      memoryMax:'2G',
+    })),
+    ['Sandbox (Nix-Daemon)','Schreiben: /var/lib/ai-controller','RAM ≤ 2G']
+  )
+  assert.deepEqual(
+    Array.from(ctx.formatScriptPolicyParts({target:'controller',sandbox:false})),
+    ['Ohne Sandbox']
+  )
+  assert.deepEqual(
+    Array.from(ctx.formatScriptPolicyParts({target:'worker',memoryMax:'1G',cpuQuota:'100%',tasksMax:64})),
+    ['RAM ≤ 1G','CPU ≤ 100%','Tasks ≤ 64']
+  )
+})

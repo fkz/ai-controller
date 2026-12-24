@@ -1,4 +1,4 @@
-"""Declarative controller-side script loader, secret redaction, and controller execution."""
+"""Declarative controller-side script loader, secret redaction, bwrap closure sandbox, and cgroups v2 limits."""
 
 import base64
 import hmac
@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import re
 import secrets as pysecrets
+import shutil
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,25 @@ MAX_TIMEOUT = 3600
 MAX_OUTPUT_CHARS = 64 * 1024
 MAX_RAW_CAPTURE_BYTES = 256 * 1024
 MAX_ENV_SECRET_BYTES = 64 * 1024
+
+STORE_PATH_RE = re.compile(r"^/nix/store/[A-Za-z0-9._+-]+$")
+MEMORY_RE = re.compile(r"^([1-9][0-9]*)([KMGT])?(i)?$")
+CPU_QUOTA_RE = re.compile(r"^([1-9][0-9]*)%$")
+MIN_MEMORY_BYTES = 4 * 1024 * 1024
+MAX_MEMORY_BYTES = 256 * 1024 * 1024 * 1024
+MAX_CPU_QUOTA_PCT = 10000
+MAX_TASKS_MAX = 65536
+CGROUP_CPU_PERIOD_US = 100000
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+
+MEMORY_UNITS = {
+    None: 1,
+    "K": 1024,
+    "M": 1024 ** 2,
+    "G": 1024 ** 3,
+    "T": 1024 ** 4,
+}
 
 SAFE_CONTROLLER_ENV_KEYS = (
     "PATH",
@@ -124,6 +145,172 @@ def validate_args(args):
     return cleaned
 
 
+def validate_bool(val, default):
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        raise ValueError("Ungültiger boolescher Wert.")
+    return val
+
+
+def _sensitive_host_paths():
+    paths = [
+        "/var/lib/ai-controller/.state",
+        "/var/lib/private/ai-controller/.state",
+        "/run/credentials",
+    ]
+    try:
+        import worker
+
+        state_path = os.path.normpath(str(worker.STATE))
+        if state_path.startswith("/") and state_path != "/":
+            paths.append(state_path)
+    except Exception:
+        pass
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "").strip()
+    if cred_dir.startswith("/") and cred_dir != "/":
+        paths.append(os.path.normpath(cred_dir))
+    seen = set()
+    out = []
+    for p in paths:
+        norm = os.path.normpath(p)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _is_same_or_subpath(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def validate_host_paths(paths, *, field="paths"):
+    if paths is None:
+        return []
+    if not isinstance(paths, list):
+        raise ValueError(f"Ungültige Pfadliste ({field}).")
+    sensitive = _sensitive_host_paths()
+    seen = set()
+    cleaned = []
+    for raw in paths:
+        if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+            raise ValueError(f"Ungültiger Pfad in {field}.")
+        if not raw.startswith("/"):
+            raise ValueError(f"Pfad in {field} muss absolut sein: {raw}")
+        parts = [p for p in raw.split("/") if p]
+        if any(p == ".." for p in parts):
+            raise ValueError(f"Pfad in {field} darf kein '..' enthalten: {raw}")
+        norm = os.path.normpath(raw)
+        if norm == "/":
+            raise ValueError(f"Root-Pfad '/' ist in {field} nicht erlaubt.")
+        for sens in sensitive:
+            if _is_same_or_subpath(norm, sens):
+                raise ValueError(f"Sensibler Controller-Pfad in {field} nicht erlaubt: {norm}")
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return cleaned
+
+
+def validate_store_paths(paths):
+    if paths is None:
+        return []
+    if not isinstance(paths, list):
+        raise ValueError("Ungültige Store-Pfadliste.")
+    seen = set()
+    cleaned = []
+    for raw in paths:
+        if not isinstance(raw, str) or not STORE_PATH_RE.fullmatch(raw) or ".." in raw:
+            raise ValueError(f"Ungültiger Nix-Store-Pfad: {raw}")
+        if raw not in seen:
+            seen.add(raw)
+            cleaned.append(raw)
+    return sorted(cleaned)
+
+
+def validate_opt_abs_path(val):
+    if val is None or val == "":
+        return ""
+    if not isinstance(val, str) or "\x00" in val or not val.startswith("/"):
+        raise ValueError("Ungültiger absoluter Pfad.")
+    parts = [p for p in val.split("/") if p]
+    if any(p == ".." for p in parts):
+        raise ValueError("Pfad darf kein '..' enthalten.")
+    return os.path.normpath(val)
+
+
+def validate_path_dirs(dirs):
+    if dirs is None:
+        return []
+    if not isinstance(dirs, list):
+        raise ValueError("Ungültige PATH-Liste.")
+    cleaned = []
+    seen = set()
+    for raw in dirs:
+        norm = validate_opt_abs_path(raw)
+        if norm and norm != "/" and norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return cleaned
+
+
+def parse_memory_bytes(value):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Ungültiges Speicherlimit (memoryMax).")
+    m = MEMORY_RE.fullmatch(value.strip())
+    if not m:
+        raise ValueError(
+            "Ungültiges Speicherlimit (memoryMax, z. B. '256M', '1G', '512Mi')."
+        )
+    amount = int(m.group(1))
+    unit = m.group(2)
+    total = amount * MEMORY_UNITS[unit]
+    if total < MIN_MEMORY_BYTES or total > MAX_MEMORY_BYTES:
+        raise ValueError("Speicherlimit muss zwischen 4M und 256G liegen.")
+    return total
+
+
+def validate_memory_max(value):
+    if value is None or value == "":
+        return None
+    parse_memory_bytes(value)
+    return value.strip()
+
+
+def format_cpu_max(value):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Ungültiges CPU-Limit (cpuQuota).")
+    m = CPU_QUOTA_RE.fullmatch(value.strip())
+    if not m:
+        raise ValueError("Ungültiges CPU-Limit (cpuQuota, z. B. '50%', '200%').")
+    pct = int(m.group(1))
+    if not 1 <= pct <= MAX_CPU_QUOTA_PCT:
+        raise ValueError(f"CPU-Limit muss zwischen 1% und {MAX_CPU_QUOTA_PCT}% liegen.")
+    quota_us = pct * (CGROUP_CPU_PERIOD_US // 100)
+    return f"{quota_us} {CGROUP_CPU_PERIOD_US}"
+
+
+def validate_cpu_quota(value):
+    if value is None or value == "":
+        return None
+    format_cpu_max(value)
+    return value.strip()
+
+
+def validate_tasks_max(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("Ungültiges Prozesslimit (tasksMax).")
+    if not 1 <= value <= MAX_TASKS_MAX:
+        raise ValueError(f"Prozesslimit muss zwischen 1 und {MAX_TASKS_MAX} liegen.")
+    return value
+
+
 def secret_env_name(name):
     token = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_").upper()
     if not token or token[0].isdigit():
@@ -174,6 +361,19 @@ def _all_entries():
             target = validate_target(spec.get("target", "controller"))
             sec_list = validate_secrets_list(spec.get("secrets", []))
             timeout = validate_timeout(spec.get("timeout", DEFAULT_TIMEOUT))
+            sandbox = validate_bool(spec.get("sandbox"), True)
+            network = validate_bool(spec.get("network"), True)
+            nix_daemon = validate_bool(spec.get("nixDaemon"), False)
+            read_paths = validate_host_paths(spec.get("readPaths", []), field="readPaths")
+            write_paths = validate_host_paths(spec.get("writePaths", []), field="writePaths")
+            memory_max = validate_memory_max(spec.get("memoryMax"))
+            cpu_quota = validate_cpu_quota(spec.get("cpuQuota"))
+            tasks_max = validate_tasks_max(spec.get("tasksMax"))
+            store_paths = validate_store_paths(spec.get("storePaths", []))
+            path_dirs = validate_path_dirs(spec.get("pathDirs", []))
+            shell = validate_opt_abs_path(spec.get("shell"))
+            env_bin = validate_opt_abs_path(spec.get("envBin"))
+            ca_bundle = validate_opt_abs_path(spec.get("caBundle"))
         except ValueError:
             continue
         entries[vname] = {
@@ -182,6 +382,19 @@ def _all_entries():
             "target": target,
             "secrets": sec_list,
             "timeout": timeout,
+            "sandbox": sandbox,
+            "network": network,
+            "nixDaemon": nix_daemon,
+            "readPaths": read_paths,
+            "writePaths": write_paths,
+            "memoryMax": memory_max,
+            "cpuQuota": cpu_quota,
+            "tasksMax": tasks_max,
+            "storePaths": store_paths,
+            "pathDirs": path_dirs,
+            "shell": shell,
+            "envBin": env_bin,
+            "caBundle": ca_bundle,
             "size": len(content.encode("utf-8")),
             "updatedAt": st.st_mtime,
             "readonly": True,
@@ -190,19 +403,34 @@ def _all_entries():
     return entries
 
 
-def _public_entry(entry, include_content=False):
+def _public_entry(entry, include_content=False, include_runtime=False):
     out = {
         "name": entry["name"],
         "description": entry["description"],
         "target": entry["target"],
         "secrets": list(entry["secrets"]),
         "timeout": entry["timeout"],
+        "sandbox": entry["sandbox"],
+        "network": entry["network"],
+        "nixDaemon": entry["nixDaemon"],
+        "readPaths": list(entry["readPaths"]),
+        "writePaths": list(entry["writePaths"]),
+        "memoryMax": entry["memoryMax"],
+        "cpuQuota": entry["cpuQuota"],
+        "tasksMax": entry["tasksMax"],
+        "storePathCount": len(entry["storePaths"]),
         "size": entry["size"],
         "updatedAt": entry["updatedAt"],
         "readonly": True,
     }
     if include_content:
         out["content"] = entry["_content"]
+    if include_runtime:
+        out["storePaths"] = list(entry["storePaths"])
+        out["pathDirs"] = list(entry["pathDirs"])
+        out["shell"] = entry["shell"]
+        out["envBin"] = entry["envBin"]
+        out["caBundle"] = entry["caBundle"]
     return out
 
 
@@ -219,7 +447,7 @@ def get_script(name):
     validate_name(name)
     with lock:
         entry = _all_entries().get(name)
-        return _public_entry(entry, include_content=True) if entry else None
+        return _public_entry(entry, include_content=True, include_runtime=True) if entry else None
 
 
 def exists(name):
@@ -365,97 +593,455 @@ def _resolve_ai_chat_bin(tmp_root):
     return bin_dir
 
 
+def _resolve_bwrap_binary(script):
+    """Locate bubblewrap; fail strictly if configured via AI_BWRAP or closure storePaths."""
+    explicit = os.getenv("AI_BWRAP", "").strip()
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return explicit
+        raise RuntimeError(f"Bubblewrap (AI_BWRAP={explicit}) nicht ausführbar.")
+    found = shutil.which("bwrap")
+    if found:
+        return found
+    if script.get("storePaths"):
+        raise RuntimeError("Bubblewrap (bwrap) wird für die Closure-Sandbox benötigt, wurde aber nicht gefunden.")
+    return None
+
+
+def _write_minimal_etc(tmp_root, work_dir):
+    etc_dir = tmp_root / "etc"
+    etc_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(etc_dir, 0o700)
+    uid = os.getuid()
+    gid = os.getgid()
+    passwd_lines = ["root:x:0:0:root:/root:/bin/sh"]
+    if uid != 0:
+        passwd_lines.append(f"ai-script:x:{uid}:{gid}:ai-script:{work_dir}:/bin/sh")
+    group_lines = ["root:x:0:"]
+    if gid != 0:
+        group_lines.append(f"ai-script:x:{gid}:")
+    passwd_path = etc_dir / "passwd"
+    group_path = etc_dir / "group"
+    passwd_path.write_text("\n".join(passwd_lines) + "\n", encoding="utf-8")
+    group_path.write_text("\n".join(group_lines) + "\n", encoding="utf-8")
+    os.chmod(passwd_path, 0o644)
+    os.chmod(group_path, 0o644)
+    return passwd_path, group_path
+
+
+def _build_bwrap_command(
+    bwrap_bin,
+    script,
+    *,
+    tmp_root,
+    work_dir,
+    inner_cmd,
+    trigger_socket=None,
+    bin_dir=None,
+):
+    """Construct additive bubblewrap sandbox argv for a controller script."""
+    store_paths = list(script.get("storePaths") or [])
+    nix_daemon = bool(script.get("nixDaemon", False))
+    network = bool(script.get("network", True))
+    read_paths = validate_host_paths(script.get("readPaths", []), field="readPaths")
+    write_paths = validate_host_paths(script.get("writePaths", []), field="writePaths")
+    shell = validate_opt_abs_path(script.get("shell"))
+    env_bin = validate_opt_abs_path(script.get("envBin"))
+    ca_bundle = validate_opt_abs_path(script.get("caBundle"))
+
+    additive_root = bool(store_paths or nix_daemon)
+    argv = [
+        bwrap_bin,
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+    ]
+    if not network:
+        argv.append("--unshare-net")
+    argv.extend(["--die-with-parent", "--new-session"])
+
+    mounted_roots = []
+    if additive_root:
+        passwd_path, group_path = _write_minimal_etc(tmp_root, work_dir)
+        argv.extend(
+            [
+                "--tmpfs", "/",
+                "--proc", "/proc",
+                "--dev", "/dev",
+                "--dir", "/tmp",
+                "--dir", "/etc",
+                "--dir", "/bin",
+                "--dir", "/usr/bin",
+                "--dir", "/nix/store",
+            ]
+        )
+        if nix_daemon:
+            argv.extend(
+                [
+                    "--ro-bind", "/nix/store", "/nix/store",
+                    "--bind-try", "/nix/var/nix/daemon-socket", "/nix/var/nix/daemon-socket",
+                    "--ro-bind-try", "/etc/nix", "/etc/nix",
+                ]
+            )
+            mounted_roots.extend(["/nix/store", "/nix/var/nix/daemon-socket", "/etc/nix"])
+        else:
+            for sp in store_paths:
+                argv.extend(["--ro-bind", sp, sp])
+            # Ensure prebuilt bin dir outside closure (e.g. local test) is readable if needed.
+            if bin_dir is not None:
+                bdir_str = str(bin_dir)
+                if not _is_same_or_subpath(bdir_str, str(tmp_root)) and not any(
+                    _is_same_or_subpath(bdir_str, sp) for sp in store_paths
+                ):
+                    argv.extend(["--ro-bind-try", bdir_str, bdir_str])
+        if shell:
+            argv.extend(["--symlink", shell, "/bin/sh"])
+        elif os.path.exists("/bin/sh"):
+            argv.extend(["--ro-bind", "/bin/sh", "/bin/sh"])
+        if env_bin:
+            argv.extend(["--symlink", env_bin, "/usr/bin/env"])
+        argv.extend(
+            [
+                "--ro-bind", str(passwd_path), "/etc/passwd",
+                "--ro-bind", str(group_path), "/etc/group",
+                "--ro-bind-try", "/etc/localtime", "/etc/localtime",
+            ]
+        )
+        if network:
+            for etc_net in (
+                "/etc/resolv.conf",
+                "/etc/hosts",
+                "/etc/nsswitch.conf",
+                "/etc/services",
+                "/etc/protocols",
+            ):
+                argv.extend(["--ro-bind-try", etc_net, etc_net])
+            if ca_bundle:
+                argv.extend(
+                    [
+                        "--dir", "/etc/ssl/certs",
+                        "--symlink", ca_bundle, "/etc/ssl/certs/ca-certificates.crt",
+                        "--symlink", ca_bundle, "/etc/ssl/certs/ca-bundle.crt",
+                    ]
+                )
+            else:
+                argv.extend(["--ro-bind-try", "/etc/ssl", "/etc/ssl"])
+    else:
+        # Fallback for hand-crafted AI_SCRIPTS without Nix closure metadata.
+        argv.extend(
+            [
+                "--ro-bind", "/", "/",
+                "--dev-bind", "/dev", "/dev",
+                "--proc", "/proc",
+            ]
+        )
+        mounted_roots.append("/")
+
+    for rp in read_paths:
+        argv.extend(["--ro-bind-try", rp, rp])
+        mounted_roots.append(rp)
+    for wp in write_paths:
+        argv.extend(["--bind-try", wp, wp])
+        mounted_roots.append(wp)
+
+    # Defense-in-depth: always mask controller secrets/state/credentials behind empty tmpfs
+    # whenever a parent directory (e.g. /var/lib/ai-controller, /run, or /) was mounted.
+    for sens in _sensitive_host_paths():
+        if any(_is_same_or_subpath(sens, root) for root in mounted_roots):
+            argv.extend(["--tmpfs", sens])
+
+    argv.extend(["--bind", str(tmp_root), str(tmp_root)])
+    if trigger_socket:
+        argv.extend(["--bind", str(trigger_socket), str(tmp_root / "trigger.sock")])
+    argv.extend(["--chdir", str(work_dir), "--", *inner_cmd])
+    return argv
+
+
+def _find_delegated_cgroup_root(cgroup_root=CGROUP_ROOT, proc_cgroup=PROC_SELF_CGROUP):
+    """Locate the writable cgroup v2 parent directory delegated to this controller service."""
+    try:
+        raw = Path(proc_cgroup).read_text("utf-8")
+    except OSError:
+        return None
+    rel = None
+    for line in raw.splitlines():
+        if line.startswith("0::"):
+            rel = line[3:].strip()
+            break
+    if not rel:
+        return None
+    self_cg = Path(cgroup_root) / rel.lstrip("/")
+    candidates = []
+    # With systemd DelegateSubgroup=controller, self_cg is .../ai-controller.service/controller
+    # and sibling script cgroups must be created in its parent .../ai-controller.service.
+    if self_cg.parent != Path(cgroup_root):
+        candidates.append(self_cg.parent)
+    candidates.append(self_cg)
+    for cand in candidates:
+        if (
+            cand.is_dir()
+            and os.access(cand, os.W_OK | os.X_OK)
+            and (cand / "cgroup.subtree_control").exists()
+        ):
+            return cand
+    return None
+
+
+class _ScriptCgroup:
+    """Per-run cgroups v2 leaf cgroup enforcing memory.max, cpu.max, and pids.max."""
+
+    def __init__(
+        self,
+        *,
+        memory_max=None,
+        cpu_quota=None,
+        tasks_max=None,
+        cgroup_root=CGROUP_ROOT,
+        proc_cgroup=PROC_SELF_CGROUP,
+    ):
+        self.memory_bytes = parse_memory_bytes(memory_max) if memory_max else None
+        self.cpu_max = format_cpu_max(cpu_quota) if cpu_quota else None
+        self.tasks_max = validate_tasks_max(tasks_max) if tasks_max is not None else None
+        self.cgroup_root = cgroup_root
+        self.proc_cgroup = proc_cgroup
+        self.path = None
+
+    @property
+    def has_limits(self):
+        return (
+            self.memory_bytes is not None
+            or self.cpu_max is not None
+            or self.tasks_max is not None
+        )
+
+    def __enter__(self):
+        if not self.has_limits:
+            return self
+        enforce = os.getenv("AI_CGROUP_ENFORCE", "").strip() in ("1", "true", "yes")
+        root = _find_delegated_cgroup_root(self.cgroup_root, self.proc_cgroup)
+        if root is None:
+            if enforce:
+                raise RuntimeError(
+                    "Delegierte cgroup v2 für Skript-Ressourcenlimits nicht verfügbar."
+                )
+            return self
+        needed = []
+        if self.memory_bytes is not None:
+            needed.append("memory")
+        if self.cpu_max is not None:
+            needed.append("cpu")
+        if self.tasks_max is not None:
+            needed.append("pids")
+        try:
+            subtree_file = root / "cgroup.subtree_control"
+            active = set(subtree_file.read_text("utf-8").split())
+            missing = [ctrl for ctrl in needed if ctrl not in active]
+            if missing:
+                subtree_file.write_text(" ".join("+" + c for c in missing), encoding="utf-8")
+            name = f"script-{os.getpid()}-{threading.get_ident()}-{pysecrets.token_hex(4)}"
+            cg_dir = root / name
+            cg_dir.mkdir(mode=0o755)
+            try:
+                if self.memory_bytes is not None:
+                    (cg_dir / "memory.max").write_text(str(self.memory_bytes), encoding="utf-8")
+                if self.cpu_max is not None:
+                    (cg_dir / "cpu.max").write_text(self.cpu_max, encoding="utf-8")
+                if self.tasks_max is not None:
+                    (cg_dir / "pids.max").write_text(str(self.tasks_max), encoding="utf-8")
+            except Exception:
+                try:
+                    cg_dir.rmdir()
+                except OSError:
+                    pass
+                raise
+            self.path = cg_dir
+        except OSError as exc:
+            if enforce:
+                raise RuntimeError(f"cgroup-Limit konnte nicht eingerichtet werden: {exc}") from exc
+        return self
+
+    def preexec(self):
+        if self.path is None:
+            return None
+        procs_bytes = os.fsencode(str(self.path / "cgroup.procs"))
+
+        def _enter():
+            os.setsid()
+            fd = os.open(procs_bytes, os.O_WRONLY)
+            try:
+                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+
+        return _enter
+
+    def kill_all(self):
+        if self.path is None:
+            return
+        kill_file = self.path / "cgroup.kill"
+        if kill_file.exists():
+            try:
+                kill_file.write_text("1", encoding="utf-8")
+            except OSError:
+                pass
+
+    def oom_killed(self):
+        if self.path is None:
+            return False
+        events_file = self.path / "memory.events"
+        try:
+            for line in events_file.read_text("utf-8").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "oom_kill" and int(parts[1]) > 0:
+                    return True
+        except (OSError, ValueError):
+            pass
+        return False
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.path is None:
+            return
+        self.kill_all()
+        for _ in range(10):
+            try:
+                self.path.rmdir()
+                break
+            except OSError:
+                time.sleep(0.05)
+        self.path = None
+
+
+class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class ScriptTriggerServer:
-    """Loopback-only HTTP server granting active script runs scoped chat-trigger access."""
+    """Loopback HTTP + Unix socket server granting active script runs scoped chat-trigger access."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._sessions = {}
         self._server = None
         self._thread = None
+        self._unix_server = None
+        self._unix_thread = None
+        self._unix_dir = None
+        self._unix_path = None
+
+    @property
+    def socket_path(self):
+        with self._lock:
+            return self._unix_path
+
+    def _make_handler(self):
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def address_string(self):
+                if isinstance(self.client_address, tuple) and self.client_address:
+                    return str(self.client_address[0])
+                return "unix"
+
+            def _auth(self):
+                header = self.headers.get("Authorization", "")
+                if not header.startswith("Bearer "):
+                    return None
+                return outer._lookup(header[7:])
+
+            def _send_json(self, status, payload):
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path != "/projects":
+                    return self._send_json(404, {"error": "Not found"})
+                session = self._auth()
+                if not session:
+                    return self._send_json(401, {"error": "Unauthorized"})
+                cb = session.get("on_list_projects")
+                if not cb:
+                    return self._send_json(200, [])
+                try:
+                    return self._send_json(200, cb())
+                except Exception as exc:
+                    return self._send_json(500, {"error": str(exc)})
+
+            def do_POST(self):
+                if self.path != "/trigger":
+                    return self._send_json(404, {"error": "Not found"})
+                session = self._auth()
+                if not session:
+                    return self._send_json(401, {"error": "Unauthorized"})
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return self._send_json(400, {"error": "Invalid Content-Length"})
+                if not 0 < length <= 1048576:
+                    return self._send_json(413, {"error": "Payload too large"})
+                try:
+                    body = json.loads(self.rfile.read(length))
+                except (ValueError, UnicodeDecodeError):
+                    return self._send_json(400, {"error": "Invalid JSON"})
+                if not isinstance(body, dict):
+                    return self._send_json(400, {"error": "Expected JSON object"})
+                with session["lock"]:
+                    if session["count"] >= session["max_triggers"]:
+                        return self._send_json(
+                            429,
+                            {
+                                "error": f"Maximal {session['max_triggers']} Chat-Trigger pro Skriptlauf erlaubt."
+                            },
+                        )
+                    session["count"] += 1
+                try:
+                    res = session["on_trigger"](body)
+                    return self._send_json(200, res)
+                except ValueError as exc:
+                    return self._send_json(400, {"error": str(exc)})
+                except KeyError:
+                    return self._send_json(404, {"error": "Projekt oder Chat nicht gefunden."})
+                except RuntimeError as exc:
+                    return self._send_json(409, {"error": str(exc)})
+                except Exception as exc:
+                    return self._send_json(502, {"error": f"Trigger fehlgeschlagen: {type(exc).__name__}"})
+
+        return Handler
 
     def ensure_started(self):
         with self._lock:
             if self._server is not None:
                 return self._server.server_port
-            outer = self
-
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, fmt, *args):
-                    pass
-
-                def _auth(self):
-                    header = self.headers.get("Authorization", "")
-                    if not header.startswith("Bearer "):
-                        return None
-                    return outer._lookup(header[7:])
-
-                def _send_json(self, status, payload):
-                    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                    self.send_response(status)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(data)
-
-                def do_GET(self):
-                    if self.path != "/projects":
-                        return self._send_json(404, {"error": "Not found"})
-                    session = self._auth()
-                    if not session:
-                        return self._send_json(401, {"error": "Unauthorized"})
-                    cb = session.get("on_list_projects")
-                    if not cb:
-                        return self._send_json(200, [])
-                    try:
-                        return self._send_json(200, cb())
-                    except Exception as exc:
-                        return self._send_json(500, {"error": str(exc)})
-
-                def do_POST(self):
-                    if self.path != "/trigger":
-                        return self._send_json(404, {"error": "Not found"})
-                    session = self._auth()
-                    if not session:
-                        return self._send_json(401, {"error": "Unauthorized"})
-                    try:
-                        length = int(self.headers.get("Content-Length", "0"))
-                    except ValueError:
-                        return self._send_json(400, {"error": "Invalid Content-Length"})
-                    if not 0 < length <= 1048576:
-                        return self._send_json(413, {"error": "Payload too large"})
-                    try:
-                        body = json.loads(self.rfile.read(length))
-                    except (ValueError, UnicodeDecodeError):
-                        return self._send_json(400, {"error": "Invalid JSON"})
-                    if not isinstance(body, dict):
-                        return self._send_json(400, {"error": "Expected JSON object"})
-                    with session["lock"]:
-                        if session["count"] >= session["max_triggers"]:
-                            return self._send_json(
-                                429,
-                                {
-                                    "error": f"Maximal {session['max_triggers']} Chat-Trigger pro Skriptlauf erlaubt."
-                                },
-                            )
-                        session["count"] += 1
-                    try:
-                        res = session["on_trigger"](body)
-                        return self._send_json(200, res)
-                    except ValueError as exc:
-                        return self._send_json(400, {"error": str(exc)})
-                    except KeyError:
-                        return self._send_json(404, {"error": "Projekt oder Chat nicht gefunden."})
-                    except RuntimeError as exc:
-                        return self._send_json(409, {"error": str(exc)})
-                    except Exception as exc:
-                        return self._send_json(502, {"error": f"Trigger fehlgeschlagen: {type(exc).__name__}"})
-
-            self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            handler = self._make_handler()
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             self._server.daemon_threads = True
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
+            # Also expose a Unix domain socket so offline (--unshare-net) sandboxed scripts can use ai-chat.
+            try:
+                sock_dir = tempfile.mkdtemp(prefix="ai-trig-")
+                os.chmod(sock_dir, 0o700)
+                sock_path = os.path.join(sock_dir, "t.sock")
+                self._unix_server = _ThreadingUnixHTTPServer(sock_path, handler)
+                os.chmod(sock_path, 0o600)
+                self._unix_dir = sock_dir
+                self._unix_path = sock_path
+                self._unix_thread = threading.Thread(
+                    target=self._unix_server.serve_forever, daemon=True
+                )
+                self._unix_thread.start()
+            except OSError:
+                self._unix_server = None
+                self._unix_path = None
             return self._server.server_port
 
     def register(self, on_trigger, on_list_projects=None, max_triggers=MAX_TRIGGERS_PER_RUN):
@@ -486,10 +1072,20 @@ class ScriptTriggerServer:
         with self._lock:
             server = self._server
             self._server = None
+            unix_server = self._unix_server
+            self._unix_server = None
+            unix_dir = self._unix_dir
+            self._unix_dir = None
+            self._unix_path = None
             self._sessions.clear()
         if server is not None:
             server.shutdown()
             server.server_close()
+        if unix_server is not None:
+            unix_server.shutdown()
+            unix_server.server_close()
+        if unix_dir:
+            shutil.rmtree(unix_dir, ignore_errors=True)
 
 
 def run_on_controller(
@@ -503,15 +1099,20 @@ def run_on_controller(
     vm_running=False,
     trigger_url=None,
     trigger_token=None,
+    trigger_socket=None,
     job_name="",
     source="manual",
 ):
-    """Run a script directly on the controller with isolated secrets and sanitized env."""
+    """Run a script directly on the controller with isolated secrets, bwrap sandbox, and cgroups v2."""
     clean_args = validate_args(list(args))
     timeout = validate_timeout(script.get("timeout", DEFAULT_TIMEOUT))
     content = script["content"].replace("\r\n", "\n")
+    sandbox_enabled = bool(script.get("sandbox", True))
+    network_enabled = bool(script.get("network", True))
+    bwrap_bin = _resolve_bwrap_binary(script) if sandbox_enabled else None
 
     started = time.monotonic()
+    oom_killed = False
     with tempfile.TemporaryDirectory(prefix="ai-script-") as tmp_root:
         root = Path(tmp_root)
         os.chmod(root, 0o700)
@@ -527,7 +1128,19 @@ def run_on_controller(
             val = os.environ.get(key)
             if val is not None:
                 env[key] = val
-        env.setdefault("PATH", "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin")
+        path_dirs = validate_path_dirs(script.get("pathDirs", []))
+        if path_dirs:
+            env["PATH"] = ":".join(path_dirs)
+        else:
+            env.setdefault("PATH", "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin")
+        ca_bundle = validate_opt_abs_path(script.get("caBundle"))
+        if network_enabled and ca_bundle:
+            for ca_key in ("SSL_CERT_FILE", "NIX_SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"):
+                env[ca_key] = ca_bundle
+        elif not network_enabled:
+            for ca_key in ("SSL_CERT_FILE", "NIX_SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"):
+                env.pop(ca_key, None)
+
         env.update(
             {
                 "HOME": str(work_dir),
@@ -545,11 +1158,17 @@ def run_on_controller(
         if job_name:
             env["AI_CRON_JOB"] = str(job_name)
 
-        if trigger_url and trigger_token:
+        bin_dir = None
+        if trigger_token and (trigger_url or trigger_socket):
             bin_dir = _resolve_ai_chat_bin(root)
             env["PATH"] = f"{bin_dir}:{env['PATH']}"
-            env["AI_TRIGGER_URL"] = str(trigger_url)
             env["AI_TRIGGER_TOKEN"] = str(trigger_token)
+            if trigger_socket:
+                env["AI_TRIGGER_SOCKET"] = (
+                    str(root / "trigger.sock") if bwrap_bin else str(trigger_socket)
+                )
+            if trigger_url and (network_enabled or not bwrap_bin):
+                env["AI_TRIGGER_URL"] = str(trigger_url)
 
         for sname, sdata in (secret_map or {}).items():
             secrets_store.validate_name(sname)
@@ -568,53 +1187,79 @@ def run_on_controller(
             handle.write(content)
         os.chmod(script_path, 0o700)
 
-        cmd = _script_command(script_path, content, clean_args)
+        inner_cmd = _script_command(script_path, content, clean_args)
+        if bwrap_bin:
+            cmd = _build_bwrap_command(
+                bwrap_bin,
+                script,
+                tmp_root=root,
+                work_dir=work_dir,
+                inner_cmd=inner_cmd,
+                trigger_socket=trigger_socket if trigger_token else None,
+                bin_dir=bin_dir,
+            )
+        else:
+            cmd = inner_cmd
 
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(work_dir),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        out_chunks, err_chunks = [], []
-        out_over, err_over = [False], [False]
-        t_out = threading.Thread(
-            target=_read_bounded,
-            args=(proc.stdout, MAX_RAW_CAPTURE_BYTES, out_chunks, out_over),
-            daemon=True,
-        )
-        t_err = threading.Thread(
-            target=_read_bounded,
-            args=(proc.stderr, MAX_RAW_CAPTURE_BYTES, err_chunks, err_over),
-            daemon=True,
-        )
-        t_out.start()
-        t_err.start()
-        timed_out = False
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        with _ScriptCgroup(
+            memory_max=script.get("memoryMax"),
+            cpu_quota=script.get("cpuQuota"),
+            tasks_max=script.get("tasksMax"),
+        ) as cg:
+            preexec = cg.preexec()
+            popen_kwargs = dict(
+                cwd=str(work_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if preexec is not None:
+                popen_kwargs["preexec_fn"] = preexec
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            out_chunks, err_chunks = [], []
+            out_over, err_over = [False], [False]
+            t_out = threading.Thread(
+                target=_read_bounded,
+                args=(proc.stdout, MAX_RAW_CAPTURE_BYTES, out_chunks, out_over),
+                daemon=True,
+            )
+            t_err = threading.Thread(
+                target=_read_bounded,
+                args=(proc.stderr, MAX_RAW_CAPTURE_BYTES, err_chunks, err_over),
+                daemon=True,
+            )
+            t_out.start()
+            t_err.start()
+            timed_out = False
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-        finally:
-            t_out.join(timeout=5)
-            t_err.join(timeout=5)
-            proc.stdout.close()
-            proc.stderr.close()
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                cg.kill_all()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            finally:
+                t_out.join(timeout=5)
+                t_err.join(timeout=5)
+                proc.stdout.close()
+                proc.stderr.close()
+            oom_killed = cg.oom_killed()
 
     duration_ms = int((time.monotonic() - started) * 1000)
     raw_out = b"".join(out_chunks).decode("utf-8", errors="replace")
     raw_err = b"".join(err_chunks).decode("utf-8", errors="replace")
+    if oom_killed:
+        note = f"[OOM] Skript überschritt Speicherlimit ({script.get('memoryMax')}).\n"
+        raw_err = (raw_err + ("\n" if raw_err and not raw_err.endswith("\n") else "") + note)
     extra_redact = (trigger_token,) if trigger_token else ()
     stdout, stderr, cut = finalize_output(raw_out, raw_err, secret_map, extra_values=extra_redact)
-    return {
+    out = {
         "name": script["name"],
         "target": "controller",
         "exitCode": None if timed_out else proc.returncode,
@@ -624,3 +1269,6 @@ def run_on_controller(
         "stderr": stderr,
         "truncated": bool(cut or out_over[0] or err_over[0]),
     }
+    if oom_killed:
+        out["oomKilled"] = True
+    return out

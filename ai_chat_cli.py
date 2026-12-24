@@ -1,11 +1,53 @@
 """CLI helper exposed as `ai-chat` to controller-side scripts."""
 
 import argparse
+import http.client
 import json
 import os
+import socket
 import sys
 import urllib.error
 import urllib.request
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def _request(method, path, *, token, url="", socket_path="", payload=None, timeout=30):
+    headers = {"Authorization": "Bearer " + token}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    if socket_path:
+        conn = _UnixHTTPConnection(socket_path, timeout=timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, raw
+        finally:
+            conn.close()
+    req = urllib.request.Request(
+        url + path,
+        data=body,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace")
 
 
 def main():
@@ -55,23 +97,21 @@ def main():
     args = parser.parse_args()
 
     url = os.environ.get("AI_TRIGGER_URL", "").rstrip("/")
+    socket_path = os.environ.get("AI_TRIGGER_SOCKET", "").strip()
     token = os.environ.get("AI_TRIGGER_TOKEN", "")
-    if not url or not token:
-        print("ai-chat: AI_TRIGGER_URL/AI_TRIGGER_TOKEN not configured.", file=sys.stderr)
+    if (not url and not socket_path) or not token:
+        print("ai-chat: AI_TRIGGER_URL/AI_TRIGGER_SOCKET/AI_TRIGGER_TOKEN not configured.", file=sys.stderr)
         return 2
 
     if args.list_projects:
-        req = urllib.request.Request(
-            url + "/projects",
-            headers={"Authorization": "Bearer " + token},
-            method="GET",
-        )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                sys.stdout.write(resp.read().decode("utf-8", errors="replace") + "\n")
-            return 0
-        except urllib.error.HTTPError as exc:
-            sys.stderr.write(exc.read().decode("utf-8", errors="replace") + "\n")
+            status, raw = _request(
+                "GET", "/projects", token=token, url=url, socket_path=socket_path, timeout=30
+            )
+            if 200 <= status < 300:
+                sys.stdout.write(raw + "\n")
+                return 0
+            sys.stderr.write(raw + "\n")
             return 1
         except Exception as exc:
             print(f"ai-chat: {exc}", file=sys.stderr)
@@ -116,22 +156,20 @@ def main():
     if args.permission_mode is not None:
         payload["permissionMode"] = args.permission_mode
 
-    req = urllib.request.Request(
-        url + "/trigger",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": "Bearer " + token,
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
     timeout = 3600 if args.wait else 30
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            sys.stdout.write(resp.read().decode("utf-8", errors="replace") + "\n")
-        return 0
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+        status, body = _request(
+            "POST",
+            "/trigger",
+            token=token,
+            url=url,
+            socket_path=socket_path,
+            payload=payload,
+            timeout=timeout,
+        )
+        if 200 <= status < 300:
+            sys.stdout.write(body + "\n")
+            return 0
         try:
             err = json.loads(body).get("error", body)
         except ValueError:

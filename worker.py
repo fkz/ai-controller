@@ -1348,6 +1348,18 @@ try:
         out.write(content)
     os.chmod(script_path, 0o700)
     cmd = [str(script_path), *args] if content.startswith('#!') else ['/bin/sh', str(script_path), *args]
+    limit_props = []
+    mem_max = payload.get('memoryMax')
+    cpu_quota = payload.get('cpuQuota')
+    tasks_max = payload.get('tasksMax')
+    if mem_max:
+        limit_props.extend(['-p', f'MemoryMax={mem_max}'])
+    if cpu_quota:
+        limit_props.extend(['-p', f'CPUQuota={cpu_quota}'])
+    if tasks_max is not None:
+        limit_props.extend(['-p', f'TasksMax={int(tasks_max)}'])
+    if limit_props and shutil.which('systemd-run') and os.geteuid() == 0:
+        cmd = ['systemd-run', '--quiet', '--scope', '--collect', *limit_props, '--', *cmd]
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -1410,6 +1422,9 @@ def run_isolated_script(p, script, secret_map, args=(), *, chat_id="main"):
             "projectName": p.get("name", ""),
             "chatId": chat_id,
             "timeout": timeout,
+            "memoryMax": script.get("memoryMax"),
+            "cpuQuota": script.get("cpuQuota"),
+            "tasksMax": script.get("tasksMax"),
         },
         ensure_ascii=False,
     )

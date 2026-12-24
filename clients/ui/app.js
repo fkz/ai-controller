@@ -2590,6 +2590,27 @@ function parseScriptArgs(raw){
   return args
 }
 
+function formatScriptPolicyParts(item){
+  const parts=[]
+  if(item?.target==='controller'){
+    if(item.sandbox===false){
+      parts.push('Ohne Sandbox')
+    }else if(item.sandbox){
+      const mode=item.nixDaemon
+        ?'Sandbox (Nix-Daemon)'
+        :item.storePathCount?'Sandbox ('+item.storePathCount+' Store-Pfade)':'Sandbox'
+      parts.push(mode)
+      if(item.network===false)parts.push('Offline')
+    }
+    if(item.readPaths?.length)parts.push('Lesen: '+item.readPaths.join(', '))
+    if(item.writePaths?.length)parts.push('Schreiben: '+item.writePaths.join(', '))
+  }
+  if(item?.memoryMax)parts.push('RAM ≤ '+item.memoryMax)
+  if(item?.cpuQuota)parts.push('CPU ≤ '+item.cpuQuota)
+  if(item?.tasksMax!=null)parts.push('Tasks ≤ '+item.tasksMax)
+  return parts
+}
+
 function renderScriptCodePreview(content){
   const box=el('details','','script-code-preview')
   box.append(el('summary','Skript-Inhalt anzeigen (schreibgeschützt, Nix)'),el('pre',content||''))
@@ -2770,6 +2791,7 @@ function renderProjectScriptsView(data,p,feed){
       const meta=el('div','','secret-meta')
       if(item){
         meta.append(el('span','Timeout: '+item.timeout+' s'))
+        for(const pText of formatScriptPolicyParts(item))meta.append(el('span',pText))
         if(item.secrets?.length){
           meta.append(el('span','Secrets: '))
           for(const sn of item.secrets)meta.append(el('code',sn))
@@ -2910,6 +2932,7 @@ function renderProjectScriptsView(data,p,feed){
       if(item.description)col.append(el('div',item.description,'secret-desc'))
       const meta=el('div','','secret-meta')
       meta.append(el('span','Timeout: '+item.timeout+' s'))
+      for(const pText of formatScriptPolicyParts(item))meta.append(el('span',pText))
       if(item.secrets?.length)meta.append(el('span','Secrets: '+item.secrets.join(', ')))
       col.append(meta)
       const enable=el('button','Aktivieren','primary')
@@ -3128,8 +3151,10 @@ function renderServerScripts(){
     const secInfo=item.secrets?.length
       ?'Secrets: '+item.secrets.map(s=>s+' ($'+scriptSecretEnvName(s)+')').join(', ')
       :'Keine Secrets'
+    const policyParts=formatScriptPolicyParts(item)
+    const policyInfo=policyParts.length?' · '+policyParts.join(' · '):''
     const lastInfo=item.lastRun?' · Zuletzt: '+formatRunTimestamp(item.lastRun.startedAt):''
-    const meta=el('div',secInfo+' · Timeout '+item.timeout+' s'+(used?' · Aktiv für: '+used:' · Noch keinem Projekt zugeordnet')+lastInfo,'secret-meta')
+    const meta=el('div',secInfo+' · Timeout '+item.timeout+' s'+policyInfo+(used?' · Aktiv für: '+used:' · Noch keinem Projekt zugeordnet')+lastInfo,'secret-meta')
     col.append(meta)
     row.append(col)
     if(item.content)row.append(renderScriptCodePreview(item.content))

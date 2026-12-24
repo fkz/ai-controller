@@ -66,6 +66,64 @@ let
     } > "$out/bin/ai-chat"
     chmod 755 "$out/bin/ai-chat"
   '';
+  isSafeScriptPath = p:
+    lib.hasPrefix "/" p
+    && p != "/"
+    && !(lib.hasInfix ".." p)
+    && !(p == "/var/lib/ai-controller/.state" || lib.hasPrefix "/var/lib/ai-controller/.state/" p)
+    && !(p == "/var/lib/private/ai-controller/.state" || lib.hasPrefix "/var/lib/private/ai-controller/.state/" p)
+    && !(p == "/run/credentials" || lib.hasPrefix "/run/credentials/" p);
+  scriptsJson = pkgs.runCommand "ai-scripts.json" {
+    nativeBuildInputs = [ pkgs.python3 ];
+    passAsFile = [ "baseJson" ];
+    baseJson = builtins.toJSON (lib.mapAttrs (name: spec:
+      let
+        scriptFile = pkgs.writeText "ai-script-${name}" spec.content;
+        binPackages = cfg.scriptPackages ++ spec.packages;
+        closure = pkgs.closureInfo {
+          rootPaths = [
+            scriptFile
+            pkgs.bash
+            pkgs.coreutils
+            app
+          ] ++ lib.optional spec.network pkgs.cacert
+            ++ binPackages;
+        };
+      in {
+        inherit (spec) description target content secrets timeout
+          sandbox network nixDaemon readPaths writePaths
+          memoryMax cpuQuota tasksMax;
+        pathDirs = lib.optionals (spec.target == "controller") (
+          map (p: "${p}/bin") ([ pkgs.bash pkgs.coreutils ] ++ binPackages)
+        );
+        shell = lib.optionalString (spec.target == "controller") "${pkgs.bash}/bin/sh";
+        envBin = lib.optionalString (spec.target == "controller") "${pkgs.coreutils}/bin/env";
+        caBundle = lib.optionalString (spec.target == "controller" && spec.network)
+          "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+        closureFile = lib.optionalString (spec.target == "controller" && spec.sandbox && !spec.nixDaemon)
+          "${closure}/store-paths";
+      }
+    ) cfg.scripts);
+  } ''
+    python3 - "$baseJsonPath" "$out" <<'PY'
+    import json, pathlib, sys
+    data = json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8"))
+    for spec in data.values():
+        cf = spec.pop("closureFile", "")
+        if cf:
+            lines = [
+                line.strip()
+                for line in pathlib.Path(cf).read_text("utf-8").splitlines()
+                if line.strip()
+            ]
+            spec["storePaths"] = sorted(set(lines))
+        else:
+            spec["storePaths"] = []
+    pathlib.Path(sys.argv[2]).write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    PY
+  '';
 in {
   options.services.ai-controller = {
     enable = lib.mkEnableOption "AI project controller";
@@ -147,6 +205,51 @@ in {
           content = lib.mkOption { type = lines; };
           secrets = lib.mkOption { type = listOf str; default = []; };
           timeout = lib.mkOption { type = ints.positive; default = 300; };
+          packages = lib.mkOption {
+            type = listOf package;
+            default = [];
+            description = "Additional packages exposed in PATH and added to this script's sandbox closure (controller target).";
+          };
+          sandbox = lib.mkOption {
+            type = bool;
+            default = true;
+            description = "Run controller script in an additive bubblewrap closure sandbox (empty root, only declared store closure and explicit opt-in paths).";
+          };
+          network = lib.mkOption {
+            type = bool;
+            default = true;
+            description = "Allow network access inside the controller script sandbox. Set to false for offline execution (--unshare-net; ai-chat remains available over Unix socket).";
+          };
+          nixDaemon = lib.mkOption {
+            type = bool;
+            default = false;
+            description = "Opt-in: expose /nix/store (read-only), /etc/nix, and /nix/var/nix/daemon-socket inside the sandbox for scripts invoking nix.";
+          };
+          readPaths = lib.mkOption {
+            type = listOf str;
+            default = [];
+            description = "Opt-in: absolute host paths mounted read-only into the controller script sandbox.";
+          };
+          writePaths = lib.mkOption {
+            type = listOf str;
+            default = [];
+            description = "Opt-in: absolute host paths mounted read-write into the controller script sandbox (controller .state and /run/credentials remain masked).";
+          };
+          memoryMax = lib.mkOption {
+            type = nullOr (strMatching "[1-9][0-9]*([KMGT]i?)?");
+            default = null;
+            description = "Optional cgroups v2 memory limit per run (e.g. '256M', '1G', '512Mi').";
+          };
+          cpuQuota = lib.mkOption {
+            type = nullOr (strMatching "[1-9][0-9]*%");
+            default = null;
+            description = "Optional cgroups v2 CPU quota per run (e.g. '50%', '200%').";
+          };
+          tasksMax = lib.mkOption {
+            type = nullOr ints.positive;
+            default = null;
+            description = "Optional cgroups v2 process/thread limit (pids.max) per run.";
+          };
         };
       });
     };
@@ -255,19 +358,26 @@ in {
   } ++ lib.optional (cfg.enable && cfg.cronJobs != {}) {
     assertion = lib.all (job: lib.hasAttr job.script cfg.scripts) (lib.attrValues cfg.cronJobs);
     message = "Every services.ai-controller.cronJobs entry must reference an existing script in services.ai-controller.scripts.";
+  } ++ lib.optional (cfg.enable && cfg.scripts != {}) {
+    assertion = lib.all (spec:
+      lib.all isSafeScriptPath (spec.readPaths ++ spec.writePaths)
+    ) (lib.attrValues cfg.scripts);
+    message = "services.ai-controller.scripts.<name>.readPaths/writePaths must be absolute paths without '..', '/', '.state', or '/run/credentials'.";
   };
   config.systemd.services.ai-controller = lib.mkIf cfg.enable {
     description = "AI project controller";
     wantedBy = [ "multi-user.target" ];
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
-    path = [ pkgs.openssh pkgs.codex agy ] ++ cfg.scriptPackages;
+    path = [ pkgs.openssh pkgs.codex agy pkgs.bubblewrap ] ++ cfg.scriptPackages;
     serviceConfig = {
       DynamicUser = true;
       StateDirectory = "ai-controller";
       StateDirectoryMode = "0700";
       WorkingDirectory = "/var/lib/ai-controller";
       UMask = "0077";
+      Delegate = "cpu memory pids";
+      DelegateSubgroup = "controller";
       LoadCredential = [
         "hcloud:/var/secrets/ai-hcloud"
         "storage-key:${cfg.storageKey}"
@@ -286,10 +396,12 @@ in {
       IDLE_MINUTES = toString cfg.idleMinutes;
       STORAGE_BOX = cfg.storageBox;
       TMPDIR = "/var/lib/ai-controller";
+      AI_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
+      AI_CGROUP_ENFORCE = "1";
     } // lib.optionalAttrs (cfg.projectSecretsDir != null) {
       PROJECT_SECRETS_DIRECTORY = cfg.projectSecretsDir;
     } // lib.optionalAttrs (cfg.scripts != {}) {
-      AI_SCRIPTS = toString (pkgs.writeText "scripts.json" (builtins.toJSON cfg.scripts));
+      AI_SCRIPTS = toString scriptsJson;
     } // lib.optionalAttrs (cfg.cronJobs != {}) {
       AI_CRON_JOBS = toString (pkgs.writeText "cron-jobs.json" (builtins.toJSON cfg.cronJobs));
     };

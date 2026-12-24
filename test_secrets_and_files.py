@@ -993,6 +993,307 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
             self.assertNotIn("alpha-check", json.dumps(mcp_view))
             self.assertNotIn("zeta-deploy", json.dumps(mcp_view))
 
+    def test_script_sandbox_bwrap_closure_and_path_validation(self):
+        # Validators accept clean values and reject sensitive/malformed ones
+        self.assertEqual(scripts_store.parse_memory_bytes("256M"), 256 * 1024 * 1024)
+        self.assertEqual(scripts_store.parse_memory_bytes("2G"), 2 * 1024 ** 3)
+        self.assertEqual(scripts_store.format_cpu_max("50%"), "50000 100000")
+        self.assertEqual(scripts_store.format_cpu_max("200%"), "200000 100000")
+        self.assertEqual(scripts_store.validate_tasks_max(64), 64)
+
+        for bad_mem in ("0M", "1M", "abc", "512MB", "-5M"):
+            with self.assertRaises(ValueError, msg=bad_mem):
+                scripts_store.parse_memory_bytes(bad_mem)
+        for bad_cpu in ("0%", "abc", "50", "99999%"):
+            with self.assertRaises(ValueError, msg=bad_cpu):
+                scripts_store.format_cpu_max(bad_cpu)
+        for bad_tasks in (0, -1, True, "10", 100000):
+            with self.assertRaises(ValueError, msg=str(bad_tasks)):
+                scripts_store.validate_tasks_max(bad_tasks)
+        for bad_path in (
+            "relative/path",
+            "/",
+            "/tmp/../etc",
+            "/var/lib/ai-controller/.state",
+            "/var/lib/ai-controller/.state/secrets/foo",
+            "/run/credentials",
+            "/run/credentials/ai-controller.service",
+            str(self.tmp),
+            str(self.tmp / "secrets"),
+        ):
+            with self.assertRaises(ValueError, msg=bad_path):
+                scripts_store.validate_host_paths([bad_path])
+        for bad_store in ("/etc/passwd", "/nix/store/a/b", "/nix/store/.."):
+            with self.assertRaises(ValueError, msg=bad_store):
+                scripts_store.validate_store_paths([bad_store])
+
+        # 1) Additive empty-root closure sandbox + offline (--unshare-net) + defense-in-depth masking
+        run_root = self.tmp / "run-bwrap"
+        work_dir = run_root / "work"
+        work_dir.mkdir(parents=True)
+        store_paths = [
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash-5.2",
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-coreutils-9.5",
+        ]
+        offline_script = {
+            "name": "offline-check",
+            "sandbox": True,
+            "network": False,
+            "nixDaemon": False,
+            "storePaths": store_paths,
+            "shell": store_paths[0] + "/bin/sh",
+            "envBin": store_paths[1] + "/bin/env",
+            "readPaths": ["/run/ai-controller-deploy/status"],
+            "writePaths": ["/var/lib/ai-controller"],
+        }
+        argv = scripts_store._build_bwrap_command(
+            "/nix/store/cccc-bwrap/bin/bwrap",
+            offline_script,
+            tmp_root=run_root,
+            work_dir=work_dir,
+            inner_cmd=["/bin/sh", str(run_root / "script")],
+            trigger_socket="/tmp/trig.sock",
+        )
+        self.assertEqual(argv[0], "/nix/store/cccc-bwrap/bin/bwrap")
+        self.assertIn("--unshare-net", argv)
+        self.assertIn("--unshare-pid", argv)
+        self.assertIn("--die-with-parent", argv)
+        # Empty root + exact store paths only (no whole /nix/store)
+        tmpfs_idx = argv.index("--tmpfs")
+        self.assertEqual(argv[tmpfs_idx + 1], "/")
+        self.assertNotIn("/nix/store", [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "--ro-bind"])
+        for sp in store_paths:
+            self.assertIn(sp, argv)
+        self.assertNotIn("/etc/resolv.conf", argv)
+        # Defense-in-depth: writePaths=/var/lib/ai-controller must be followed by --tmpfs /var/lib/ai-controller/.state
+        wb_idx = argv.index("/var/lib/ai-controller")
+        mask_idx = argv.index("/var/lib/ai-controller/.state")
+        self.assertGreater(mask_idx, wb_idx)
+        self.assertEqual(argv[mask_idx - 1], "--tmpfs")
+        # Unix trigger socket is bind-mounted into tmp_root for offline ai-chat
+        self.assertIn(str(run_root / "trigger.sock"), argv)
+
+        # 2) Opt-in nixDaemon + network + caBundle
+        nix_script = {
+            "name": "server-update",
+            "sandbox": True,
+            "network": True,
+            "nixDaemon": True,
+            "storePaths": [],
+            "shell": store_paths[0] + "/bin/sh",
+            "caBundle": "/nix/store/dddddddddddddddddddddddddddddddd-nss-cacert/etc/ssl/certs/ca-bundle.crt",
+            "readPaths": [],
+            "writePaths": [],
+        }
+        argv_nix = scripts_store._build_bwrap_command(
+            "/nix/store/cccc-bwrap/bin/bwrap",
+            nix_script,
+            tmp_root=run_root,
+            work_dir=work_dir,
+            inner_cmd=["/bin/sh", str(run_root / "script")],
+        )
+        self.assertNotIn("--unshare-net", argv_nix)
+        self.assertIn("/nix/var/nix/daemon-socket", argv_nix)
+        self.assertIn("/etc/nix", argv_nix)
+        self.assertIn("/etc/resolv.conf", argv_nix)
+        self.assertIn("/etc/ssl/certs/ca-certificates.crt", argv_nix)
+
+        # 3) Strict enforcement when AI_BWRAP or storePaths is set without executable bwrap
+        with patch.dict(os.environ, {"AI_BWRAP": str(self.tmp / "missing-bwrap")}):
+            with self.assertRaises(RuntimeError):
+                scripts_store.run_on_controller(
+                    {"name": "strict-s", "content": "echo hi\n", "sandbox": True},
+                    {},
+                )
+
+        # 4) End-to-end fake bwrap execution verifies env, PATH, caBundle, and AI_TRIGGER_SOCKET
+        fake_bwrap = self.tmp / "fake-bwrap"
+        fake_bwrap.write_text(
+            "#!/bin/sh\n"
+            "args=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  if [ \"$1\" = \"--\" ]; then shift; break; fi\n"
+            "  args=\"$args $1\"\n"
+            "  shift\n"
+            "done\n"
+            "echo \"BWRAP_ARGS=$args\"\n"
+            "exec \"$@\"\n",
+            encoding="utf-8",
+        )
+        fake_bwrap.chmod(0o755)
+        with patch.dict(os.environ, {"AI_BWRAP": str(fake_bwrap)}):
+            res = scripts_store.run_on_controller(
+                {
+                    "name": "offline-bwrap-test",
+                    "content": "#!/bin/sh\necho \"SOCK=$AI_TRIGGER_SOCKET URL=${AI_TRIGGER_URL:-UNSET}\"\n",
+                    "sandbox": True,
+                    "network": False,
+                    "storePaths": store_paths,
+                    "shell": "/bin/sh",
+                },
+                {},
+                trigger_url="http://127.0.0.1:9999",
+                trigger_token="tok-secret-1234",
+                trigger_socket="/tmp/fake.sock",
+            )
+        self.assertEqual(res["exitCode"], 0, res["stderr"])
+        self.assertIn("--unshare-net", res["stdout"])
+        self.assertIn("URL=UNSET", res["stdout"])
+        self.assertIn("trigger.sock", res["stdout"])
+
+    def test_script_cgroup_v2_limits_oom_and_cleanup(self):
+        fake_cg_root = self.tmp / "cgroup"
+        service_dir = fake_cg_root / "system.slice" / "ai-controller.service"
+        controller_dir = service_dir / "controller"
+        controller_dir.mkdir(parents=True)
+        (service_dir / "cgroup.subtree_control").write_text("", encoding="utf-8")
+        fake_proc_cg = self.tmp / "proc_cgroup"
+        fake_proc_cg.write_text("0::/system.slice/ai-controller.service/controller\n", encoding="utf-8")
+
+        cg = scripts_store._ScriptCgroup(
+            memory_max="512M",
+            cpu_quota="75%",
+            tasks_max=48,
+            cgroup_root=fake_cg_root,
+            proc_cgroup=fake_proc_cg,
+        )
+        with cg:
+            self.assertIsNotNone(cg.path)
+            self.assertEqual(cg.path.parent, service_dir)
+            self.assertEqual(
+                (service_dir / "cgroup.subtree_control").read_text("utf-8"),
+                "+memory +cpu +pids",
+            )
+            self.assertEqual((cg.path / "memory.max").read_text("utf-8"), str(512 * 1024 * 1024))
+            self.assertEqual((cg.path / "cpu.max").read_text("utf-8"), "75000 100000")
+            self.assertEqual((cg.path / "pids.max").read_text("utf-8"), "48")
+            (cg.path / "memory.events").write_text("low 0\noom_kill 2\n", encoding="utf-8")
+            self.assertTrue(cg.oom_killed())
+            # Remove synthetic files so rmdir succeeds in __exit__
+            for f in list(cg.path.iterdir()):
+                f.unlink()
+            created_path = cg.path
+        self.assertFalse(created_path.exists())
+
+        # Enforce mode fails loudly when delegated cgroup is unavailable
+        missing_proc = self.tmp / "no_cgroup"
+        with patch.dict(os.environ, {"AI_CGROUP_ENFORCE": "1"}):
+            with self.assertRaises(RuntimeError):
+                with scripts_store._ScriptCgroup(
+                    memory_max="128M",
+                    cgroup_root=fake_cg_root,
+                    proc_cgroup=missing_proc,
+                ):
+                    pass
+
+    def test_ai_chat_cli_over_unix_socket_and_scripts_api_metadata(self):
+        # 1) Verify ai-chat works strictly over AI_TRIGGER_SOCKET without AI_TRIGGER_URL
+        import subprocess
+        import sys
+
+        received = []
+        srv = scripts_store.ScriptTriggerServer()
+        try:
+            tok, _url = srv.register(
+                lambda body: (received.append(body), {"projectId": body["project"], "chatId": "c1"})[1],
+                on_list_projects=lambda: [{"id": "p1", "name": "Demo", "status": "off"}],
+            )
+            sock_path = srv.socket_path
+            self.assertIsNotNone(sock_path)
+            cli_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "AI_TRIGGER_SOCKET": sock_path,
+                "AI_TRIGGER_TOKEN": tok,
+            }
+            ls_proc = subprocess.run(
+                [sys.executable, str(scripts_store.AI_CHAT_CLI_PATH), "--list-projects"],
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            self.assertEqual(json.loads(ls_proc.stdout), [{"id": "p1", "name": "Demo", "status": "off"}])
+
+            tr_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(scripts_store.AI_CHAT_CLI_PATH),
+                    "--project",
+                    "p1",
+                    "--prompt",
+                    "Offline trigger test",
+                ],
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            self.assertEqual(json.loads(tr_proc.stdout)["chatId"], "c1")
+            self.assertEqual(received[0]["prompt"], "Offline trigger test")
+
+            # Invalid token rejected over Unix socket
+            bad_env = dict(cli_env, AI_TRIGGER_TOKEN="wrong-token")
+            bad_proc = subprocess.run(
+                [sys.executable, str(scripts_store.AI_CHAT_CLI_PATH), "--list-projects"],
+                env=bad_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(bad_proc.returncode, 1)
+        finally:
+            srv.close()
+
+        # 2) Verify /scripts API exposes policy metadata (without raw storePaths) and MCP stays minimal
+        p = self.call("", {"name": "policy-proj"}, 201)
+        pid = p["id"]
+        scripts_file = self.tmp / "policy-scripts.json"
+        scripts_file.write_text(
+            json.dumps(
+                {
+                    "locked-down": {
+                        "description": "Strict script",
+                        "target": "controller",
+                        "content": "#!/bin/sh\necho ok\n",
+                        "sandbox": True,
+                        "network": False,
+                        "nixDaemon": False,
+                        "readPaths": ["/run/ai-controller-deploy/status"],
+                        "writePaths": [],
+                        "memoryMax": "256M",
+                        "cpuQuota": "50%",
+                        "tasksMax": 32,
+                        "storePaths": [
+                            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash-5.2",
+                            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-coreutils-9.5",
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"AI_SCRIPTS": str(scripts_file)}):
+            listed = self.call("/scripts")
+            self.assertEqual(len(listed), 1)
+            item = listed[0]
+            self.assertTrue(item["sandbox"])
+            self.assertFalse(item["network"])
+            self.assertFalse(item["nixDaemon"])
+            self.assertEqual(item["readPaths"], ["/run/ai-controller-deploy/status"])
+            self.assertEqual(item["memoryMax"], "256M")
+            self.assertEqual(item["cpuQuota"], "50%")
+            self.assertEqual(item["tasksMax"], 32)
+            self.assertEqual(item["storePathCount"], 2)
+            self.assertNotIn("storePaths", item)
+
+            self.call(f"/{pid}/scripts", {"action": "enable", "name": "locked-down"})
+            mcp_scripts = api.mcp_list_scripts(pid)["scripts"]
+            self.assertEqual(len(mcp_scripts), 1)
+            for hidden in ("readPaths", "writePaths", "storePaths", "secrets", "content", "memoryMax"):
+                self.assertNotIn(hidden, mcp_scripts[0])
+
     def test_worker_isolated_script_runner_and_vm_guard(self):
         self.call(
             "/secrets",
