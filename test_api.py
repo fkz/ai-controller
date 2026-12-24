@@ -250,11 +250,74 @@ class Lifecycle(unittest.TestCase):
         for auth, agent in api.AGENTS.items():
             chat = self.call(path + "/chats", {"auth": auth}, 201)
             self.assertEqual(chat["agent"], agent)
+            self.assertEqual(chat["lastSeq"], 0)
+            self.assertTrue(chat["canChangeAuth"])
             self.assertEqual(self.call()[0]["chats"][-1]["auth"], auth)
         with patch.object(worker, "create") as create:
             self.call(path + "/chat", {"chatId": self.call()[0]["chats"][3]["id"],
                                       "prompt": "hello"}, 409)
             create.assert_not_called()
+
+    def test_available_auth_methods_reflect_configured_secrets(self):
+        secrets_dir = worker.STATE / "creds"
+        secrets_dir.mkdir(mode=0o700)
+        with patch.object(worker, "SECRETS", secrets_dir):
+            self.assertEqual(self.call("/account")["authMethods"], ["chatgpt", "google"])
+            (secrets_dir / "openai").write_text("   \n")
+            self.assertEqual(self.call("/account")["authMethods"], ["chatgpt", "google"])
+            (secrets_dir / "openai").write_text("sk-test\n")
+            self.assertEqual(self.call("/account")["authMethods"], ["chatgpt", "api-key", "google"])
+            (secrets_dir / "gemini").write_text("gem-test\n")
+            self.assertEqual(
+                self.call("/account")["authMethods"],
+                ["chatgpt", "api-key", "google", "gemini-api-key"],
+            )
+
+    def test_change_chat_auth_only_before_first_message(self):
+        p = self.call("", {"name": "switchable", "auth": "chatgpt"}, 201)
+        path = "/" + p["id"]
+        # Empty main chat can switch auth and updates project-level agent/auth.
+        self.assertTrue(p["chats"][0]["canChangeAuth"])
+        updated_main = self.call(path + "/chats", {"chatId": "main", "auth": "google"}, 200)
+        self.assertEqual(updated_main["auth"], "google")
+        self.assertEqual(updated_main["agent"], "antigravity")
+        self.assertTrue(updated_main["canChangeAuth"])
+        proj = self.call()[0]
+        self.assertEqual(proj["auth"], "google")
+        self.assertEqual(proj["agent"], "antigravity")
+
+        # Empty sub-chat can switch auth via /chats and atomically on first /chat.
+        cid = self.call(path + "/chats", {"auth": "google"}, 201)["id"]
+        updated = self.call(path + "/chats", {"chatId": cid, "auth": "chatgpt"}, 200)
+        self.assertEqual(updated["auth"], "chatgpt")
+        self.assertEqual(updated["agent"], "codex")
+        self.assertTrue(updated["canChangeAuth"])
+        self.call(path + "/chats", {"chatId": cid, "auth": "invalid"}, 400)
+        self.call(path + "/chats", {"chatId": cid}, 400)
+
+        seen_auth = []
+
+        def fake_connect(project, access, chat_id):
+            seen_auth.append((chat_id, project["auth"], project["agent"]))
+            return adapter(chat_id, "Antwort")
+
+        with patch.object(api, "start"), \
+                patch.object(agy_login, "access", return_value="google-token"), \
+                patch.object(worker, "connect", side_effect=fake_connect):
+            # Passing auth on the first /chat switches and starts with the requested agent.
+            self.call(path + "/chat", {"chatId": cid, "auth": "google", "prompt": "Hallo"})
+        self.assertEqual(seen_auth, [(cid, "google", "antigravity")])
+
+        # After first turn, auth is locked and cannot be changed via /chats or /chat.
+        after = next(c for c in self.call()[0]["chats"] if c["id"] == cid)
+        self.assertEqual(after["auth"], "google")
+        self.assertFalse(after["canChangeAuth"])
+        self.call(path + "/chats", {"chatId": cid, "auth": "chatgpt"}, 409)
+        self.call(path + "/chat", {"chatId": cid, "auth": "chatgpt", "prompt": "Zweite"}, 409)
+        # Renaming a started chat without changing auth still works.
+        renamed = self.call(path + "/chats", {"chatId": cid, "name": "Gestartet"}, 200)
+        self.assertEqual(renamed["name"], "Gestartet")
+        self.assertFalse(renamed["canChangeAuth"])
 
     def test_parallel_chats(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -608,7 +671,10 @@ class Lifecycle(unittest.TestCase):
                 }
             )
         )
-        self.assertEqual(self.call("/account"), {"state": "connected", "serverVersion": api.VERSION})
+        self.assertEqual(
+            self.call("/account"),
+            {"state": "connected", "serverVersion": api.VERSION, "authMethods": api.available_auths()},
+        )
         with patch.object(account, "server"), patch.object(
             account, "rpc", return_value={"account": {"type": "chatgpt"}}
         ):

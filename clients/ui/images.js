@@ -252,7 +252,8 @@ function renderShareTarget(){
       $('shareError').textContent=''
       renderShareTarget()
       try{
-        const chat=await request('/'+p.id+'/chats',{auth:p.auth})
+        const auth=typeof defaultAuthFor==='function'?defaultAuthFor(p):p.auth
+        const chat=await request('/'+p.id+'/chats',{auth})
         const target=projects.find(item=>item.id===p.id)
         if(target&&!target.chats.some(c=>c.id===chat.id))target.chats.push(chat)
         attachSharedToChat(p.id,chat.id)

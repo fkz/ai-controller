@@ -228,6 +228,13 @@ def secret(name):
     return value
 
 
+def has_secret(name):
+    try:
+        return bool((SECRETS / name).read_text().strip())
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 class CloudError(Exception):
     """Structured Hetzner Cloud API error without sensitive request metadata."""
 

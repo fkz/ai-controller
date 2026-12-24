@@ -3185,9 +3185,46 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
     return next(c for c in pub["chats"] if c["id"] == new_cid)
 
 
+def available_auths():
+    methods = ["chatgpt"]
+    if worker.has_secret("openai"):
+        methods.append("api-key")
+    methods.append("google")
+    if worker.has_secret("gemini"):
+        methods.append("gemini-api-key")
+    return methods
+
+
 def chat_auth(p, cid):
     thread = p if cid == "main" else p["chats"][cid]
     return thread.get("auth", p.get("auth", "api-key"))
+
+
+def can_change_auth(p, cid, last_seq=None):
+    thread = p if cid == "main" else p.get("chats", {}).get(cid)
+    if thread is None:
+        return False
+    if thread.get("session") or thread.get("fork") or thread.get("forkedFrom"):
+        return False
+    if last_seq is not None:
+        return last_seq == 0
+    with db_lock:
+        return (
+            db.execute(
+                "SELECT 1 FROM events WHERE project=? AND chat=? LIMIT 1",
+                (p["id"], cid),
+            ).fetchone()
+            is None
+        )
+
+
+def apply_chat_auth(p, cid, new_auth):
+    thread = p if cid == "main" else p["chats"][cid]
+    thread["auth"] = new_auth
+    if cid == "main":
+        p["agent"] = AGENTS[new_auth]
+    for field in ("model", "effort", "sessionEffort", "models", "efforts", "activeMode"):
+        thread.pop(field, None)
 
 
 def configure_mode(session, session_id, preference, rpc):
@@ -3708,7 +3745,8 @@ def public(p, catalog_cache=None, all_projects=None):
                 chat_models = list(fallback_models)
             chat_efforts = _merge_effort_maps(fallback_efforts, chat_efforts)
         chat_info.update(auth=auth, agent=AGENTS[auth], models=chat_models,
-                         efforts=chat_efforts)
+                         efforts=chat_efforts,
+                         canChangeAuth=can_change_auth(p, chat_info["id"], chat_info["lastSeq"]))
         chat_info["completedAt"] = thread.get("completedAt")
         chat_info["archived"] = thread.get("archived", False)
         chat_info["savedForLater"] = thread.get("savedForLater", False)
@@ -4003,7 +4041,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, agy_login.manage(body.get("action"), body.get("code")))
             if parts == ["projects", "account"]:
                 if not post:
-                    return self.reply(200, {**account.status(), "serverVersion": VERSION})
+                    return self.reply(
+                        200,
+                        {
+                            **account.status(),
+                            "serverVersion": VERSION,
+                            "authMethods": available_auths(),
+                        },
+                    )
                 if body.get("action") == "login":
                     invalidate_limits()
                     return self.reply(200, account.login())
@@ -4288,38 +4333,78 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(201, forked)
                 if action == "chats":
                     editing = "chatId" in body
-                    name = body.get("name", None if editing else "Neuer Chat")
-                    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 128:
-                        return self.reply(400, {"error": "Invalid chat name"})
-                    name = name.strip()
+                    if editing and "name" not in body and "auth" not in body:
+                        return self.reply(400, {"error": "Invalid chat update"})
+                    has_name = "name" in body or not editing
+                    name = body.get("name", "Neuer Chat") if has_name else None
+                    if name is not None:
+                        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 128:
+                            return self.reply(400, {"error": "Invalid chat name"})
+                        name = name.strip()
+                    has_auth = "auth" in body
+                    requested_auth = body.get("auth") if has_auth else None
+                    if has_auth and (not isinstance(requested_auth, str) or requested_auth not in AGENTS):
+                        return self.reply(400, {"error": "Invalid auth"})
                     with writer(pid):
                         p = projects()[pid]
                         if not editing:
-                            auth = body.get("auth", chat_auth(p, "main"))
+                            auth = requested_auth if has_auth else chat_auth(p, "main")
                             if not isinstance(auth, str) or auth not in AGENTS:
                                 return self.reply(400, {"error": "Invalid auth"})
                             cid = uuid.uuid4().hex
                             p.setdefault("chats", {})[cid] = dict(name=name, auth=auth,
                                 setup=worker.specs.get(pid, {}).get("newChat", "worktree"), auto_name="name" not in body)
-                        elif cid == "main":
-                            p["main_name"] = name
-                        elif cid in p.get("chats", {}):
-                            p["chats"][cid].update(name=name, auto_name=False)
                         else:
-                            return self.reply(404, {"error": "Unknown chat"})
+                            thread = p if cid == "main" else p.get("chats", {}).get(cid)
+                            if thread is None:
+                                return self.reply(404, {"error": "Unknown chat"})
+                            if has_auth and requested_auth != chat_auth(p, cid):
+                                with admission:
+                                    chat_busy = (pid, cid) in active
+                                if chat_busy or not can_change_auth(p, cid):
+                                    return self.reply(409, {"error": "Zugang kann nur vor der ersten Nachricht geändert werden."})
+                                apply_chat_auth(p, cid, requested_auth)
+                            if name is not None:
+                                if cid == "main":
+                                    p["main_name"] = name
+                                else:
+                                    thread.update(name=name, auto_name=False)
                         save(p, p["status"])
+                    thread = p if cid == "main" else p["chats"][cid]
+                    chat_name = p.get("main_name", "Hauptchat") if cid == "main" else thread["name"]
                     auth = chat_auth(p, cid)
+                    with db_lock:
+                        last_seq = db.execute(
+                            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE project=? AND chat=?",
+                            (pid, cid),
+                        ).fetchone()[0] or 0
                     fallback_models, fallback_efforts = (
                         cached_antigravity_catalog(auth)
                         if AGENTS[auth] == "antigravity"
                         else ([], {})
                     )
-                    return self.reply(200 if editing else 201, dict(id=cid, name=name, auth=auth, agent=AGENTS[auth],
-                                                                   models=fallback_models, efforts=fallback_efforts,
-                                                                   model=None, effort=None, suggestion=None))
+                    chat_models = list(thread.get("models", [])) or fallback_models
+                    chat_efforts = _merge_effort_maps(fallback_efforts, thread.get("efforts"))
+                    return self.reply(200 if editing else 201, dict(id=cid, name=chat_name, auth=auth, agent=AGENTS[auth],
+                                                                   models=chat_models, efforts=chat_efforts,
+                                                                   model=thread.get("model"), effort=thread.get("effort"),
+                                                                   suggestion=thread.get("suggestion"),
+                                                                   lastSeq=last_seq,
+                                                                   canChangeAuth=can_change_auth(p, cid, last_seq)))
                 if action == "chat":
                     if cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
+                    if "auth" in body and body["auth"] is not None:
+                        req_auth = body["auth"]
+                        if not isinstance(req_auth, str) or req_auth not in AGENTS:
+                            return self.reply(400, {"error": "Invalid auth"})
+                        with writer(pid):
+                            p = projects()[pid]
+                            if req_auth != chat_auth(p, cid):
+                                if not can_change_auth(p, cid):
+                                    return self.reply(409, {"error": "Zugang kann nur vor der ersten Nachricht geändert werden."})
+                                apply_chat_auth(p, cid, req_auth)
+                                save(p, p["status"])
                     prompt = body.get("prompt", "")
                     if not isinstance(prompt, str):
                         return self.reply(400, {"error": "Missing prompt"})

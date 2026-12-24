@@ -180,13 +180,9 @@
 </dialog>
 <dialog id="create"><form id="projectForm"><h1>Neues Projekt</h1>
 <label>Projektname<input id="name" required maxlength="128" placeholder="Meine Webseite"></label>
-<label>Zugang für den Hauptchat<select id="method"><option value="chatgpt">Codex · ChatGPT-Abo</option><option value="api-key">Codex · OpenAI-API-Key</option><option value="google">Antigravity · Google-Abo</option><option value="gemini-api-key">Antigravity · Gemini-API-Key</option></select></label>
+<label>Zugang für den Hauptchat<select id="method"><option value="chatgpt">Codex · ChatGPT-Abo</option><option value="google">Antigravity · Google-Abo</option></select></label>
 <p>Beim ersten Prompt startet eine kostenpflichtige VM. Jeder weitere Chat kann einen anderen Zugang auf derselben VM nutzen.</p>
 <footer><button id="back" type="button">Abbrechen</button><button class="primary">Anlegen</button></footer></form></dialog>
-<dialog id="newChatDialog"><form id="newChatForm"><h1>Neuer Chat</h1>
-<label>Agent und Zugang<select id="chatMethod"></select></label>
-<footer><button type="button" id="cancelNewChat">Abbrechen</button><button class="primary" id="createChat">Anlegen</button></footer>
-</form></dialog>
 <dialog id="chatDialog"><form id="chatForm"><h1>Chat umbenennen</h1>
 <label>Chatname<input id="chatName" required maxlength="128" placeholder="Tests schreiben"></label>
 <div id="chatError" role="alert"></div>

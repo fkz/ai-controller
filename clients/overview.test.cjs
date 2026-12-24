@@ -104,33 +104,146 @@ test('chat actions follow the read button or move next to edit',()=>{
   assert.ok(buttons.hidden&&bar.hidden)
 })
 
-test('new chat and rename dialogs have unique cancel buttons that close their dialog',()=>{
+test('newChat creates and opens a chat directly without a dialog while rename keeps its dialog',async()=>{
   const html=require('node:fs').readFileSync(__dirname+'/ui/index.html','utf8')
   const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1])
   assert.equal(new Set(ids).size,ids.length)
-  assert.ok(html.includes('id="newChatDialog"')&&html.includes('id="cancelNewChat"'))
+  assert.ok(!html.includes('id="newChatDialog"')&&!html.includes('id="chatMethod"'))
   assert.ok(html.includes('id="chatDialog"')&&html.includes('id="cancelChat"'))
+  const methodHtml=html.slice(html.indexOf('<select id="method"'),html.indexOf('</select>',html.indexOf('<select id="method"')))
+  assert.ok(methodHtml.includes('value="chatgpt"')&&methodHtml.includes('value="google"'))
+  assert.ok(!methodHtml.includes('value="api-key"')&&!methodHtml.includes('value="gemini-api-key"'))
+
   const fields={}
   const $=id=>fields[id]??={
-    options:[],replaceChildren(){},select(){},
+    options:[],replaceChildren(){},select(){},focus(){this.focused=true},
     showModal(){this.open=true},close(){this.open=false}
   }
   const block=source.slice(source.indexOf('let chatProject'),source.indexOf('function select('))
-  const context={
+  const calls=[], selected=[]
+  const projects=[{id:'p1',auth:'chatgpt',chats:[{id:'main',name:'Hauptchat'}]}]
+  const context=vm.createContext({
     $,Option:function(t,v){return {text:t,value:v}},
-    projects:[{id:'p1',auth:'chatgpt',chats:[{id:'main',name:'Hauptchat'}]}],
-    current:'p1',chatId:()=>'main',selectedChat:()=>({id:'main',name:'Hauptchat'}),
-    request:async()=>({}),select(){},render(){},alert(){}
-  }
+    projects,current:'p1',chatId:()=>'main',selectedChat:()=>projects[0].chats[0],
+    innerWidth:900,
+    defaultAuthFor:p=>p.auth,
+    request:async(path,body)=>{
+      calls.push({path,body})
+      return {id:'c2',name:'Neuer Chat',auth:body.auth,agent:'codex',lastSeq:0,canChangeAuth:true}
+    },
+    select(pid,cid){selected.push([pid,cid])},render(){},alert(){}
+  })
   const newChat=vm.runInNewContext(block+'newChat',context)
-  newChat('p1')
-  assert.equal($('newChatDialog').open,true)
-  $('cancelNewChat').onclick()
-  assert.equal($('newChatDialog').open,false)
+  await newChat('p1')
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].path,'/p1/chats')
+  assert.equal(calls[0].body.auth,'chatgpt')
+  assert.equal(projects[0].chats.length,2)
+  assert.deepEqual(selected,[['p1','c2']])
+  assert.equal($('prompt').focused,true)
+
   $('editChat').onclick()
   assert.equal($('chatDialog').open,true)
   $('cancelChat').onclick()
   assert.equal($('chatDialog').open,false)
+})
+
+test('available auth methods filter selectors and empty chat picker switches agent before first message',async()=>{
+  const makeEl=(tag,text='',cls='')=>{
+    const node={
+      tag,text,cls,hidden:false,disabled:false,dataset:{},attrs:{},children:[],
+      append(...items){this.children.push(...items)},
+      replaceChildren(...items){this.children=items},
+      setAttribute(k,v){this.attrs[k]=v},
+      querySelector(sel){
+        const name=sel.startsWith('.')?sel.slice(1):sel
+        const walk=n=>{
+          for(const c of n.children||[]){
+            if(c&&typeof c==='object'){
+              if((c.cls||'').split(/\s+/).includes(name))return c
+              const found=walk(c)
+              if(found)return found
+            }
+          }
+          return null
+        }
+        return walk(this)
+      }
+    }
+    return node
+  }
+  const methodSelect={
+    value:'',options:[],
+    replaceChildren(...items){
+      this.options=items
+      if(!items.some(o=>o.value===this.value))this.value=items[0]?.value??''
+    }
+  }
+  const fields={method:methodSelect}
+  const $=id=>fields[id]??={value:'',options:[],replaceChildren(){},showModal(){},close(){}}
+  const projects=[{
+    id:'p1',name:'Demo',auth:'chatgpt',agent:'codex',
+    chats:[{id:'c1',name:'Neuer Chat',auth:'chatgpt',agent:'codex',lastSeq:0,canChangeAuth:true,models:[],efforts:{}}]
+  }]
+  const reqs=[], agyLoads=[]
+  let renders=0
+  const choices=new Map([['p1/c1',{model:'gpt-5.4',effort:'high'}]])
+  const modeChoices=new Map([['p1/c1','default']])
+  const authSlice=source.slice(source.indexOf('const AUTH_OPTIONS='),source.indexOf('let seq = 0'))
+  const chatSlice=source.slice(source.indexOf('let chatProject'),source.indexOf('function select('))
+  const pickerSlice=source.slice(source.indexOf('function updateEmptyAuthPicker'),source.indexOf('function empty('))
+  const ctx=vm.createContext({
+    $,el:makeEl,Option:function(t,v){return {text:t,value:v}},
+    projects,actions:new Map(),choices,modeChoices,config:{url:'https://srv'},
+    current:'p1',chatId:()=>'c1',draftKey:()=>'p1/c1',
+    project:()=>projects[0],selectedChat:()=>projects[0].chats[0],
+    loadAntigravityModels:auth=>agyLoads.push(auth),
+    request:async(path,body)=>{
+      reqs.push({path,body})
+      return {id:'c1',name:'Neuer Chat',auth:body.auth,agent:body.auth==='google'?'antigravity':'codex',models:['gemini-4-neon'],efforts:{'gemini-4-neon':['low','high']},lastSeq:0,canChangeAuth:true}
+    },
+    select(){},render(){renders++},alert(m){throw new Error(m)},refreshList(){}
+  })
+  vm.runInContext(authSlice+chatSlice+pickerSlice,ctx)
+
+  // Default: only subscriptions are shown in project method select and empty chat picker.
+  ctx.syncProjectAuthOptions()
+  assert.deepEqual(methodSelect.options.map(o=>o.value),['chatgpt','google'])
+
+  const emptyNode=makeEl('div','','empty')
+  ctx.attachEmptyAuthPicker(emptyNode,projects[0])
+  const section=emptyNode.querySelector('.chat-auth-section')
+  const picker=emptyNode.querySelector('.chat-auth-picker')
+  assert.equal(section.hidden,false)
+  assert.deepEqual(picker.children.map(b=>b.children[0].text),['Codex','Antigravity'])
+  assert.equal(picker.children[0].attrs['aria-pressed'],'true')
+  assert.equal(picker.children[1].attrs['aria-pressed'],'false')
+
+  // Clicking Antigravity switches agent optimistically, clears model/mode choices, loads models, and persists.
+  await picker.children[1].onclick()
+  assert.equal(reqs.length,1)
+  assert.equal(reqs[0].path,'/p1/chats')
+  assert.equal(reqs[0].body.chatId,'c1')
+  assert.equal(reqs[0].body.auth,'google')
+  assert.equal(projects[0].chats[0].auth,'google')
+  assert.equal(projects[0].chats[0].agent,'antigravity')
+  assert.deepEqual(projects[0].chats[0].models,['gemini-4-neon'])
+  assert.equal(choices.size,0)
+  assert.equal(modeChoices.size,0)
+  assert.deepEqual(agyLoads,['google'])
+  assert.ok(renders>=2)
+
+  // Server advertising an API key adds it dynamically to both project select and empty chat picker.
+  ctx.setAvailableAuths(['chatgpt','api-key','google'])
+  assert.deepEqual(methodSelect.options.map(o=>o.value),['chatgpt','api-key','google'])
+  ctx.updateEmptyAuthPicker(emptyNode,projects[0],projects[0].chats[0],false)
+  assert.equal(picker.children.length,3)
+  assert.equal(picker.children[2].attrs['aria-pressed'],'true')
+
+  // Once the chat has started, the picker is hidden.
+  projects[0].chats[0].canChangeAuth=false
+  ctx.updateEmptyAuthPicker(emptyNode,projects[0],projects[0].chats[0],false)
+  assert.equal(section.hidden,true)
 })
 
 test('overview header houses icon actions and toggles collapsible search panel',()=>{
