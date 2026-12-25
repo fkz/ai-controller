@@ -900,28 +900,193 @@ def _extract_tool_detail(update):
     return None
 
 
-def _extract_plan_detail(update):
-    if not isinstance(update, dict):
+_STEPS_TOOL_NAME_RE = re.compile(
+    r"^(?:default_api:)?(?:update[_ -]?steps|update[_ -]?plan|todo[_ -]?write)\b",
+    re.IGNORECASE,
+)
+_KNOWN_PLAN_STATUSES = {
+    "done": "done",
+    "completed": "done",
+    "complete": "done",
+    "in_progress": "in_progress",
+    "inprogress": "in_progress",
+    "in-progress": "in_progress",
+    "running": "in_progress",
+    "active": "in_progress",
+    "skipped": "skipped",
+    "cancelled": "skipped",
+    "canceled": "skipped",
+    "failed": "failed",
+    "error": "failed",
+    "pending": "pending",
+    "todo": "pending",
+    "not_started": "pending",
+    "queued": "pending",
+}
+
+
+def _normalize_plan_status(raw_status):
+    key = str(raw_status or "").strip().lower()
+    return _KNOWN_PLAN_STATUSES.get(key, "pending")
+
+
+def _normalize_plan_steps(items, max_items=20):
+    if not isinstance(items, list):
         return None
-    entries = update.get("entries")
-    if not isinstance(entries, list):
-        plan = update.get("plan")
-        if isinstance(plan, dict):
-            entries = plan.get("entries")
-    if not isinstance(entries, list):
-        return None
-    for item in entries:
+    normalized = []
+    for item in items:
         if not isinstance(item, dict):
             continue
-        status = str(item.get("status") or "").strip().lower()
-        if status in ("in_progress", "inprogress"):
-            for key in ("content", "title", "step"):
-                val = item.get(key)
-                if isinstance(val, str) and val.strip():
-                    cleaned = _clean_progress_detail(val.splitlines()[0], 100)
-                    if cleaned:
-                        return cleaned
+        title = None
+        for key in ("title", "content", "step", "activeForm", "label", "name"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                cleaned = _clean_progress_detail(val.splitlines()[0], 100)
+                if cleaned:
+                    title = cleaned
+                    break
+        if not title:
+            continue
+        normalized.append(
+            {
+                "title": title,
+                "status": _normalize_plan_status(item.get("status")),
+            }
+        )
+        if len(normalized) >= max_items:
+            break
+    return normalized
+
+
+def _extract_plan_steps(update):
+    if not isinstance(update, dict):
+        return None
+    for key in ("entries", "steps"):
+        if isinstance(update.get(key), list):
+            return _normalize_plan_steps(update[key])
+    plan = update.get("plan")
+    if isinstance(plan, dict):
+        for key in ("entries", "steps"):
+            if isinstance(plan.get(key), list):
+                return _normalize_plan_steps(plan[key])
     return None
+
+
+def _parse_tool_raw_input(update):
+    if not isinstance(update, dict):
+        return None
+    raw = update.get("rawInput")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                return None
+    return None
+
+
+def _has_steps_tool_name(update):
+    if not isinstance(update, dict):
+        return False
+    meta = update.get("_meta")
+    candidates = [update.get("title"), update.get("name")]
+    if isinstance(meta, dict):
+        candidates.extend([meta.get("toolName"), meta.get("name")])
+    for name in candidates:
+        if isinstance(name, str) and _STEPS_TOOL_NAME_RE.match(name.strip()):
+            return True
+    return False
+
+
+def _looks_like_steps_list(items):
+    if not isinstance(items, list) or not items:
+        return False
+    matched = 0
+    for item in items:
+        if not isinstance(item, dict):
+            return False
+        status = str(item.get("status") or "").strip().lower()
+        if status not in _KNOWN_PLAN_STATUSES:
+            return False
+        if not any(
+            isinstance(item.get(k), str) and item.get(k).strip()
+            for k in ("title", "content", "step", "activeForm")
+        ):
+            return False
+        matched += 1
+    return matched > 0
+
+
+def _extract_tool_steps(update, force=False):
+    if not isinstance(update, dict):
+        return None
+    raw = _parse_tool_raw_input(update)
+    if not isinstance(raw, dict):
+        return None
+    named = force or _has_steps_tool_name(update)
+    if named:
+        for key in ("steps", "plan", "todos", "entries"):
+            if isinstance(raw.get(key), list):
+                return _normalize_plan_steps(raw[key])
+        return None
+    if _looks_like_steps_list(raw.get("steps")):
+        return _normalize_plan_steps(raw["steps"])
+    return None
+
+
+def _is_steps_tool_call(update):
+    return _has_steps_tool_name(update) or _extract_tool_steps(update) is not None
+
+
+def _format_plan_detail(steps):
+    if not isinstance(steps, list) or not steps:
+        return None
+    active_titles = [
+        item["title"]
+        for item in steps
+        if isinstance(item, dict)
+        and item.get("status") == "in_progress"
+        and isinstance(item.get("title"), str)
+        and item["title"].strip()
+    ]
+    if not active_titles:
+        return None
+    if len(active_titles) == 1:
+        return active_titles[0]
+    summary = " · ".join(active_titles[:2])
+    if len(active_titles) > 2:
+        summary += f" (+{len(active_titles) - 2})"
+    return _clean_progress_detail(summary, 100)
+
+
+def _extract_plan_detail(update):
+    steps = _extract_plan_steps(update)
+    if steps is None:
+        steps = _extract_tool_steps(update)
+    return _format_plan_detail(steps)
+
+
+def set_progress_steps(p, steps):
+    pid = p["id"]
+    normalized = [dict(item) for item in steps] if steps else None
+    with admission:
+        state = active.get((pid, getattr(turn, "cid", None)))
+        if state is not None:
+            if normalized:
+                state["steps"] = normalized
+            else:
+                state.pop("steps", None)
+        proj_state = project_progress.get(pid)
+        if proj_state is not None:
+            if normalized:
+                proj_state["steps"] = normalized
+            else:
+                proj_state.pop("steps", None)
 
 
 def phase(p, step, detail=None):
@@ -4712,7 +4877,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         "thought_len": 0,
         "thought_detail": None,
         "active_tools": {},
+        "step_tool_ids": set(),
         "plan_detail": None,
+        "plan_steps": None,
     }
 
     def reset_thought_progress():
@@ -4724,13 +4891,29 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     def reset_prompt_progress():
         reset_thought_progress()
         progress_ctx["active_tools"].clear()
+        progress_ctx["step_tool_ids"].clear()
         progress_ctx["plan_detail"] = None
+        progress_ctx["plan_steps"] = None
+        set_progress_steps(p, None)
 
     def current_tool_detail():
         for val in reversed(list(progress_ctx["active_tools"].values())):
             if val:
                 return val
         return None
+
+    def apply_plan_steps(steps):
+        progress_ctx["plan_steps"] = steps or None
+        progress_ctx["plan_detail"] = _format_plan_detail(steps) if steps else None
+        set_progress_steps(p, progress_ctx["plan_steps"])
+        with admission:
+            cur_step = (active.get((pid, chat_id)) or {}).get("step")
+        if cur_step == "working":
+            phase(p, "working", progress_ctx["plan_detail"])
+        elif cur_step == "thinking" and not progress_ctx["thought_detail"]:
+            phase(p, "thinking", progress_ctx["plan_detail"])
+        elif cur_step == "tool" and not current_tool_detail():
+            phase(p, "tool", progress_ctx["plan_detail"])
 
     def rpc(i, method, params):
         send(dict(id=i, method=method, params=params))
@@ -4823,28 +5006,53 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                         turn_tool_calls.add(update.get("toolCallId") or f"anon-{len(turn_tool_calls)}")
                         reset_thought_progress()
                         tid = update.get("toolCallId")
-                        tool_detail = _extract_tool_detail(update)
-                        if update.get("status") in ("completed", "failed"):
+                        is_step_tool = (
+                            (tid is not None and tid in progress_ctx["step_tool_ids"])
+                            or _is_steps_tool_call(update)
+                        )
+                        if is_step_tool:
+                            tool_steps = _extract_tool_steps(update, force=True)
                             if tid is not None:
                                 progress_ctx["active_tools"].pop(tid, None)
-                            remaining_detail = current_tool_detail()
+                                if update.get("status") in ("completed", "failed"):
+                                    progress_ctx["step_tool_ids"].discard(tid)
+                                else:
+                                    progress_ctx["step_tool_ids"].add(tid)
+                            if tool_steps is not None:
+                                progress_ctx["plan_steps"] = tool_steps or None
+                                progress_ctx["plan_detail"] = (
+                                    _format_plan_detail(tool_steps) if tool_steps else None
+                                )
+                                set_progress_steps(p, progress_ctx["plan_steps"])
+                            active_tool = current_tool_detail()
                             phase(
                                 p,
                                 "tool" if progress_ctx["active_tools"] else "working",
-                                remaining_detail or progress_ctx["plan_detail"],
+                                active_tool or progress_ctx["plan_detail"],
                             )
                         else:
-                            if tid is not None:
-                                if tool_detail:
-                                    progress_ctx["active_tools"][tid] = tool_detail
-                                elif tid not in progress_ctx["active_tools"]:
-                                    progress_ctx["active_tools"][tid] = None
-                            shown_tool = (
-                                (progress_ctx["active_tools"].get(tid) if tid is not None else None)
-                                or tool_detail
-                                or current_tool_detail()
-                            )
-                            phase(p, "tool", shown_tool or progress_ctx["plan_detail"])
+                            tool_detail = _extract_tool_detail(update)
+                            if update.get("status") in ("completed", "failed"):
+                                if tid is not None:
+                                    progress_ctx["active_tools"].pop(tid, None)
+                                remaining_detail = current_tool_detail()
+                                phase(
+                                    p,
+                                    "tool" if progress_ctx["active_tools"] else "working",
+                                    remaining_detail or progress_ctx["plan_detail"],
+                                )
+                            else:
+                                if tid is not None:
+                                    if tool_detail:
+                                        progress_ctx["active_tools"][tid] = tool_detail
+                                    elif tid not in progress_ctx["active_tools"]:
+                                        progress_ctx["active_tools"][tid] = None
+                                shown_tool = (
+                                    (progress_ctx["active_tools"].get(tid) if tid is not None else None)
+                                    or tool_detail
+                                    or current_tool_detail()
+                                )
+                                phase(p, "tool", shown_tool or progress_ctx["plan_detail"])
                     elif kind == "usage_update":
                         used = update.get("used")
                         size = update.get("size")
@@ -4890,17 +5098,12 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                                 progress_ctx["thought_detail"] = extracted
                         phase(p, "thinking", progress_ctx["thought_detail"] or progress_ctx["plan_detail"])
                     elif kind in ("plan", "plan_update", "plan_removed"):
-                        progress_ctx["plan_detail"] = (
-                            None if kind == "plan_removed" else _extract_plan_detail(update)
-                        )
-                        with admission:
-                            cur_step = (active.get((pid, chat_id)) or {}).get("step")
-                        if cur_step == "working":
-                            phase(p, "working", progress_ctx["plan_detail"])
-                        elif cur_step == "thinking" and not progress_ctx["thought_detail"]:
-                            phase(p, "thinking", progress_ctx["plan_detail"])
-                        elif cur_step == "tool" and not current_tool_detail():
-                            phase(p, "tool", progress_ctx["plan_detail"])
+                        if kind == "plan_removed":
+                            apply_plan_steps(None)
+                        else:
+                            extracted_steps = _extract_plan_steps(update)
+                            if extracted_steps is not None:
+                                apply_plan_steps(extracted_steps)
                     record(update)
                 continue
             if msg.get("id") == i:

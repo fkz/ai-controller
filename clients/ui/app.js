@@ -47,6 +47,91 @@ function renderProgressStep(node,progress){
     node.textContent=full
   }
 }
+const progressStepsOpen=new Map()
+function normalizeProgressSteps(items){
+  if(!Array.isArray(items))return []
+  const out=[]
+  for(const item of items){
+    if(!item||typeof item!=='object')continue
+    const title=typeof item.title==='string'?item.title.trim():''
+    if(!title)continue
+    const raw=String(item.status||'pending').trim().toLowerCase()
+    const status=raw==='done'||raw==='completed'||raw==='complete'?'done'
+      :raw==='in_progress'||raw==='inprogress'||raw==='in-progress'||raw==='running'||raw==='active'?'in_progress'
+      :raw==='skipped'||raw==='cancelled'||raw==='canceled'?'skipped'
+      :raw==='failed'||raw==='error'?'failed'
+      :'pending'
+    out.push({title,status})
+  }
+  return out
+}
+function progressStepMeta(status){
+  if(status==='done')return {icon:'✓',cls:'is-done',label:'Erledigt'}
+  if(status==='in_progress')return {icon:'●',cls:'is-active',label:'Aktiv'}
+  if(status==='skipped')return {icon:'–',cls:'is-skipped',label:'Übersprungen'}
+  if(status==='failed')return {icon:'✕',cls:'is-failed',label:'Fehlgeschlagen'}
+  return {icon:'○',cls:'is-pending',label:'Ausstehend'}
+}
+function renderProgressSteps(node,progress,chatKey=''){
+  if(!node)return
+  const list=!progress?.question?normalizeProgressSteps(progress?.steps):[]
+  if(!list.length){
+    node.hidden=true
+    if(node.dataset)delete node.dataset.sig
+    node.replaceChildren?.()
+    if(chatKey&&!progress?.question)progressStepsOpen.delete(chatKey)
+    return
+  }
+  node.hidden=false
+  const isOpen=chatKey&&progressStepsOpen.has(chatKey)?progressStepsOpen.get(chatKey):true
+  const sig=chatKey+'\n'+JSON.stringify(list)
+  if(node.dataset?.sig===sig){
+    const existing=node.children?.[0]
+    if(existing&&typeof existing.open==='boolean'&&existing.open!==isOpen)existing.open=isOpen
+    return
+  }
+  if(node.dataset)node.dataset.sig=sig
+  const doneCount=list.filter(s=>s.status==='done').length
+  const finishedCount=list.filter(s=>s.status==='done'||s.status==='skipped').length
+  const pct=Math.round(finishedCount/list.length*100)
+  const activeTitles=list.filter(s=>s.status==='in_progress').map(s=>s.title)
+  const currentText=activeTitles.length
+    ?activeTitles.slice(0,2).join(' · ')+(activeTitles.length>2?' (+'+(activeTitles.length-2)+')':'')
+    :finishedCount===list.length?'Alle erledigt':''
+  const details=el('details','','progress-steps')
+  details.open=isOpen
+  if(chatKey){
+    details.ontoggle=()=>progressStepsOpen.set(chatKey,Boolean(details.open))
+  }
+  const summary=el('summary','','progress-steps-summary')
+  summary.append(
+    el('span','Schritte','progress-steps-label'),
+    el('span',doneCount+'/'+list.length,'progress-steps-count')
+  )
+  const bar=el('span','','progress-steps-bar')
+  bar.setAttribute?.('aria-hidden','true')
+  const fill=el('span','','progress-steps-fill'+(finishedCount===list.length?' is-complete':''))
+  if(fill.style)fill.style.width=pct+'%'
+  bar.append(fill)
+  summary.append(bar)
+  if(currentText){
+    const cur=el('span',' · '+currentText,'progress-steps-current')
+    cur.title=currentText
+    summary.append(cur)
+  }
+  const ol=el('ol','','progress-steps-list')
+  for(const item of list){
+    const meta=progressStepMeta(item.status)
+    const li=el('li','','progress-step '+meta.cls)
+    const icon=el('span',meta.icon,'progress-step-icon')
+    icon.setAttribute?.('aria-hidden','true')
+    li.title=meta.label+': '+item.title
+    li.append(icon,el('span',item.title,'progress-step-title'))
+    ol.append(li)
+  }
+  details.append(summary,ol)
+  node.replaceChildren?.(details)
+}
 async function loadModels(){
   const origin=config
   try{
@@ -1197,6 +1282,7 @@ function render(){
   const viewProgress=progress||(p.exclusive?p.progress:null)
   $('progress').hidden=!(viewProgress||task?.prompt)
   renderProgressStep($('step'),viewProgress)
+  if(typeof renderProgressSteps==='function'&&$('progressSteps'))renderProgressSteps($('progressSteps'),viewProgress,draftKey())
   tick()
   $('hint').textContent=busy?(task?.label||(viewProgress?'':'Auftrag läuft …')):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
@@ -1581,6 +1667,44 @@ function historyNodes(data,feed,opts=null){
   function isReview(call){
     return /^guardian[ _-]+review\b/i.test(call.info.title||call.info.kind||'')
   }
+  function extractStepList(info){
+    if(!info||typeof info!=='object')return null
+    let raw=info.rawInput
+    if(typeof raw==='string'){
+      const t=raw.trim()
+      if(t.startsWith('{')&&t.endsWith('}')){
+        try{raw=JSON.parse(t)}catch{raw=null}
+      }else raw=null
+    }
+    if(!raw||typeof raw!=='object'||Array.isArray(raw))return null
+    const name=String(info.title||info.name||info._meta?.toolName||'').trim()
+    const named=/^(?:default_api:)?(?:update[_ -]?steps|update[_ -]?plan|todo[_ -]?write)\b/i.test(name)
+    const keys=named?['steps','plan','todos','entries']:['steps']
+    const known=new Set(['done','completed','complete','in_progress','inprogress','in-progress','running','active','skipped','cancelled','canceled','failed','error','pending','todo','not_started','queued'])
+    for(const key of keys){
+      const arr=raw[key]
+      if(!Array.isArray(arr))continue
+      if(!named){
+        if(!arr.length)continue
+        if(!arr.every(it=>it&&typeof it==='object'&&known.has(String(it.status||'').trim().toLowerCase())&&['title','content','step','activeForm'].some(k=>typeof it[k]==='string'&&it[k].trim())))continue
+      }
+      const list=[]
+      for(const it of arr){
+        if(!it||typeof it!=='object')continue
+        const title=['title','content','step','activeForm','label','name'].map(k=>it[k]).find(v=>typeof v==='string'&&v.trim())
+        if(!title)continue
+        const st=String(it.status||'pending').trim().toLowerCase()
+        const status=st==='done'||st==='completed'||st==='complete'?'done'
+          :st==='in_progress'||st==='inprogress'||st==='in-progress'||st==='running'||st==='active'?'in_progress'
+          :st==='skipped'||st==='cancelled'||st==='canceled'?'skipped'
+          :st==='failed'||st==='error'?'failed'
+          :'pending'
+        list.push({title:title.trim(),status})
+      }
+      if(list.length||named)return list
+    }
+    return null
+  }
   function toolOutput({info,terminal}){
     return info.content?.map(item=>item.type==='terminal'?terminal:item.content?.text??toolText(item))
       .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
@@ -1773,19 +1897,49 @@ function historyNodes(data,feed,opts=null){
     const actions=reviews.length?el('div','','tool-actions'):node
     if(isReview(call))reviews.unshift(call)
     else {
-      const title=info.title||info.kind||'Werkzeug'
-      const input=toolText(info.rawInput)
-      const preview=title.replace(/\s+/g,' ').slice(0,90)
-      if(input||preview!==title){
-        const request=fold('in'+seq,preview+(preview!==title?' …':''),'')
-        request.append(el('pre',[title,input].filter(Boolean).join('\n')))
-        node.append(request)
-      }else node.append(el('div','› '+title))
-      const output=toolOutput(call)
-      if(output||['completed','failed'].includes(info.status)){
-        const result=fold('out'+seq,info.status==='failed'?'Fehler':'Antwort','')
-        result.append(el('pre',output||'Keine Ausgabe'))
-        actions.append(result)
+      const stepList=extractStepList(info)
+      if(stepList){
+        const doneCount=stepList.filter(s=>s.status==='done').length
+        const finishedCount=stepList.filter(s=>s.status==='done'||s.status==='skipped').length
+        const activeTitles=stepList.filter(s=>s.status==='in_progress').map(s=>s.title)
+        const suffix=activeTitles.length
+          ?' · '+activeTitles.slice(0,2).join(' · ')
+          :stepList.length&&finishedCount===stepList.length?' · Alle erledigt':''
+        const summaryLabel=stepList.length
+          ?'Schritte ('+doneCount+'/'+stepList.length+')'+suffix
+          :'Schritte geleert'
+        if(stepList.length){
+          const request=fold('in'+seq,summaryLabel,'')
+          const lines=stepList.map(s=>{
+            const icon=s.status==='done'?'✓':s.status==='in_progress'?'●':s.status==='skipped'?'–':s.status==='failed'?'✕':'○'
+            return icon+' '+s.title
+          })
+          request.append(el('pre',lines.join('\n')))
+          node.append(request)
+        }else{
+          node.append(el('div','› '+summaryLabel))
+        }
+        const output=toolOutput(call)
+        if(info.status==='failed'){
+          const result=fold('out'+seq,'Fehler','')
+          result.append(el('pre',output||'Keine Ausgabe'))
+          actions.append(result)
+        }
+      }else{
+        const title=info.title||info.kind||'Werkzeug'
+        const input=toolText(info.rawInput)
+        const preview=title.replace(/\s+/g,' ').slice(0,90)
+        if(input||preview!==title){
+          const request=fold('in'+seq,preview+(preview!==title?' …':''),'')
+          request.append(el('pre',[title,input].filter(Boolean).join('\n')))
+          node.append(request)
+        }else node.append(el('div','› '+title))
+        const output=toolOutput(call)
+        if(output||['completed','failed'].includes(info.status)){
+          const result=fold('out'+seq,info.status==='failed'?'Fehler':'Antwort','')
+          result.append(el('pre',output||'Keine Ausgabe'))
+          actions.append(result)
+        }
       }
     }
     for(const review of reviews){

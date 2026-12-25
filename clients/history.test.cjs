@@ -288,3 +288,36 @@ test('active turn keeps latest tool call visible together with its trailing perm
   assert.equal(nodes[2].children[0].text,'› pytest')
   assert.equal(nodes[3].children[0].children[0].text,'Automatisch freigegeben: Run command: pytest')
 })
+
+test('update_steps tool calls render human-readable checklist summary instead of raw JSON',()=>{
+  const rows=[
+    {seq:1,time:100,event:{role:'user',text:'Integriere Schritte'}},
+    {
+      seq:2,
+      time:101,
+      event:{
+        sessionUpdate:'tool_call',
+        toolCallId:'s1',
+        title:'update_steps',
+        rawInput:{
+          steps:[
+            {title:'Inspect codebase',status:'done'},
+            {title:'Update UI',status:'in_progress'},
+            {title:'Run tests',status:'pending'},
+          ]
+        },
+        status:'completed',
+        rawOutput:'OK',
+      },
+    },
+  ]
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,2)
+  const toolNode=nodes[1]
+  assert.equal(toolNode.cls,'tool')
+  // Only the readable checklist fold is shown (no noisy "Antwort: OK" fold).
+  assert.equal(toolNode.children.length,1)
+  const fold=toolNode.children[0]
+  assert.equal(fold.children[0].text,'Schritte (1/3) · Update UI')
+  assert.equal(fold.children[1].text,'✓ Inspect codebase\n● Update UI\n○ Run tests')
+})

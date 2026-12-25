@@ -3830,6 +3830,173 @@ class ChatForkTests(unittest.TestCase):
                 {"sessionUpdate": "plan", "entries": [{"content": "All done", "status": "completed"}]}
             )
         )
+        # update_steps tool calls extract normalized checklist items and active detail.
+        steps_call = {
+            "sessionUpdate": "tool_call",
+            "title": "update_steps",
+            "rawInput": {
+                "steps": [
+                    {"title": "Inspect codebase", "status": "done"},
+                    {"title": "Integrate update_steps", "status": "in_progress"},
+                    {"title": "Run tests", "status": "pending"},
+                ]
+            },
+        }
+        self.assertEqual(
+            api._extract_tool_steps(steps_call),
+            [
+                {"title": "Inspect codebase", "status": "done"},
+                {"title": "Integrate update_steps", "status": "in_progress"},
+                {"title": "Run tests", "status": "pending"},
+            ],
+        )
+        self.assertEqual(api._extract_plan_detail(steps_call), "Integrate update_steps")
+        # Multiple parallel in_progress steps combine cleanly; JSON-string rawInput works too.
+        parallel_call = {
+            "sessionUpdate": "tool_call",
+            "title": "default_api:update_steps",
+            "rawInput": json.dumps(
+                {
+                    "steps": [
+                        {"title": "Update backend", "status": "in_progress"},
+                        {"title": "Update UI", "status": "in_progress"},
+                        {"title": "Write tests", "status": "in_progress"},
+                    ]
+                }
+            ),
+        }
+        self.assertEqual(api._extract_plan_detail(parallel_call), "Update backend · Update UI (+1)")
+        # Unrelated tool calls are never misclassified as step updates.
+        self.assertFalse(
+            api._is_steps_tool_call(
+                {"sessionUpdate": "tool_call", "title": "run_command", "rawInput": {"CommandLine": "pytest"}}
+            )
+        )
+        self.assertIsNone(
+            api._extract_tool_steps(
+                {"sessionUpdate": "tool_call", "title": "run_command", "rawInput": {"steps": ["not-a-step"]}}
+            )
+        )
+
+    def test_live_progress_integrates_update_steps_tool_calls(self):
+        import concurrent.futures
+        import queue
+        import time
+
+        path = "/" + self.call("", {"name": "StepsDemo", "auth": "google"}, 201)["id"]
+        gate = queue.Queue()
+
+        class ControlledStream:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                item = gate.get()
+                if item is None:
+                    raise StopIteration
+                return json.dumps(item) + "\n"
+
+            def close(self):
+                pass
+
+        proc = Mock()
+        proc.stdin = io.StringIO()
+        proc.stdin.close = lambda: None
+        proc.stdout = ControlledStream()
+
+        def push(msg):
+            gate.put(msg)
+
+        def wait_progress(future, expected_step, expected_detail, expected_steps):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if future.done():
+                    future.result()
+                prog = self.call()[0]["chats"][0]["progress"]
+                if (
+                    prog
+                    and prog.get("step") == expected_step
+                    and prog.get("detail") == expected_detail
+                    and prog.get("steps") == expected_steps
+                ):
+                    return
+                time.sleep(0.02)
+            prog = self.call()[0]["chats"][0]["progress"]
+            self.fail(
+                f"Expected ({expected_step!r}, {expected_detail!r}, {expected_steps!r}), got {prog!r}"
+            )
+
+        def upd(payload):
+            return {"method": "session/update", "params": {"sessionId": "s1", "update": payload}}
+
+        initial_steps = [
+            {"title": "Inspect codebase", "status": "done"},
+            {"title": "Integrate update_steps", "status": "in_progress"},
+            {"title": "Run tests", "status": "pending"},
+        ]
+        all_done_steps = [
+            {"title": "Inspect codebase", "status": "done"},
+            {"title": "Integrate update_steps", "status": "done"},
+            {"title": "Run tests", "status": "done"},
+        ]
+
+        with patch.object(api, "start"), patch.object(agy_login, "access", return_value="tok"), \
+                patch.object(worker, "connect", return_value=proc), \
+                concurrent.futures.ThreadPoolExecutor() as pool:
+            future = pool.submit(self.call, path + "/chat", {"prompt": "Integriere update_steps"})
+            push({"id": 1, "result": {}})
+            push({"id": 2, "result": {"sessionId": "s1", "configOptions": []}})
+
+            # 1. update_steps starts without rawInput yet, then streams steps on tool_call_update.
+            push(upd({"sessionUpdate": "tool_call", "toolCallId": "u1", "title": "update_steps"}))
+            push(
+                upd(
+                    {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "u1",
+                        "rawInput": {"steps": initial_steps},
+                        "status": "completed",
+                    }
+                )
+            )
+            wait_progress(future, "working", "Integrate update_steps", initial_steps)
+
+            # 2. A real tool call running alongside keeps steps and shows tool summary in detail.
+            push(
+                upd(
+                    {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "c1",
+                        "title": "run_command",
+                        "rawInput": {"toolSummary": "Run unit tests"},
+                    }
+                )
+            )
+            wait_progress(future, "tool", "Run unit tests", initial_steps)
+
+            # 3. Calling update_steps in parallel does not overwrite the active tool detail.
+            push(
+                upd(
+                    {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "u2",
+                        "title": "update_steps",
+                        "rawInput": {"steps": all_done_steps},
+                    }
+                )
+            )
+            wait_progress(future, "tool", "Run unit tests", all_done_steps)
+            push(upd({"sessionUpdate": "tool_call_update", "toolCallId": "u2", "status": "completed"}))
+            push(upd({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}))
+            wait_progress(future, "working", None, all_done_steps)
+
+            # 4. Final reply clears detail while keeping the completed checklist until end_turn.
+            push(upd({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Erledigt."}}))
+            wait_progress(future, "answer", None, all_done_steps)
+
+            push({"id": 3, "result": {"stopReason": "end_turn"}})
+            push(None)
+            future.result()
 
     def test_live_progress_detail_tracks_thoughts_tools_plans_and_clears_on_answer(self):
         import concurrent.futures

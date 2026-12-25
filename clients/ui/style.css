@@ -79,11 +79,35 @@ footer{justify-content:flex-end;margin-top:20px}#warning,#login{padding:14px 5%;
 .options{margin-top:8px;justify-content:space-between}
 #model,#effort,#permissionMode{width:auto;max-width:49%;font-size:13px;margin:0;padding:6px 8px;border-radius:9px}
 #hint{padding:0;text-align:right}
-#progress{color:var(--accent);font-size:14px;padding:0 6px 12px}
+#progress{color:var(--accent);font-size:14px;padding:0 6px 10px}
 #step{min-width:0;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .step-detail{color:var(--mute);font-weight:400}
 #elapsed{margin-left:auto;flex:none;font-variant-numeric:tabular-nums;font-size:14px}
 #progress:before{content:'';width:14px;height:14px;flex:none;border:2px solid #c5e3d9;border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite}
+#progressSteps:not([hidden]){margin:0 0 10px}
+.progress-steps{background:var(--panel);border:1px solid var(--stroke);border-radius:12px;padding:6px 10px;font-size:13px;color:#182026}
+.progress-steps-summary{display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none;min-width:0;user-select:none}
+.progress-steps-summary::-webkit-details-marker{display:none}
+.progress-steps-summary::before{content:'▸';color:var(--mute);font-size:12px;flex:none;transition:transform .12s ease}
+.progress-steps[open]>.progress-steps-summary::before{transform:rotate(90deg)}
+.progress-steps-label{font-weight:600;color:#182026;flex:none}
+.progress-steps-count{font-size:12px;font-weight:600;color:var(--accent);font-variant-numeric:tabular-nums;flex:none}
+.progress-steps-bar{width:44px;height:5px;border-radius:999px;background:#dfe5ec;overflow:hidden;flex:none}
+.progress-steps-fill{display:block;height:100%;border-radius:999px;background:var(--accent)}
+.progress-steps-current{color:var(--mute);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.progress-steps[open] .progress-steps-current{display:none}
+.progress-steps-list{list-style:none;margin:6px 0 2px;padding:6px 0 0;border-top:1px solid var(--stroke);display:flex;flex-direction:column;gap:4px;max-height:160px;overflow:auto}
+.progress-step{display:flex;align-items:baseline;gap:8px;line-height:1.35;min-width:0}
+.progress-step-icon{width:14px;text-align:center;flex:none;font-size:12px;font-weight:700}
+.progress-step-title{min-width:0;overflow-wrap:anywhere}
+.progress-step.is-done{color:var(--mute)}
+.progress-step.is-done .progress-step-icon{color:var(--accent)}
+.progress-step.is-active{color:#182026;font-weight:600}
+.progress-step.is-active .progress-step-icon{color:var(--accent)}
+.progress-step.is-pending{color:var(--mute)}
+.progress-step.is-skipped{color:var(--mute);text-decoration:line-through}
+.progress-step.is-failed{color:#b91c1c;font-weight:600}
+.progress-step.is-failed .progress-step-icon{color:#b91c1c}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){#progress:before,header #regenTitle.spinning svg{animation:none}}
 .pending{opacity:.8}

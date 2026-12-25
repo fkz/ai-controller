@@ -723,3 +723,72 @@ test('renderProgressStep appends human-readable progress detail after step label
   assert.equal(waiting.textContent,'Freigabe offen')
   assert.equal(waiting.title,'Freigabe offen')
 })
+
+test('renderProgressSteps renders live update_steps checklist and preserves collapse state per chat',()=>{
+  const makeEl=(tag,text='',cls='')=>({
+    tag,text,cls,hidden:false,open:false,title:'',dataset:{},style:{},attrs:{},children:[],
+    append(...items){this.children.push(...items)},
+    replaceChildren(...items){this.children=items},
+    setAttribute(k,v){this.attrs[k]=v}
+  })
+  const ctx=vm.createContext({el:makeEl,setInterval(){}})
+  vm.runInContext(
+    source.slice(source.indexOf('const steps='),source.indexOf('async function loadModels')),
+    ctx
+  )
+  const host=makeEl('div')
+  host.hidden=true
+
+  // Empty/missing steps hide the checklist container.
+  ctx.renderProgressSteps(host,{step:'working'},'p1/main')
+  assert.equal(host.hidden,true)
+  assert.equal(host.children.length,0)
+
+  // Live steps render an expanded checklist with progress counter, bar and status rows.
+  const steps=[
+    {title:'Inspect codebase',status:'done'},
+    {title:'Integrate update_steps',status:'in_progress'},
+    {title:'Run tests',status:'pending'},
+    {title:'Skip optional check',status:'skipped'},
+  ]
+  ctx.renderProgressSteps(host,{step:'tool',detail:'Run pytest',steps},'p1/main')
+  assert.equal(host.hidden,false)
+  assert.equal(host.children.length,1)
+  const details=host.children[0]
+  assert.equal(details.tag,'details')
+  assert.equal(details.cls,'progress-steps')
+  assert.equal(details.open,true)
+  const summary=details.children[0]
+  assert.equal(summary.children[0].text,'Schritte')
+  assert.equal(summary.children[1].text,'1/4')
+  assert.equal(summary.children[2].children[0].style.width,'50%')
+  assert.equal(summary.children[3].text,' · Integrate update_steps')
+  const list=details.children[1]
+  assert.equal(list.tag,'ol')
+  assert.equal(list.children.length,4)
+  assert.equal(list.children[0].cls,'progress-step is-done')
+  assert.equal(list.children[0].children[0].text,'✓')
+  assert.equal(list.children[1].cls,'progress-step is-active')
+  assert.equal(list.children[1].children[0].text,'●')
+  assert.equal(list.children[2].cls,'progress-step is-pending')
+  assert.equal(list.children[3].cls,'progress-step is-skipped')
+
+  // User collapsing the checklist is preserved across subsequent updates for the same chat.
+  details.open=false
+  details.ontoggle()
+  const updated=[
+    {title:'Inspect codebase',status:'done'},
+    {title:'Integrate update_steps',status:'done'},
+    {title:'Run tests',status:'in_progress'},
+    {title:'Skip optional check',status:'skipped'},
+  ]
+  ctx.renderProgressSteps(host,{step:'working',steps:updated},'p1/main')
+  assert.equal(host.children[0].open,false)
+  assert.equal(host.children[0].children[0].children[1].text,'2/4')
+  assert.equal(host.children[0].children[0].children[3].text,' · Run tests')
+
+  // Open question hides the checklist until answered.
+  ctx.renderProgressSteps(host,{step:'review',steps:updated,question:{permission:true}},'p1/main')
+  assert.equal(host.hidden,true)
+  assert.equal(host.children.length,0)
+})
