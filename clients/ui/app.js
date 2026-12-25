@@ -22,7 +22,7 @@ const steps={
   system:'Projektsystem wird geladen',snapshot:'Basis-Snapshot wird erstellt',
   unpack:'Sicherung wird entpackt',secrets:'Secrets werden synchronisiert',connect:'Agent verbindet sich',
   session:'Sitzung wird geöffnet',working:'Agent arbeitet',thinking:'Agent denkt nach',
-  tool:'Agent führt ein Werkzeug aus',answer:'Agent antwortet'
+  review:'Freigabe wird geprüft',tool:'Agent führt ein Werkzeug aus',answer:'Agent antwortet'
 }
 function tick(){
   const p=project()
@@ -595,7 +595,11 @@ function renderQuestion(p){
     renderScriptQuestion(form,p,q,agent)
     return
   }
-  form.replaceChildren(el('strong',q.permission?agent+' bittet um Freigabe':'Rückfrage von '+agent))
+  if(q.permission){
+    renderPermissionQuestion(form,p,q,agent)
+    return
+  }
+  form.replaceChildren(el('strong','Rückfrage von '+agent))
   const entries=Object.entries(q.fields)
   const controls=new Map()
   for(const [key,field] of entries){
@@ -1047,7 +1051,7 @@ function render(){
   renderModels({...p,...(chat||{})},busy)
   const viewProgress=progress||(p.exclusive?p.progress:null)
   $('progress').hidden=!(viewProgress||task?.prompt)
-  $('step').textContent=viewProgress?.question?'Rückfrage offen':steps[viewProgress?.step]||steps.sending
+  $('step').textContent=viewProgress?.question?(viewProgress.question.permission?'Freigabe offen':'Rückfrage offen'):steps[viewProgress?.step]||steps.sending
   tick()
   $('hint').textContent=busy?(task?.label||(viewProgress?'':'Auftrag läuft …')):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
@@ -1058,8 +1062,8 @@ function render(){
   if(!mode.hidden){
     mode.value=modeChoices.get(draftKey())||chat?.permissionMode||'auto'
     const applied=chat?.activeMode
-    mode.options[0].text=mode.value==='auto'&&chat?.permissionMode==='auto'&&applied&&applied!=='auto'
-      ?'Auto → '+(applied==='accept-edits'?'Änderungen erlauben':'Nachfragen'):'Auto'
+    mode.options[0].text=mode.value==='auto'&&chat?.permissionMode==='auto'&&applied&&applied!=='auto'&&applied!=='bypass'
+      ?'Auto → '+(applied==='accept-edits'?'Änderungen erlauben':'Nachfragen'):'Auto (mit Prüfung)'
   }
   if(!busy && auth==='chatgpt' && account.state!=='connected'){
     $('hint').textContent='Vor dem ersten Auftrag ChatGPT anmelden. Die Nachricht bleibt als Entwurf erhalten.'
@@ -1262,9 +1266,31 @@ function historyNodes(data,feed,opts=null){
     }else if(e.permissionGranted||e.permission){
       flush()
       const scope=e.permissionGranted||(e.permission==='selected'?'allow_once':'cancelled')
-      const label={allow_once:'Einmalige Freigabe erteilt',task:'Für diesen Auftrag freigegeben',
-        allow_always:'Dauerfreigabe an Antigravity gesendet',cancelled:'Berechtigungsanfrage abgelehnt'}
-      nodes.push(el('div',label[scope]||'Freigabe gesendet','tool'))
+      if(e.permissionReview&&typeof e.permissionReview==='object'){
+        const r=e.permissionReview
+        const prefix=scope==='auto_review'?'Automatisch freigegeben':'Von Prüfung abgelehnt'
+        const title=r.summary?prefix+': '+r.summary:prefix
+        const row=el('div','','tool')
+        if(r.reason){
+          const box=fold('perm-review-'+seq,title,'')
+          box.append(el('pre',r.reason))
+          row.append(box)
+        }else{
+          row.textContent=title
+        }
+        nodes.push(row)
+      }else{
+        const label={
+          allow_once:'Einmalige Freigabe erteilt',
+          task:'Für diesen Auftrag freigegeben',
+          project:'Für dieses Projekt freigegeben'+(e.permissionGrantLabel?' ('+e.permissionGrantLabel+')':''),
+          bypass:'Ohne Rückfrage erlaubt (VM)'+(e.permissionSummary?': '+e.permissionSummary:''),
+          auto_review:'Automatisch freigegeben (Prüfung)',
+          allow_always:'Dauerfreigabe an Antigravity gesendet',
+          cancelled:'Berechtigungsanfrage abgelehnt'
+        }
+        nodes.push(el('div',label[scope]||'Freigabe gesendet','tool'))
+      }
     }else if(e.secretDecision){
       flush()
       const name=e.secretName||''
@@ -3308,6 +3334,133 @@ function renderProjectScriptsView(data,p,feed){
   wrap.append(availSec)
 
   feed.replaceChildren(wrap)
+}
+
+function renderPermissionQuestion(form,p,q,agent){
+  const field=q.fields?.permission||{}
+  const req=q.permissionRequest&&typeof q.permissionRequest==='object'?q.permissionRequest:null
+  const kindLabels={
+    command:'Befehl',
+    edit:'Datei ändern',
+    read:'Datei lesen',
+    delete:'Löschen',
+    mcp:'MCP-Werkzeug',
+    fetch:'Web',
+    tool:'Werkzeug'
+  }
+  const head=el('div','','perm-head')
+  head.append(el('strong',agent+' bittet um Freigabe'))
+  if(req?.kind){
+    head.append(el('span',kindLabels[req.kind]||'Werkzeug','secret-pill target'))
+  }
+  if(req?.bypassSandbox){
+    head.append(el('span','Ohne Sandbox','secret-pill perm-sandbox-warn'))
+  }
+  form.replaceChildren(head)
+
+  const card=el('div','','permission-request-card')
+  if(req){
+    const titleText=String(req.title||'').trim()
+    const summaryText=String(req.summary||'').trim()
+    if(titleText&&titleText!==req.command){
+      card.append(el('p',titleText,'perm-title'))
+    }
+    if(summaryText&&summaryText!==titleText&&summaryText!==req.command){
+      card.append(el('p',summaryText,'perm-summary'))
+    }
+    if(req.command){
+      const pre=el('pre','','perm-command')
+      pre.append(el('code',req.command))
+      card.append(pre)
+    }
+    if(req.cwd){
+      const cwdRow=el('p','','perm-meta')
+      cwdRow.append('Verzeichnis: ',el('code',req.cwd))
+      card.append(cwdRow)
+    }
+    if(req.mcpServer||req.mcpTool){
+      const mcpRow=el('p','','perm-meta')
+      mcpRow.append('MCP: ',el('code',[req.mcpServer,req.mcpTool].filter(Boolean).join(' / ')))
+      card.append(mcpRow)
+    }
+    if(req.url){
+      const urlRow=el('p','','perm-meta')
+      urlRow.append('URL: ',el('code',req.url))
+      card.append(urlRow)
+    }
+    if(Array.isArray(req.locations)&&req.locations.length){
+      const locRow=el('div','','perm-locations')
+      locRow.append(el('span',req.locations.length===1?'Pfad:':'Pfade:'))
+      for(const loc of req.locations){
+        locRow.append(el('code',loc))
+      }
+      card.append(locRow)
+    }
+    if(req.contentPreview){
+      card.append(el('pre',req.contentPreview,'perm-preview'))
+    }
+    if(req.review?.reason){
+      const note=el('div','','perm-review-note')
+      note.append(el('b','Automatische Prüfung: '),req.review.reason)
+      card.append(note)
+    }
+    if(req.rawDetails){
+      const details=el('details','','perm-raw-details')
+      details.append(el('summary','Technische Details (JSON)'),el('pre',req.rawDetails))
+      card.append(details)
+    }
+  }else if(field.title){
+    card.append(el('pre',field.title,'perm-preview'))
+  }
+  form.append(card)
+
+  const group=el('fieldset','','perm-choices')
+  const options=Array.isArray(field.oneOf)?field.oneOf:[]
+  options.forEach((option,idx)=>{
+    const label=el('label','')
+    const radio=el('input','')
+    radio.type='radio'
+    radio.required=true
+    radio.name='perm-choice'
+    radio.value=option.const
+    if(idx===0)radio.checked=true
+    const caption=el('span',option.title||option.const)
+    if(option.description)caption.append(el('small',option.description))
+    label.append(radio,caption)
+    group.append(label)
+  })
+  form.append(group)
+
+  const cancel=el('button','Ablehnen')
+  cancel.type='button'
+  const submit=el('button','Freigabe bestätigen','primary')
+  const warning=el('div','','questionError')
+  warning.setAttribute('role','alert')
+  form.append(warning,cancel,submit)
+
+  async function respond(action){
+    if(submit.disabled)return
+    warning.textContent=''
+    const content=Object.create(null)
+    if(action==='accept'){
+      const choice=group.querySelector('input:checked')
+      if(!choice){
+        warning.textContent='Bitte eine Freigabe-Option auswählen.'
+        return
+      }
+      content.permission=choice.value
+    }
+    cancel.disabled=submit.disabled=true
+    try{
+      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content})
+      refresh()
+    }catch(e){
+      warning.textContent=e.message
+      cancel.disabled=submit.disabled=false
+    }
+  }
+  cancel.onclick=()=>respond('cancel')
+  form.onsubmit=e=>{e.preventDefault();respond('accept')}
 }
 
 function renderScriptQuestion(form,p,q,agent){

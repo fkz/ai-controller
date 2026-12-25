@@ -410,7 +410,7 @@ def models(auth="google", timeout_seconds=30):
         return catalog
 
 
-def prompt(auth, instruction, timeout_seconds=45):
+def prompt(auth, instruction, timeout_seconds=45, *, fast=False):
     """Run a one-shot, tool-free Antigravity prompt locally on the controller."""
     token_mode, token_bytes, api_key = _load_acp_credentials(auth)
     chunks = []
@@ -418,7 +418,40 @@ def prompt(auth, instruction, timeout_seconds=45):
         sid = session.get("sessionId")
         if not sid:
             raise RuntimeError("Antigravity ACP missing sessionId")
-        for opt in session.get("configOptions") or []:
+        req_id = 4
+        config_options = session.get("configOptions") or []
+        if fast:
+            model_opt = next(
+                (o for o in config_options if isinstance(o, dict) and o.get("id") == "model"),
+                {},
+            )
+            current_model = model_opt.get("currentValue")
+            fast_model = next(
+                (
+                    item.get("value")
+                    for item in model_opt.get("options") or []
+                    if isinstance(item, dict)
+                    and isinstance(item.get("value"), str)
+                    and any(
+                        tok in (item.get("value", "") + " " + str(item.get("name") or "")).lower()
+                        for tok in ("hydrogen", "flash")
+                    )
+                ),
+                None,
+            )
+            if fast_model and fast_model != current_model:
+                try:
+                    changed = _acp_rpc(
+                        proc,
+                        req_id,
+                        "session/set_config_option",
+                        {"sessionId": sid, "configId": "model", "value": fast_model},
+                    )
+                    config_options = changed.get("configOptions") or config_options
+                except RuntimeError:
+                    pass
+                req_id += 1
+        for opt in config_options:
             if isinstance(opt, dict) and opt.get("id") in ("thought_level", "reasoning_effort"):
                 vals = [
                     item.get("value")
@@ -430,12 +463,13 @@ def prompt(auth, instruction, timeout_seconds=45):
                     try:
                         _acp_rpc(
                             proc,
-                            4,
+                            req_id,
                             "session/set_config_option",
                             {"sessionId": sid, "configId": opt["id"], "value": target},
                         )
                     except RuntimeError:
                         pass
+                    req_id += 1
                 break
 
         def collect(params):
@@ -449,7 +483,7 @@ def prompt(auth, instruction, timeout_seconds=45):
 
         result = _acp_rpc(
             proc,
-            5,
+            req_id,
             "session/prompt",
             {"sessionId": sid, "prompt": [{"type": "text", "text": instruction}]},
             on_update=collect,

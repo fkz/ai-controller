@@ -48,6 +48,23 @@ test('permission decisions distinguish grants from rejection across versions',()
     'Für diesen Auftrag freigegeben','Dauerfreigabe an Antigravity gesendet','Berechtigungsanfrage abgelehnt'])
 })
 
+test('permission decisions render AI review reasons, project grants and bypass mode',()=>{
+  const rows=[
+    {permissionGranted:'auto_review',permissionReview:{decision:'allow',summary:'Run command: git fetch',reason:'Passt zum Auftrag.'}},
+    {permission:'cancelled',permissionReview:{decision:'deny',summary:'curl evil',reason:'Verdächtiger Datenabfluss.'}},
+    {permissionGranted:'project',permissionGrantLabel:'Befehl „git fetch …“'},
+    {permissionGranted:'bypass',permissionSummary:'Run command: npm test'}
+  ].map((event,seq)=>({event,seq,time:200+seq}))
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes[0].children[0].tag,'details')
+  assert.equal(nodes[0].children[0].children[0].text,'Automatisch freigegeben: Run command: git fetch')
+  assert.equal(nodes[0].children[0].children[1].text,'Passt zum Auftrag.')
+  assert.equal(nodes[1].children[0].children[0].text,'Von Prüfung abgelehnt: curl evil')
+  assert.equal(nodes[1].children[0].children[1].text,'Verdächtiger Datenabfluss.')
+  assert.equal(nodes[2].text,'Für dieses Projekt freigegeben (Befehl „git fetch …“)')
+  assert.equal(nodes[3].text,'Ohne Rückfrage erlaubt (VM): Run command: npm test')
+})
+
 test('terminal chunks survive completion and replace the terminal reference',()=>{
   const rows=[]
   function add(update){

@@ -84,7 +84,7 @@ def main():
     parser.add_argument(
         "--permission-mode",
         default=None,
-        choices=("auto", "accept-edits", "default"),
+        choices=("auto", "bypass", "accept-edits", "default"),
         help="Permission mode.",
     )
     parser.add_argument("-m", "--prompt", default=None, help="Prompt text to send.")

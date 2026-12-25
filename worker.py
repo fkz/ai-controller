@@ -157,6 +157,26 @@ def worktree_git_dirs(cwd_str, ws_str):
 for git_common in worktree_git_dirs(cwd_arg, workspace_arg):
     rules.append(f'write_file({git_common})')
 
+raw_extra = os.environ.get('AGY_EXTRA_ALLOW_RULES', '')
+if raw_extra:
+    try:
+        extra_rules = json.loads(raw_extra)
+    except ValueError:
+        extra_rules = []
+    if isinstance(extra_rules, list):
+        for item in extra_rules:
+            if (
+                isinstance(item, str)
+                and 4 <= len(item) <= 300
+                and '\\n' not in item
+                and '\\r' not in item
+                and '\\x00' not in item
+                and item.startswith(('command(', 'read_file(', 'write_file(', 'mcp('))
+                and item.endswith(')')
+                and item not in rules
+            ):
+                rules.append(item)
+
 if not rules or path.is_symlink():
     sys.exit(0)
 data = {}
@@ -995,12 +1015,23 @@ def connect(p, access=None, chat_id="main"):
     elif p.get("auth") in ("google", "gemini-api-key"):
         setup = "flock /run/agy-install.lock sh -c " + shlex.quote(AGY_SETUP)
         subprocess.run(ssh(p, setup), check=True, timeout=300)
+        extra_allow = []
+        if p.get("mcp_tunnel"):
+            extra_allow.append("mcp(secrets/*)")
+        for rule in p.get("agyAllowRules") or []:
+            if isinstance(rule, str) and rule and rule not in extra_allow:
+                extra_allow.append(rule)
+        extra_env = (
+            "AGY_EXTRA_ALLOW_RULES=" + shlex.quote(json.dumps(extra_allow)) + " "
+            if extra_allow
+            else ""
+        )
         script = "export HOME=" + shlex.quote("/home/runner/.agy-chats/" + chat_id) + """
         set -eu
         umask 077
         dir="$HOME/.gemini/antigravity-cli"
         mkdir -p "$dir"
-        python3 -I -c """ + shlex.quote(AGY_SANDBOX_SETTINGS) + """ "$dir/settings.json" "$PWD" /home/runner/workspace </dev/null
+        """ + extra_env + "python3 -I -c " + shlex.quote(AGY_SANDBOX_SETTINGS) + """ "$dir/settings.json" "$PWD" /home/runner/workspace </dev/null
         token="$dir/antigravity-oauth-token"
         trap 'rm -f -- "$token" "$token-unified" "$token-unified-session"' EXIT
         rm -f -- "$token" "$token-unified" "$token-unified-session"
@@ -1023,7 +1054,10 @@ def connect(p, access=None, chat_id="main"):
         else:
             key = secret("gemini")
             script += "IFS= read -r GEMINI_API_KEY && export GEMINI_API_KEY\n"
-        script += "/usr/local/bin/agy acp"
+        if p.get("permissionMode") == "bypass":
+            script += "/usr/local/bin/agy acp --dangerously-skip-permissions"
+        else:
+            script += "/usr/local/bin/agy acp"
     else:
         key = secret("openai")
         script = "IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && exec /usr/local/bin/codex-acp"

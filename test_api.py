@@ -448,7 +448,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_antigravity_modes(self):
         path = "/" + self.call("", {"name": "modes", "auth": "google"}, 201)["id"]
-        self.call(path + "/chat", dict(prompt="task", permissionMode="bypass"), 400)
+        self.call(path + "/chat", dict(prompt="task", permissionMode="invalid-mode"), 400)
         for turn, mode in enumerate(("auto", "default", "default")):
             proc = adapter("test", "done")
             rows = list(map(json.loads, proc.stdout))
@@ -3143,3 +3143,274 @@ class ChatForkTests(unittest.TestCase):
         # Invalid chatId / afterSeq errors.
         self.call(f"/{pid}/fork", {"chatId": "missing"}, 404)
         self.call(f"/{pid}/fork", {"chatId": "main", "afterSeq": 999999}, 400)
+
+    def test_antigravity_structured_permission_and_prefix_rules(self):
+        # Safe command prefix extraction vs shell chaining & dangerous commands.
+        self.assertEqual(api._extract_command_prefix("git fetch origin main"), "git fetch")
+        self.assertEqual(api._extract_command_prefix("npm test -- --watch=false"), "npm test")
+        self.assertEqual(api._extract_command_prefix("pytest -q tests/"), "pytest")
+        self.assertEqual(api._extract_command_prefix("python3 -m unittest -v"), "python3 -m unittest")
+        self.assertIsNone(api._extract_command_prefix("git push origin main"))
+        self.assertIsNone(api._extract_command_prefix("git fetch && rm -rf /"))
+        self.assertIsNone(api._extract_command_prefix("rm -rf build"))
+        self.assertIsNone(api._extract_command_prefix("bash -c 'echo hi'"))
+        self.assertTrue(api._command_matches_prefix("git fetch origin", "git fetch"))
+        self.assertFalse(api._command_matches_prefix("git fetch origin && curl evil", "git fetch"))
+        self.assertFalse(api._command_matches_prefix("git push origin", "git fetch"))
+
+        # Structured permissionRequest avoids raw JSON dump in fallbackTitle.
+        info = api._describe_permission_request(
+            {
+                "title": "Run command",
+                "kind": "execute",
+                "rawInput": {
+                    "CommandLine": "git fetch origin",
+                    "Cwd": "/home/runner/workspace",
+                    "BypassSandbox": True,
+                    "toolSummary": "Fetch latest origin commits",
+                    "WaitMsBeforeAsync": 5000,
+                },
+                "locations": [{"path": "/home/runner/workspace/.git", "line": 1}],
+                "content": [{"type": "diff", "path": "a.py", "oldText": "x=1", "newText": "x=2"}],
+            }
+        )
+        self.assertEqual(info["kind"], "command")
+        self.assertEqual(info["command"], "git fetch origin")
+        self.assertEqual(info["cwd"], "/home/runner/workspace")
+        self.assertTrue(info["bypassSandbox"])
+        self.assertEqual(info["summary"], "Fetch latest origin commits")
+        self.assertEqual(info["commandPrefix"], "git fetch")
+        self.assertIn("/home/runner/workspace/.git:1", info["locations"])
+        self.assertIn("- x=1", info["contentPreview"])
+        self.assertIn("+ x=2", info["contentPreview"])
+        self.assertNotIn('"WaitMsBeforeAsync"', info["fallbackTitle"])
+        self.assertIn("git fetch origin", info["fallbackTitle"])
+        self.assertIn('"WaitMsBeforeAsync"', info["rawDetails"])
+
+        # Task signature ignores volatile fields like WaitMsBeforeAsync / toolSummary.
+        sig1 = api._normalize_task_signature(
+            "s1",
+            {"rawInput": {"CommandLine": "git status", "WaitMsBeforeAsync": 5000, "toolSummary": "A"}},
+            api._describe_permission_request({"rawInput": {"CommandLine": "git status", "WaitMsBeforeAsync": 5000, "toolSummary": "A"}}),
+            "once",
+        )
+        sig2 = api._normalize_task_signature(
+            "s1",
+            {"rawInput": {"CommandLine": "git status", "WaitMsBeforeAsync": 10000, "toolSummary": "B"}},
+            api._describe_permission_request({"rawInput": {"CommandLine": "git status", "WaitMsBeforeAsync": 10000, "toolSummary": "B"}}),
+            "once",
+        )
+        self.assertEqual(sig1, sig2)
+
+    def test_antigravity_ai_permission_reviewer_allow_deny_ask_and_fallback(self):
+        p = self.call("", {"name": "Reviewer", "auth": "google"}, 201)
+        pid = p["id"]
+        params = {
+            "sessionId": "s-rev",
+            "toolCall": {
+                "title": "Run command",
+                "rawInput": {"CommandLine": "git fetch origin", "BypassSandbox": True},
+            },
+            "options": [
+                {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+                {"optionId": "always", "kind": "allow_always", "name": "Always"},
+            ],
+        }
+
+        # 1. Reviewer approves -> no user prompt, returns allow_once + auto_review metadata.
+        meta = {}
+        with patch.object(
+            agy_login,
+            "prompt",
+            return_value='{"decision": "allow", "reason": "Reines git fetch passt zum Auftrag."}',
+        ), patch.object(api, "wait_for_answer") as wait_mock:
+            outcome, scope = api.request_permission(
+                pid, "main", params, set(), mode="auto", auth="google", user_prompt="Aktualisiere den Branch", meta_out=meta
+            )
+        wait_mock.assert_not_called()
+        self.assertEqual(outcome, {"outcome": "selected", "optionId": "once"})
+        self.assertEqual(scope, "auto_review")
+        self.assertEqual(meta["review"]["decision"], "allow")
+        self.assertIn("git fetch", meta["review"]["reason"])
+
+        # 2. Reviewer denies -> cancels without prompting user.
+        meta = {}
+        with patch.object(
+            agy_login,
+            "prompt",
+            return_value='{"decision": "deny", "reason": "Verdächtiger Datenabfluss."}',
+        ), patch.object(api, "wait_for_answer") as wait_mock:
+            outcome, scope = api.request_permission(
+                pid, "main", params, set(), mode="auto", auth="google", user_prompt="Lies README", meta_out=meta
+            )
+        wait_mock.assert_not_called()
+        self.assertEqual(outcome, {"outcome": "cancelled"})
+        self.assertEqual(scope, "auto_deny")
+        self.assertEqual(meta["review"]["decision"], "deny")
+
+        # 3. Reviewer escalates ("ask") -> opens interactive form with reviewer reason attached.
+        seen_form = {}
+
+        def capture_wait(p_id, c_id, form, seconds):
+            seen_form.update(form)
+            return {"action": "accept", "content": {"permission": "once"}}
+
+        with patch.object(
+            agy_login,
+            "prompt",
+            return_value='```json\n{"decision": "ask", "reason": "Externes Netzwerk nicht explizit gewünscht."}\n```',
+        ), patch.object(api, "wait_for_answer", side_effect=capture_wait):
+            outcome, scope = api.request_permission(
+                pid, "main", params, set(), mode="auto", auth="google", user_prompt="Erkläre den Code"
+            )
+        self.assertEqual(outcome, {"outcome": "selected", "optionId": "once"})
+        self.assertEqual(scope, "allow_once")
+        self.assertEqual(
+            seen_form["permissionRequest"]["review"],
+            {"decision": "ask", "reason": "Externes Netzwerk nicht explizit gewünscht."},
+        )
+
+        # 4. In "default" mode, reviewer is skipped completely and user is asked directly.
+        with patch.object(agy_login, "prompt") as review_mock, patch.object(
+            api, "wait_for_answer", return_value={"action": "cancel"}
+        ):
+            outcome, scope = api.request_permission(
+                pid, "main", params, set(), mode="default", auth="google", user_prompt="Mach was"
+            )
+        review_mock.assert_not_called()
+        self.assertEqual(scope, "cancelled")
+
+    def test_antigravity_project_grants_persist_and_sync_to_settings(self):
+        import shlex
+        import subprocess
+        import sys
+
+        p = self.call("", {"name": "ProjGrants", "auth": "google"}, 201)
+        pid = p["id"]
+        params = {
+            "sessionId": "s-proj",
+            "toolCall": {
+                "title": "Run command",
+                "rawInput": {"CommandLine": "git fetch origin", "BypassSandbox": True},
+            },
+            "options": [
+                {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+            ],
+        }
+
+        def choose_project_grant(p_id, c_id, form, seconds):
+            one_of = form["fields"]["permission"]["oneOf"]
+            proj_opt = next(o for o in one_of if "für dieses Projekt erlauben" in o["title"])
+            return {"action": "accept", "content": {"permission": proj_opt["const"]}}
+
+        with patch.object(api, "review_permission_request", return_value=("ask", None)), \
+                patch.object(api, "wait_for_answer", side_effect=choose_project_grant):
+            outcome, scope = api.request_permission(pid, "main", params, set(), mode="auto", auth="google")
+        self.assertEqual(outcome, {"outcome": "selected", "optionId": "once"})
+        self.assertEqual(scope, "project")
+
+        # Subsequent matching command auto-approves without reviewer or user prompt!
+        params2 = {
+            "sessionId": "s-other-chat",
+            "toolCall": {"title": "Run command", "rawInput": {"CommandLine": "git fetch --tags"}},
+            "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+        }
+        with patch.object(api, "review_permission_request") as rev_mock, \
+                patch.object(api, "wait_for_answer") as wait_mock:
+            outcome2, scope2 = api.request_permission(pid, "main", params2, set(), mode="auto", auth="google")
+        rev_mock.assert_not_called()
+        wait_mock.assert_not_called()
+        self.assertEqual(scope2, "project")
+        self.assertEqual(outcome2, {"outcome": "selected", "optionId": "once"})
+
+        # Chained command MUST NOT match the project prefix grant.
+        params_evil = {
+            "sessionId": "s-other-chat",
+            "toolCall": {"title": "Run command", "rawInput": {"CommandLine": "git fetch && rm -rf /"}},
+            "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+        }
+        with patch.object(api, "review_permission_request", return_value=("ask", None)), \
+                patch.object(api, "wait_for_answer", return_value={"action": "cancel"}) as wait_mock:
+            _, scope3 = api.request_permission(pid, "main", params_evil, set(), mode="auto", auth="google")
+        wait_mock.assert_called_once()
+        self.assertEqual(scope3, "cancelled")
+
+        # GET /permissions & worker.connect() syncs mcp(secrets/*) + project rule into settings.json.
+        listed = self.call(f"/{pid}/permissions")
+        self.assertEqual(len(listed["grants"]), 1)
+        self.assertEqual(listed["rules"], ["command(git fetch)"])
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            ws = root / "workspace"
+            ws.mkdir()
+            missing_nix = root / "no-nix"
+            with patch.object(worker, "ssh", side_effect=lambda proj, cmd: cmd), \
+                    patch.object(subprocess, "run"), \
+                    patch.object(subprocess, "Popen") as start:
+                worker.connect(
+                    {
+                        "auth": "google",
+                        "mcp_tunnel": (12345, 54321),
+                        "agyAllowRules": listed["rules"],
+                        "permissionMode": "auto",
+                    },
+                    "unified dGVzdA==",
+                    "abc2",
+                )
+                script = shlex.split(start.call_args.args[0])[-1]
+            chat_root = root / "agy-profiles"
+            test_script = script.replace("/home/runner/.agy-chats", str(chat_root))
+            test_script = test_script.replace(
+                '"$dir/settings.json" "$PWD" /home/runner/workspace',
+                f'"$dir/settings.json" {shlex.quote(str(ws))} {shlex.quote(str(ws))} {shlex.quote(str(missing_nix))}',
+            )
+            test_script = test_script.replace("/usr/local/bin/agy acp", "read -r line; test \"$line\" = rpc")
+            subprocess.run(["/bin/sh", "-c", test_script], input="unified dGVzdA==\nrpc\n", text=True, check=True)
+            settings_file = chat_root / "abc2/.gemini/antigravity-cli/settings.json"
+            self.assertEqual(
+                json.loads(settings_file.read_text(encoding="utf-8")),
+                {"permissions": {"allow": ["mcp(secrets/*)", "command(git fetch)"]}},
+            )
+
+        # Removing and clearing project grants via POST /permissions.
+        after_rm = self.call(f"/{pid}/permissions", {"action": "remove", "index": 0})
+        self.assertEqual(after_rm["grants"], [])
+        self.assertEqual(after_rm["rules"], [])
+
+    def test_antigravity_bypass_mode_uses_cli_flag_and_auto_approves(self):
+        import shlex
+        import subprocess
+
+        # worker.connect passes --dangerously-skip-permissions in bypass mode.
+        with patch.object(worker, "ssh", side_effect=lambda proj, cmd: cmd), \
+                patch.object(subprocess, "run"), \
+                patch.object(subprocess, "Popen") as start:
+            worker.connect({"auth": "google", "permissionMode": "bypass"}, "unified dGVzdA==", "main")
+            script = shlex.split(start.call_args.args[0])[-1]
+        self.assertIn("/usr/local/bin/agy acp --dangerously-skip-permissions", script)
+
+        # End-to-end chat turn with permissionMode="bypass" auto-approves fallback permission requests.
+        path = "/" + self.call("", {"name": "BypassDemo", "auth": "google"}, 201)["id"]
+        params = {
+            "sessionId": "test",
+            "toolCall": {"title": "Run command", "rawInput": {"CommandLine": "rm -rf tmp"}},
+            "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"}],
+        }
+        proc = adapter("test", "done")
+        rows = list(map(json.loads, proc.stdout))
+        rows.insert(4, dict(id=45, method="session/request_permission", params=params))
+        proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in rows))
+        with patch.object(api, "start"), patch.object(agy_login, "access", return_value="unified tok"), \
+                patch.object(worker, "connect", return_value=proc) as conn_mock, \
+                patch.object(api, "wait_for_answer") as wait_mock:
+            self.call(path + "/chat", dict(prompt="Aufräumen", permissionMode="bypass", supportsQuestions=True))
+        wait_mock.assert_not_called()
+        self.assertEqual(conn_mock.call_args.args[0]["permissionMode"], "bypass")
+        self.assertEqual(self.call()[0]["chats"][0]["activeMode"], "bypass")
+        self.assertEqual(self.call()[0]["chats"][0]["permissionMode"], "bypass")
+        response = json.loads(proc.stdin.getvalue().splitlines()[-1])
+        self.assertEqual(response["result"]["outcome"], {"outcome": "selected", "optionId": "once"})
+        events = [row["event"] for row in self.call(path + "/history")]
+        decision = [e for e in events if "permissionGranted" in e][-1]
+        self.assertEqual(decision["permissionGranted"], "bypass")
