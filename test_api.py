@@ -841,7 +841,13 @@ class Lifecycle(unittest.TestCase):
         )
         self.assertEqual(
             self.call("/account"),
-            {"state": "connected", "serverVersion": api.VERSION, "authMethods": api.available_auths()},
+            {
+                "state": "connected",
+                "serverVersion": api.VERSION,
+                "authMethods": api.available_auths(),
+                "managedProjects": False,
+                "newChatSettings": api.DEFAULT_NEW_CHAT_SETTINGS,
+            },
         )
         with patch.object(account, "server"), patch.object(
             account, "rpc", return_value={"account": {"type": "chatgpt"}}
@@ -4245,3 +4251,378 @@ class ChatForkTests(unittest.TestCase):
             future.result()
 
         self.assertEqual(len(observed), 7)
+
+    def test_new_chat_settings_and_managed_project_descriptions(self):
+        # Default settings & non-managed mode reported on /settings and /account.
+        initial = self.call("/settings")
+        self.assertEqual(
+            initial["newChat"],
+            {
+                "defaultAuth": None,
+                "defaultModel": None,
+                "defaultEffort": None,
+                "routerAuth": None,
+                "routerModel": None,
+            },
+        )
+        self.assertFalse(initial["managedProjects"])
+        acc = self.call("/account")
+        self.assertFalse(acc["managedProjects"])
+        self.assertEqual(acc["newChatSettings"], initial["newChat"])
+
+        # Save explicit start model + router model settings and verify persistence.
+        updated = self.call(
+            "/settings",
+            {
+                "newChat": {
+                    "defaultAuth": "chatgpt",
+                    "defaultModel": "gpt-5.4",
+                    "defaultEffort": "high",
+                    "routerAuth": "google",
+                    "routerModel": "gemini-4-hydrogen",
+                }
+            },
+        )
+        self.assertEqual(
+            updated["newChat"],
+            {
+                "defaultAuth": "chatgpt",
+                "defaultModel": "gpt-5.4",
+                "defaultEffort": "high",
+                "routerAuth": "google",
+                "routerModel": "gemini-4-hydrogen",
+            },
+        )
+        self.assertEqual(self.call("/account")["newChatSettings"], updated["newChat"])
+
+        # Switching defaultAuth to "auto" clears model/effort cleanly.
+        auto_res = self.call("/settings", {"defaultAuth": "auto"})
+        self.assertEqual(auto_res["newChat"]["defaultAuth"], "auto")
+        self.assertIsNone(auto_res["newChat"]["defaultModel"])
+        self.assertIsNone(auto_res["newChat"]["defaultEffort"])
+
+        # Invalid settings return 400.
+        self.call("/settings", {"defaultAuth": "bogus"}, 400)
+        self.call("/settings", {"routerAuth": "auto"}, 400)
+
+        # Declarative projects expose managedProjects=True and description.
+        api.configure_projects(
+            {
+                "web": {
+                    "name": "Webseite",
+                    "description": "Marketing-Seite und Blog",
+                    "repositories": {},
+                }
+            }
+        )
+        try:
+            self.assertTrue(self.call("/account")["managedProjects"])
+            self.assertTrue(self.call("/settings")["managedProjects"])
+            listed = self.call()
+            self.assertEqual(listed[0]["description"], "Marketing-Seite und Blog")
+            self.call("", {"name": "Blocked", "auth": "chatgpt"}, 403)
+        finally:
+            api.configure_projects(None)
+
+    def test_route_new_chat_uses_project_descriptions_and_configured_models(self):
+        p_web = self.call(
+            "",
+            {
+                "name": "Frontend",
+                "description": "React-Webseite, CSS und UI-Komponenten",
+                "auth": "chatgpt",
+            },
+            201,
+        )
+        # Single project fast-path skips LLM call when defaultAuth is not "auto".
+        single = self.call("/route", {"prompt": "Farbe anpassen"})
+        self.assertEqual(single["projectId"], p_web["id"])
+        self.assertFalse(single["fallback"])
+        self.assertIsNone(single["routerAuth"])
+
+        p_infra = self.call(
+            "",
+            {
+                "name": "NixOS Server",
+                "description": "NixOS-Flakes, systemd-Dienste und Hetzner-Deployment",
+                "auth": "google",
+            },
+            201,
+        )
+
+        # Configure concrete default chat model & explicit router model.
+        self.call(
+            "/settings",
+            {
+                "defaultAuth": "chatgpt",
+                "defaultModel": "gpt-5.4",
+                "defaultEffort": "medium",
+                "routerAuth": "google",
+                "routerModel": "gemini-4-hydrogen",
+            },
+        )
+        captured = {}
+
+        def fake_agy_prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None):
+            captured["auth"] = auth
+            captured["instruction"] = instruction
+            captured["fast"] = fast
+            captured["model"] = model
+            return json.dumps(
+                {
+                    "projectId": p_infra["id"],
+                    "reason": "NixOS und Hetzner gehören zum Server-Projekt",
+                }
+            )
+
+        with patch.object(agy_login, "prompt", side_effect=fake_agy_prompt), \
+                patch.object(agy_login, "last_prompt_result", return_value=({}, "gemini-4-hydrogen")):
+            routed = self.call("/route", {"prompt": "Aktualisiere die systemd-Unit in der NixOS-Flake"})
+
+        self.assertEqual(captured["auth"], "google")
+        self.assertEqual(captured["model"], "gemini-4-hydrogen")
+        self.assertFalse(captured["fast"])
+        self.assertIn("React-Webseite", captured["instruction"])
+        self.assertIn("NixOS-Flakes", captured["instruction"])
+        self.assertEqual(routed["projectId"], p_infra["id"])
+        self.assertEqual(routed["auth"], "chatgpt")
+        self.assertEqual(routed["model"], "gpt-5.4")
+        self.assertEqual(routed["effort"], "medium")
+        self.assertEqual(routed["routerModel"], "gemini-4-hydrogen")
+        self.assertFalse(routed["fallback"])
+
+        # Auto model selection allows the router to choose both project and auth/model.
+        self.call("/settings", {"defaultAuth": "auto", "routerAuth": "chatgpt", "routerModel": "gpt-5.4-mini"})
+        with patch.object(account, "status", return_value={"state": "connected"}), \
+                patch.object(agy_login, "status", return_value={"state": "connected"}), \
+                patch.object(account, "models", return_value=["gpt-5.4", "gpt-5.4-mini"]), \
+                patch.object(
+                    account,
+                    "prompt",
+                    return_value=json.dumps(
+                        {
+                            "projectId": p_web["id"],
+                            "auth": "google",
+                            "model": "gemini-4-neon",
+                            "reason": "UI-Aufgabe",
+                        }
+                    ),
+                ) as codex_router:
+            auto_routed = self.call("/route", {"prompt": "Passe das CSS-Grid im Header an"})
+        self.assertEqual(codex_router.call_args.kwargs.get("model"), "gpt-5.4-mini")
+        self.assertEqual(auto_routed["projectId"], p_web["id"])
+        self.assertEqual(auto_routed["auth"], "google")
+        self.assertEqual(auto_routed["model"], "gemini-4-neon")
+        self.assertFalse(auto_routed["fallback"])
+
+        # Router failure falls back gracefully to a valid project instead of failing.
+        with patch.object(account, "prompt", side_effect=RuntimeError("boom")):
+            fb = self.call("/route", {"prompt": "Irgendwas"})
+        self.assertIn(fb["projectId"], {p_web["id"], p_infra["id"]})
+        self.assertTrue(fb["fallback"])
+
+    def test_move_chat_transfers_history_images_usage_search_and_builds_handoff(self):
+        import base64
+
+        p_a = self.call("", {"name": "Projekt Alpha", "auth": "chatgpt"}, 201)
+        p_b = self.call("", {"name": "Projekt Beta", "auth": "chatgpt"}, 201)
+        cid = self.call(
+            f"/{p_a['id']}/chats",
+            {"auth": "chatgpt", "model": "gpt-5.4", "effort": "high"},
+            201,
+        )["id"]
+
+        # Main chat cannot be moved.
+        self.call(f"/{p_a['id']}/move", {"chatId": "main", "targetProjectId": p_b["id"]}, 409)
+
+        # Upload a tiny valid PNG to Project A and run a turn in the non-main chat.
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01"
+            b"\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        img_meta = self.call(
+            f"/{p_a['id']}/images",
+            {"name": "fehler.png", "data": base64.b64encode(png_bytes).decode()},
+            201,
+        )
+
+        def fake_proc(session_id, reply_text, captured_requests):
+            proc = Mock()
+            proc.stdin = io.StringIO()
+            proc.stdin.close = lambda: None
+            responses = [
+                {"id": 1, "result": {}},
+                {
+                    "id": 2,
+                    "result": {
+                        "sessionId": session_id,
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "currentValue": "gpt-5.4",
+                                "options": [{"value": "gpt-5.4"}],
+                            },
+                            {
+                                "id": "reasoning_effort",
+                                "currentValue": "high",
+                                "options": [{"value": "high"}],
+                            },
+                        ],
+                    },
+                },
+                {
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": reply_text},
+                        },
+                    },
+                },
+                {
+                    "id": 3,
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {"inputTokens": 100, "outputTokens": 40, "totalTokens": 140},
+                    },
+                },
+            ]
+            proc.stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in responses))
+            orig_write = proc.stdin.write
+
+            def spy_write(data):
+                for line in data.splitlines():
+                    if line.strip():
+                        captured_requests.append(json.loads(line))
+                return orig_write(data)
+
+            proc.stdin.write = spy_write
+            return proc
+
+        reqs_a = []
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(account, "models", return_value=["gpt-5.4"]), \
+                patch.object(worker, "connect", return_value=fake_proc("sess-a", "Antwort aus Alpha", reqs_a)):
+            self.call(
+                f"/{p_a['id']}/chat",
+                {"chatId": cid, "prompt": "Untersuche das Datenbankschema", "images": [img_meta["id"]]},
+            )
+
+        # Move chat from Project A to Project B.
+        moved = self.call(f"/{p_a['id']}/move", {"chatId": cid, "targetProjectId": p_b["id"]})
+        self.assertTrue(moved["ok"])
+        self.assertEqual(moved["projectId"], p_b["id"])
+        self.assertEqual(moved["chatId"], cid)
+        self.assertEqual(moved["lastUserPrompt"], "Untersuche das Datenbankschema")
+
+        # Source no longer lists the chat; target does, with history + divider + migrated image + usage + search.
+        all_after = {p["id"]: p for p in self.call()}
+        self.assertFalse(any(c["id"] == cid for c in all_after[p_a["id"]]["chats"]))
+        self.assertTrue(any(c["id"] == cid for c in all_after[p_b["id"]]["chats"]))
+
+        hist_b = self.call(f"/{p_b['id']}/history?chatId={cid}")
+        move_events = [row["event"]["projectMove"] for row in hist_b if "projectMove" in row["event"]]
+        self.assertEqual(len(move_events), 1)
+        self.assertEqual(move_events[0]["fromProjectName"], "Projekt Alpha")
+        self.assertEqual(move_events[0]["toProjectName"], "Projekt Beta")
+        self.assertTrue(api.image_file(p_b["id"], img_meta["id"]).is_file())
+        self.assertIsNotNone(api.get_image(p_b["id"], img_meta["id"]))
+
+        usage_b = self.call(f"/{p_b['id']}/usage?chatId={cid}")
+        self.assertEqual(usage_b["totals"]["totalTokens"], 140)
+        search_res = self.call("/search?q=Datenbankschema")
+        self.assertEqual(len(search_res["matches"]), 1)
+        self.assertEqual(search_res["matches"][0]["projectId"], p_b["id"])
+
+        # Next turn in Project B starts a fresh session/new and passes project-move handoff context.
+        reqs_b = []
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(account, "models", return_value=["gpt-5.4"]), \
+                patch.object(worker, "connect", return_value=fake_proc("sess-b", "Weiter in Beta", reqs_b)):
+            self.call(
+                f"/{p_b['id']}/chat",
+                {"chatId": cid, "prompt": "Mach jetzt hier weiter"},
+            )
+        methods_b = [r.get("method") for r in reqs_b]
+        self.assertIn("session/new", methods_b)
+        self.assertNotIn("session/load", methods_b)
+        prompt_req = next(r for r in reqs_b if r.get("method") == "session/prompt")
+        sent_text = prompt_req["params"]["prompt"][0]["text"]
+        self.assertIn("Chat in anderes Projekt verschoben", sent_text)
+        self.assertIn("Projekt Alpha", sent_text)
+        self.assertIn("Projekt Beta", sent_text)
+        self.assertIn("Antwort aus Alpha", sent_text)
+        self.assertIn("Mach jetzt hier weiter", sent_text)
+
+    def test_account_and_agy_prompt_accept_explicit_model(self):
+        import contextlib
+
+        # Codex account.prompt passes -m <model> to codex exec.
+        seen_cmd = []
+
+        def fake_run(cmd, **kwargs):
+            seen_cmd.extend(cmd)
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_text('{"ok":true}', encoding="utf-8")
+            res = Mock(returncode=0, stdout="", stderr="")
+            return res
+
+        with patch.object(account, "access", return_value='{"auth_mode":"chatgptAuthTokens"}'), \
+                patch.object(account.subprocess, "run", side_effect=fake_run):
+            out = account.prompt("chatgpt", "Test", model="gpt-5.4-mini")
+        self.assertEqual(out, '{"ok":true}')
+        self.assertIn("-m", seen_cmd)
+        self.assertEqual(seen_cmd[seen_cmd.index("-m") + 1], "gpt-5.4-mini")
+
+        # Antigravity agy_login.prompt selects explicit model via session/set_config_option.
+        rpc_calls = []
+
+        @contextlib.contextmanager
+        def fake_acp(auth, token_mode, token_bytes, api_key, timeout_seconds=30):
+            yield Mock(), {
+                "sessionId": "s-agy",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [
+                            {"value": "gemini-4-neon"},
+                            {"value": "gemini-4-hydrogen"},
+                        ],
+                    }
+                ],
+            }
+
+        def fake_rpc(proc, req_id, method, params, on_update=None):
+            rpc_calls.append((method, params))
+            if method == "session/set_config_option":
+                return {
+                    "configOptions": [
+                        {"id": "model", "currentValue": params["value"], "options": []}
+                    ]
+                }
+            if method == "session/prompt":
+                if on_update:
+                    on_update(
+                        {
+                            "sessionId": "s-agy",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": '{"projectId":"p1"}'},
+                            },
+                        }
+                    )
+                return {"stopReason": "end_turn"}
+            return {}
+
+        with patch.object(agy_login, "_load_acp_credentials", return_value=("unified", b"tok", None)), \
+                patch.object(agy_login, "_local_acp", side_effect=fake_acp), \
+                patch.object(agy_login, "_acp_rpc", side_effect=fake_rpc):
+            res = agy_login.prompt("google", "Route", model="gemini-4-hydrogen")
+        self.assertEqual(res, '{"projectId":"p1"}')
+        self.assertIn(
+            ("session/set_config_option", {"sessionId": "s-agy", "configId": "model", "value": "gemini-4-hydrogen"}),
+            rpc_calls,
+        )

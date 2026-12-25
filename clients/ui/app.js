@@ -4,6 +4,7 @@ const pending = new Map(), actions = new Map(), drafts = new Map(), draftUpdated
 const choices=new Map(),modeChoices=new Map()
 $('permissionMode').onchange=()=>{
   modeChoices.set(draftKey(),$('permissionMode').value)
+  if(typeof composingNewChat!=='undefined'&&composingNewChat)quickNewChat.permissionMode=$('permissionMode').value
   render()
 }
 let models=[], catalog={}, agyCatalogs={}
@@ -138,7 +139,7 @@ async function loadModels(){
     const options=await request('/model-options').catch(async()=>
       Object.fromEntries((await request('/models')).map(id=>[id,[]])))
     const list=Object.keys(options)
-    if(config===origin){catalog=options;models=list;render()}
+    if(config===origin){catalog=options;models=list;render();if(typeof renderNewChatSettings==='function'&&$('connection')?.open&&!$('defaultsSettings')?.hidden)renderNewChatSettings()}
   }catch{ /* The next session also returns the worker's model list. */ }
 }
 async function loadAntigravityModels(auth,force=false){
@@ -163,7 +164,7 @@ async function loadAntigravityModels(auth,force=false){
     if(config===origin)agyModelFetchedAt.set(auth,Date.now())
   }finally{
     if(agyModelRequests.get(auth)===task)agyModelRequests.delete(auth)
-    if(config===origin)render()
+    if(config===origin){render();if(typeof renderNewChatSettings==='function'&&$('connection')?.open&&!$('defaultsSettings')?.hidden)renderNewChatSettings()}
   }
 }
 function syncAntigravityModels(list=projects){
@@ -178,9 +179,19 @@ function syncAntigravityModels(list=projects){
 }
 $('model').onchange=()=>{
   choices.set(draftKey(),{model:$('model').value,effort:''})
+  if(typeof composingNewChat!=='undefined'&&composingNewChat){
+    quickNewChat.model=$('model').value
+    quickNewChat.effort=''
+    const a=quickNewChat.auth
+    renderModels({auth:a,agent:AUTH_BY_VALUE[a]?.agent||'codex',model:quickNewChat.model||null,effort:null,models:[],efforts:{}},quickNewChat.routing)
+    return
+  }
   renderModels({...project(),...selectedChat()},false)
 }
-$('effort').onchange=()=>choices.set(draftKey(),{model:$('model').value,effort:$('effort').value})
+$('effort').onchange=()=>{
+  choices.set(draftKey(),{model:$('model').value,effort:$('effort').value})
+  if(typeof composingNewChat!=='undefined'&&composingNewChat)quickNewChat.effort=$('effort').value
+}
 const effortNames={none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch',extra:'Extra',max:'Maximal'}
 function renderModels(p,busy){
   const isAgy=p.agent==='antigravity'
@@ -277,13 +288,16 @@ function renderChatAuth(p,chat,busy){
   menu.disabled=Boolean(busy)||!canEditChatAuth(p,chat)
 }
 let seq = 0, config, projects = [], current, files = false, usage=false, usageScope='chat', secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
+let managedProjects=false, newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null}
+let composingNewChat=false, quickNewChat={projectId:'auto',auth:null,model:'',effort:'',permissionMode:'auto',routing:false,problem:''}
+const recentRouteNotices=new Map()
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
 const slowLimit=1000, runningRequests=new Set()
 const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
 const routeNames={
   history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
   images:'Bilder',secrets:'Secrets',scripts:'Skripte',cron:'Cron-Jobs','script-runs':'Skript-Läufe',account:'Kontostatus',google:'Google-Konto',
-  models:'Modelle','model-options':'Modelloptionen',chats:'Chats',fork:'Chat forken',answer:'Rückfrage beantworten',
+  models:'Modelle','model-options':'Modelloptionen',chats:'Chats',fork:'Chat forken',move:'Chat verschieben',route:'Projektauswahl',settings:'Einstellungen',answer:'Rückfrage beantworten',
   chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
   archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken',
   steer:'Steer',queue:'Queue',interrupt:'Auftrag stoppen',transcribe:'Transkribieren',
@@ -508,7 +522,7 @@ $('byProject').onclick=()=>{byStatus=false;renderTree()}
 $('byStatus').onclick=()=>{byStatus=true;renderTree()}
 const selectedChats=new Map()
 const chatId=()=>selectedChats.get(current)||'main'
-const draftKey=()=>current+'/'+chatId()
+const draftKey=()=>composingNewChat?'__new__':current+'/'+chatId()
 const expanded=new Set()
 const selectedChat=()=>project()?.chats?.find(c=>c.id===chatId())
 let chatProject, editingChat
@@ -548,8 +562,15 @@ async function newChat(id){
   const origin=typeof config==='undefined'?null:config
   creatingChat=true
   try{
-    const auth=typeof defaultAuthFor==='function'?defaultAuthFor(target):(target.auth||'chatgpt')
-    const chat=await request('/'+id+'/chats',{auth})
+    const pref=typeof newChatSettings!=='undefined'?newChatSettings:null
+    const configuredAuth=pref?.defaultAuth&&pref.defaultAuth!=='auto'&&(typeof availableAuths==='undefined'||availableAuths.includes(pref.defaultAuth))?pref.defaultAuth:null
+    const auth=configuredAuth||(typeof defaultAuthFor==='function'?defaultAuthFor(target):(target.auth||'chatgpt'))
+    const payload={auth}
+    if(configuredAuth&&pref?.defaultModel){
+      payload.model=pref.defaultModel
+      if(pref.defaultEffort)payload.effort=pref.defaultEffort
+    }
+    const chat=await request('/'+id+'/chats',payload)
     if(typeof config!=='undefined'&&config!==origin)return
     if(!Number.isFinite(chat.createdAt))chat.createdAt=Date.now()/1000
     if(typeof localCreatedAt!=='undefined')localCreatedAt.set(id+'/'+chat.id,chat.createdAt)
@@ -629,7 +650,19 @@ async function setChatAuth(nextAuth){
     if(typeof refreshList==='function')refreshList()
   }
 }
-$('chatAuth').onchange=()=>setChatAuth($('chatAuth').value)
+$('chatAuth').onchange=()=>{
+  if(typeof composingNewChat!=='undefined'&&composingNewChat){
+    const val=$('chatAuth').value
+    quickNewChat.auth=val
+    quickNewChat.model=''
+    quickNewChat.effort=''
+    choices.delete('__new__')
+    if((val==='google'||val==='gemini-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(val)
+    render()
+    return
+  }
+  setChatAuth($('chatAuth').value)
+}
 $('editChat').onclick=()=>{
   chatProject=current
   editingChat=chatId()
@@ -674,7 +707,8 @@ $('regenTitle').onclick=async()=>{
 }
 function select(id,cid) {
   window.cancelDictation?.()
-  if(current) setDraft(draftKey(),$('prompt').value)
+  if(current||composingNewChat) setDraft(draftKey(),$('prompt').value)
+  composingNewChat=false
   current=id
   if(id)expanded.add(id)
   if(cid)selectedChats.set(id,cid)
@@ -1209,7 +1243,7 @@ function acceptSuggestion(){
 }
 $('acceptSuggestion').onclick=acceptSuggestion
 $('prompt').oninput=()=>{
-  if(current){
+  if(current||composingNewChat){
     if(typeof setDraft==='function')setDraft(draftKey(),$('prompt').value)
     else if($('prompt').value)drafts.set(draftKey(),$('prompt').value)
     else drafts.delete(draftKey())
@@ -1241,14 +1275,18 @@ function renderChatActions(chat,hidden){
 
 function render(){
   const p=project(), chat=selectedChat(), progress=chat?.progress
-  document.body.classList.toggle('overview',!p)
-  const anchor=p?$('feed'):$('list')
+  document.body.classList.toggle('overview',!p&&!composingNewChat)
+  const anchor=(p||composingNewChat)?$('feed'):$('list')
   for(const id of ['warning','login']){
     if($(id).parentNode!==anchor.parentNode)anchor.before($(id))
   }
   renderTree()
   if(typeof renderShareTarget==='function')renderShareTarget()
   if(typeof renderAttachments==='function')renderAttachments()
+  if(composingNewChat&&!p){
+    renderQuickNewChat()
+    return
+  }
   const inChat=!files&&!usage&&!secretsTab&&!scriptsTab
   renderChatActions(chat,!inChat||!chat||!!progress||actions.has(draftKey()))
   $('editChat').hidden=!chat||!inChat
@@ -1261,6 +1299,13 @@ function render(){
     regen.disabled=regenBusy||emptyChat
     regen.classList?.toggle('spinning',regenBusy)
     regen.title=regenBusy?'Titel wird generiert …':emptyChat?'Erst nach der ersten Nachricht verfügbar':'Titel neu generieren'
+  }
+  const moveBtn=$('moveChat')
+  if(moveBtn){
+    const canShowMove=Boolean(p&&chat&&inChat&&chat.id!=='main'&&projects.length>1)
+    const moveBusy=Boolean(progress||actions.has(draftKey())||actions.has(current)||(p?.exclusive??p?.busy)||chat?.canMoveProject===false)
+    moveBtn.hidden=!canShowMove
+    moveBtn.disabled=moveBusy
   }
   $('title').textContent=p&&inChat&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p
@@ -1277,7 +1322,13 @@ function render(){
   $('login').hidden=!account.code
   $('code').textContent=account.code||''
   if(!p){
-    $('feed').replaceChildren(empty('Dein erstes Projekt','Lege ein Projekt an, um mit dem Agenten zu arbeiten.',true))
+    if(projects.length){
+      $('feed').replaceChildren(empty('Neuer Chat','Starte oben über ＋ einen neuen Chat oder wähle links ein Projekt aus.',false))
+    }else if(managedProjects){
+      $('feed').replaceChildren(empty('Keine Projekte konfiguriert','Projekte werden deklarativ über Nix verwaltet.',false))
+    }else{
+      $('feed').replaceChildren(empty('Dein erstes Projekt','Lege ein Projekt an, um mit dem Agenten zu arbeiten.',true))
+    }
     return
   }
   const auth=chat?.auth||p.auth
@@ -1553,7 +1604,7 @@ function empty(title,description,create=false){
   n.append(el('b','›_','logo'),el('h1',title),el('p',description))
   if(create) {
     const b=el('button','Projekt anlegen','primary')
-    b.onclick=()=>$('newProject').click()
+    b.onclick=()=>typeof openCreateProjectDialog==='function'?openCreateProjectDialog():$('newProject').click()
     n.append(b)
   }
   return n
@@ -1852,6 +1903,12 @@ function historyNodes(data,feed,opts=null){
         ?'Ausgelöst durch Cron-Job „'+t.job+'“ (Skript „'+(t.script||'')+'“)'
         :'Ausgelöst durch Skript „'+(t.script||'')+'“'
       nodes.push(el('div',label,'tool'))
+    }else if(e.projectMove){
+      flush()
+      const mv=e.projectMove
+      const box=el('div','','project-move-divider')
+      box.append(el('span','Verschoben von „'+(mv.fromProjectName||mv.fromProjectId||'Projekt')+'“ nach „'+(mv.toProjectName||mv.toProjectId||'Projekt')+'“'))
+      nodes.push(box)
     }else if(e.agentSwitch){
       flush()
       const sw=e.agentSwitch
@@ -2013,7 +2070,8 @@ function show(data,p) {
       }
       if(entry.hadImages&&typeof setDraftImages==='function'){setDraftImages(key,[]);renderAttachments();updateTurnActions()}
     }
-    if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||'')&&show._forkDisabled===forkDisabled)return
+    const routeNotice=typeof recentRouteNotices!=='undefined'?(recentRouteNotices.get(key)||null):null
+    if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||'')&&show._forkDisabled===forkDisabled&&show._routeNotice===routeNotice)return
   }
   const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
   const filesChatsSnap=files?(p?.chats||[]).map(c=>[c.id,c.name,!!c.archived]):null
@@ -2032,6 +2090,7 @@ function show(data,p) {
     show._key=key
     show._task=task?.requestId||''
     show._forkDisabled=forkDisabled
+    show._routeNotice=typeof recentRouteNotices!=='undefined'?(recentRouteNotices.get(key)||null):null
     show._usageRef=null
     show._usageMeta=''
     lastView=key+':'+data.length
@@ -2073,6 +2132,26 @@ function show(data,p) {
       onOpenForkSource:cid=>{if(p?.chats?.some(c=>c.id===cid))select(p.id,cid)},
       disabled:forkDisabled
     }:null
+    const routeNotice=typeof recentRouteNotices!=='undefined'?recentRouteNotices.get(key):null
+    if(routeNotice){
+      const banner=el('div','','route-notice')
+      const txt=routeNotice.reason
+        ?'Automatisch zugeordnet: „'+p.name+'“ · '+routeNotice.reason
+        :'Automatisch zugeordnet: „'+p.name+'“'
+      banner.append(el('span',txt))
+      if(projects.length>1&&chatId()!=='main'){
+        const changeBtn=el('button','Projekt ändern')
+        changeBtn.type='button'
+        changeBtn.onclick=()=>openMoveChatDialog()
+        banner.append(changeBtn)
+      }
+      const closeBtn=el('button','×')
+      closeBtn.type='button'
+      closeBtn.setAttribute('aria-label','Hinweis schließen')
+      closeBtn.onclick=()=>{recentRouteNotices.delete(key);lastView='';show(data,p)}
+      banner.append(closeBtn)
+      nodes.push(banner)
+    }
     nodes.push(...historyNodes(data,feed,forkOpts))
     if((task?.prompt||task?.previewImages?.length)&&!data.some(row=>row.event.requestId===task.requestId)){
       const pending=el('article',task.prompt||'','you pending')
@@ -2224,6 +2303,8 @@ async function refreshAccount(){
     if(config!==origin||accountRequest!==task)return
     if(account.state==='checking'||(info.state==='connected'&&account.state!=='connected'))loadModels()
     if(Array.isArray(info.authMethods))setAvailableAuths(info.authMethods)
+    if(typeof info.managedProjects==='boolean')managedProjects=info.managedProjects
+    if(info.newChatSettings&&typeof info.newChatSettings==='object')newChatSettings=info.newChatSettings
     account=info
     $('serverVersion').textContent=account.serverVersion||'unbekannt'
     render()
@@ -4587,7 +4668,7 @@ function selectSettings(section){
   $('settingsTabs').hidden=!wideSettings.matches&&!!section
   $('settingsBack').hidden=wideSettings.matches||!section
   $('settingsDetail').hidden=!section
-  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['secretsSettingsTab','secretsSettings'],['scriptsSettingsTab','scriptsSettings'],['cronSettingsTab','cronSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
+  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['defaultsTab','defaultsSettings'],['secretsSettingsTab','secretsSettings'],['scriptsSettingsTab','scriptsSettings'],['cronSettingsTab','cronSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
     const active=panel===section
     $(tab).setAttribute('aria-pressed',String(active))
     $(panel).hidden=!active
@@ -4647,6 +4728,7 @@ $('googleAccount').onclick=()=>{
 }
 $('googleForm').onsubmit=e=>{e.preventDefault();googleAccount('confirm')}
 $('accountTab').onclick=()=>{selectSettings('accountSettings');googleAccount()}
+$('defaultsTab').onclick=()=>{selectSettings('defaultsSettings');if(typeof loadNewChatSettings==='function')loadNewChatSettings()}
 $('secretsSettingsTab').onclick=()=>{selectSettings('secretsSettings');loadServerSecrets()}
 $('scriptsSettingsTab').onclick=()=>{selectSettings('scriptsSettings');loadServerScripts()}
 $('cronSettingsTab').onclick=()=>{selectSettings('cronSettings');loadServerCron()}
@@ -4706,6 +4788,10 @@ async function connect(credentials){
     $('problem').textContent=''
     $('connection').close()
     current=null
+    if(typeof composingNewChat!=='undefined')composingNewChat=false
+    if(typeof managedProjects!=='undefined')managedProjects=false
+    if(typeof newChatSettings!=='undefined')newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null}
+    if(typeof recentRouteNotices!=='undefined')recentRouteNotices.clear()
     drafts.clear()
     if(typeof draftUpdatedAt!=='undefined')draftUpdatedAt.clear()
     if(typeof localCreatedAt!=='undefined')localCreatedAt.clear()
@@ -4737,23 +4823,479 @@ async function connect(credentials){
   }catch(e){$('problem').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Verbinden',error:e,url:credentials?.url})}
   finally{$('join').disabled=$('forget').disabled=false;$('join').textContent='Verbinden →'}
 }
-$('newProject').onclick=()=>{
-  syncProjectAuthOptions()
-  $('create').showModal()
-  $('name').focus()
-}
+$('newProject').onclick=()=>openQuickNewChat({voice:false})
 $('back').onclick=()=>$('create').close()
 $('projectForm').onsubmit=async e=>{
   e.preventDefault()
   const name=$('name').value.trim()
   if(!name)return
+  const description=$('projectDesc')?$('projectDesc').value.trim():''
   $('create').close()
   try{
-    const p=await request('',{name,auth:$('method').value})
+    const body={name,auth:$('method').value}
+    if(description)body.description=description
+    const p=await request('',body)
     $('name').value=''
+    if($('projectDesc'))$('projectDesc').value=''
     projects.push(p)
     select(p.id)
-  }catch{}
+  }catch(err){alert(err.message)}
+}
+function openCreateProjectDialog(){
+  if(managedProjects)return
+  syncProjectAuthOptions()
+  if($('projectDesc'))$('projectDesc').value=''
+  $('create').showModal()
+  $('name').focus()
+}
+function openQuickNewChat({voice=false}={}){
+  if(!config)return
+  if(!projects.length){
+    if(!managedProjects)openCreateProjectDialog()
+    else alert('Noch keine Projekte konfiguriert.')
+    return
+  }
+  window.cancelDictation?.()
+  if(current||composingNewChat)setDraft(draftKey(),$('prompt').value)
+  current=null
+  composingNewChat=true
+  files=usage=secretsTab=scriptsTab=false
+  const pref=newChatSettings||{}
+  const defaultAuth=pref.defaultAuth==='auto'
+    ?'auto'
+    :(pref.defaultAuth&&availableAuths.includes(pref.defaultAuth)?pref.defaultAuth:(availableAuths[0]||'chatgpt'))
+  const defaultModel=defaultAuth!=='auto'&&pref.defaultAuth===defaultAuth?(pref.defaultModel||''):''
+  const defaultEffort=defaultModel?(pref.defaultEffort||''):''
+  quickNewChat={
+    projectId:projects.length>1?'auto':projects[0].id,
+    auth:defaultAuth,
+    model:defaultModel,
+    effort:defaultEffort,
+    permissionMode:'auto',
+    routing:false,
+    problem:''
+  }
+  choices.delete('__new__')
+  if(defaultModel)choices.set('__new__',{model:defaultModel,effort:defaultEffort})
+  modeChoices.delete('__new__')
+  $('prompt').value=drafts.get('__new__')||''
+  if(defaultAuth==='google'||defaultAuth==='gemini-api-key')loadAntigravityModels(defaultAuth)
+  document.body.classList.remove('drawer')
+  if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(null,null,false)
+  render()
+  if(voice&&!$('dictate').hidden){
+    $('dictate').click()
+  }else if(typeof innerWidth==='undefined'||innerWidth>740){
+    $('prompt').focus?.()
+  }
+}
+function renderQuickNewChat(){
+  renderChatActions(null,true)
+  $('editChat').hidden=true
+  if($('regenTitle'))$('regenTitle').hidden=true
+  if($('moveChat'))$('moveChat').hidden=true
+  $('title').textContent='Neuer Chat'
+  $('tabs').hidden=$('toggle').hidden=true
+  $('status').textContent=''
+  $('questionForm').hidden=true
+  $('turnActions').hidden=true
+  if($('contextUsage'))$('contextUsage').hidden=true
+  if($('progressSteps'))$('progressSteps').hidden=true
+  if($('waiting'))$('waiting').replaceChildren?.()
+  $('feed').classList.remove('files-mode')
+  const effectiveAgent=quickNewChat.auth==='auto'?'codex':(AUTH_BY_VALUE[quickNewChat.auth]?.agent||'codex')
+  $('feed').dataset.agent=effectiveAgent
+  $('warning').textContent=account.state==='error'?'ChatGPT-Anmeldung prüfen und erneut verbinden.':''
+  $('warning').hidden=!$('warning').textContent
+  $('login').hidden=!account.code
+  $('code').textContent=account.code||''
+  $('composer').hidden=false
+
+  // Ensure selected projectId is still valid.
+  if(quickNewChat.projectId!=='auto'&&!projects.some(pr=>pr.id===quickNewChat.projectId)){
+    quickNewChat.projectId=projects.length>1?'auto':(projects[0]?.id||'auto')
+  }
+  const feed=$('feed')
+  const cardSig=JSON.stringify([
+    projects.map(pr=>[pr.id,pr.name,pr.description||'']),
+    quickNewChat.projectId,quickNewChat.routing,quickNewChat.problem,managedProjects
+  ])
+  if(feed.dataset.newChatSig!==cardSig||!feed.querySelector?.('.new-chat-card')){
+    feed.dataset.newChatSig=cardSig
+    const card=el('div','','new-chat-card')
+    card.append(el('b','›_','logo'),el('h1','Neuer Chat'))
+    card.append(el('p',projects.length>1
+      ?'Starte direkt eine Aufgabe – das passende Projekt wird automatisch gewählt oder lässt sich hier festlegen.'
+      :'Starte einen neuen Chat in „'+(projects[0]?.name||'Projekt')+'“.'))
+    const field=el('label','','new-chat-field')
+    field.append(document.createTextNode('Projekt'))
+    const sel=el('select','')
+    sel.id='newChatProject'
+    sel.disabled=quickNewChat.routing
+    if(projects.length>1)sel.append(new Option('✨ Automatisch auswählen','auto'))
+    for(const pr of projects){
+      const desc=(pr.description||'').trim()
+      const label=desc?pr.name+' – '+(desc.length>60?desc.slice(0,59)+'…':desc):pr.name
+      sel.append(new Option(label,pr.id))
+    }
+    sel.value=quickNewChat.projectId
+    sel.onchange=()=>{quickNewChat.projectId=sel.value;renderQuickNewChat()}
+    field.append(sel)
+    card.append(field)
+    const hintText=quickNewChat.projectId==='auto'
+      ?'Ein kleines Modell ordnet die erste Nachricht anhand der Projektbeschreibungen und Repositories zu. Falls es nicht passt, lässt sich der Chat jederzeit in ein anderes Projekt verschieben.'
+      :'Der Chat wird direkt in „'+(projects.find(pr=>pr.id===quickNewChat.projectId)?.name||'')+'“ angelegt.'
+    card.append(el('div',hintText,'new-chat-routing-hint'))
+    if(quickNewChat.problem){
+      const err=el('div',quickNewChat.problem,'inline-error')
+      err.setAttribute('role','alert')
+      card.append(err)
+    }
+    if(!managedProjects){
+      const extra=el('div','','new-chat-extra-actions')
+      const projBtn=el('button','＋ Neues Projekt anlegen','new-chat-secondary')
+      projBtn.type='button'
+      projBtn.disabled=quickNewChat.routing
+      projBtn.onclick=openCreateProjectDialog
+      extra.append(projBtn)
+      card.append(extra)
+    }
+    feed.replaceChildren(card)
+  }
+
+  // Composer auth/model/effort/permissionMode controls
+  const authMenu=$('chatAuth')
+  const authOpts=authOptionsFor(quickNewChat.auth==='auto'?null:quickNewChat.auth)
+  const menuItems=[...authOpts.map(o=>[o.value,shortAuthLabel(o,authOpts)]),['auto','Automatisch (per Auswahl)']]
+  const authSig=JSON.stringify(menuItems)
+  if(authMenu.dataset.list!==authSig){
+    authMenu.dataset.list=authSig
+    authMenu.replaceChildren(...menuItems.map(([v,label])=>new Option(label,v)))
+  }
+  authMenu.hidden=false
+  authMenu.value=quickNewChat.auth||'chatgpt'
+  authMenu.disabled=quickNewChat.routing
+
+  if(quickNewChat.auth==='auto'){
+    const m=$('model'), ef=$('effort')
+    if(m.dataset.list!=='auto'){m.dataset.list='auto';m.replaceChildren(new Option('Automatisch',''))}
+    m.value='';m.disabled=true
+    if(ef.dataset.list!=='auto'){ef.dataset.list='auto';ef.replaceChildren(new Option('Automatisch',''))}
+    ef.value='';ef.disabled=true
+  }else{
+    if(quickNewChat.auth==='google'||quickNewChat.auth==='gemini-api-key')loadAntigravityModels(quickNewChat.auth)
+    renderModels({
+      auth:quickNewChat.auth,
+      agent:AUTH_BY_VALUE[quickNewChat.auth]?.agent||'codex',
+      model:quickNewChat.model||null,
+      effort:quickNewChat.effort||null,
+      models:[],
+      efforts:{}
+    },quickNewChat.routing)
+  }
+  const mode=$('permissionMode')
+  mode.hidden=quickNewChat.auth!=='google'&&quickNewChat.auth!=='gemini-api-key'
+  mode.disabled=quickNewChat.routing
+  if(!mode.hidden){
+    mode.value=quickNewChat.permissionMode||'auto'
+    mode.options[0].text='Auto (mit Prüfung)'
+  }
+  $('progress').hidden=!quickNewChat.routing
+  if(quickNewChat.routing){
+    renderProgressStep($('step'),{step:'sending',detail:'Passendes Projekt wird gewählt'})
+    $('elapsed').textContent=''
+  }
+  $('send').disabled=quickNewChat.routing||(quickNewChat.auth==='chatgpt'&&account.state==='checking')
+  updateTurnActions()
+  window.updateSpeechActions?.()
+  $('hint').textContent=quickNewChat.routing
+    ?'Passendes Projekt wird ermittelt …'
+    :quickNewChat.projectId==='auto'
+      ?'Senden wählt automatisch das passende Projekt und startet den Chat.'
+      :'Neuer Chat in „'+(projects.find(pr=>pr.id===quickNewChat.projectId)?.name||'')+'“.'
+}
+async function submitQuickNewChat(prompt,attached){
+  if(quickNewChat.routing)return
+  const origin=config
+  quickNewChat.routing=true
+  quickNewChat.problem=''
+  render()
+  try{
+    let targetPid=quickNewChat.projectId
+    let chosenAuth=quickNewChat.auth
+    let chosenModel=chosenAuth==='auto'?null:($('model').value||quickNewChat.model||null)
+    let chosenEffort=chosenAuth==='auto'?null:($('effort').value||quickNewChat.effort||null)
+    let routeInfo=null
+    if(targetPid==='auto'||chosenAuth==='auto'){
+      routeInfo=await request('/route',{
+        prompt,
+        images:attached.map(i=>({name:i.name||'Bild'})),
+        auth:chosenAuth,
+        model:chosenModel,
+        effort:chosenEffort
+      })
+      if(config!==origin)return
+      if(targetPid==='auto')targetPid=routeInfo.projectId
+      if(routeInfo.auth)chosenAuth=routeInfo.auth
+      if(chosenModel==null&&routeInfo.model)chosenModel=routeInfo.model
+      if(chosenEffort==null&&routeInfo.effort)chosenEffort=routeInfo.effort
+    }
+    const targetProj=projects.find(pr=>pr.id===targetPid)
+    if(!targetProj)throw Error('Zielprojekt wurde nicht gefunden.')
+    if(!chosenAuth||chosenAuth==='auto')chosenAuth=defaultAuthFor(targetProj)
+    if(chosenAuth==='google'){
+      await googleAccount()
+      if(config!==origin)return
+      if(googleState!=='connected'){
+        quickNewChat.routing=false
+        render()
+        $('settings').click()
+        $('accountTab').click()
+        return
+      }
+    }
+    if(chosenAuth==='chatgpt'&&account.state!=='connected'){
+      quickNewChat.routing=false
+      render()
+      return manageLogin()
+    }
+    const createBody={auth:chosenAuth}
+    if(chosenModel)createBody.model=chosenModel
+    if(chosenEffort)createBody.effort=chosenEffort
+    const created=await request('/'+targetPid+'/chats',createBody)
+    if(config!==origin)return
+    if(!Number.isFinite(created.createdAt))created.createdAt=Date.now()/1000
+    localCreatedAt.set(targetPid+'/'+created.id,created.createdAt)
+    const latestProj=projects.find(pr=>pr.id===targetPid)||targetProj
+    if(!latestProj.chats.some(c=>c.id===created.id))latestProj.chats.push(created)
+    if(routeInfo&&quickNewChat.projectId==='auto'){
+      recentRouteNotices.set(targetPid+'/'+created.id,routeInfo)
+    }
+    const permMode=(chosenAuth==='google'||chosenAuth==='gemini-api-key')?(quickNewChat.permissionMode||'auto'):undefined
+    if(typeof setDraft==='function')setDraft('__new__','')
+    else drafts.delete('__new__')
+    if(typeof setDraftImages==='function')setDraftImages('__new__',[])
+    choices.delete('__new__')
+    modeChoices.delete('__new__')
+    quickNewChat.routing=false
+    composingNewChat=false
+    select(targetPid,created.id)
+    await action('chat',{prompt,auth:chosenAuth,permissionMode:permMode,model:chosenModel,effort:chosenEffort},attached)
+  }catch(err){
+    if(config!==origin)return
+    quickNewChat.routing=false
+    quickNewChat.problem=err.message||'Chat konnte nicht erstellt werden.'
+    render()
+  }
+}
+function openMoveChatDialog(){
+  const p=project(), chat=selectedChat()
+  if(!p||!chat||chat.id==='main'||projects.length<2)return
+  const others=projects.filter(item=>item.id!==p.id)
+  if(!others.length)return
+  const sel=$('moveTargetProject')
+  sel.replaceChildren(...others.map(item=>{
+    const desc=(item.description||'').trim()
+    const label=desc?item.name+' – '+(desc.length>60?desc.slice(0,59)+'…':desc):item.name
+    return new Option(label,item.id)
+  }))
+  const hasHistory=(chat.lastSeq||0)>0
+  $('moveChatHint').textContent=hasHistory
+    ?'Verlauf und Bilder von „'+chat.name+'“ werden von „'+p.name+'“ in das Zielprojekt verschoben. Beim nächsten Auftrag arbeitet der Agent dort mit Kontext-Übergabe weiter.'
+    :'Der leere Chat „'+chat.name+'“ wird direkt von „'+p.name+'“ in das Zielprojekt verschoben.'
+  $('moveRerunWrap').hidden=!hasHistory
+  $('moveRerunPrompt').checked=false
+  $('moveChatError').hidden=true
+  $('moveChatError').textContent=''
+  $('confirmMoveChat').disabled=false
+  $('moveChatDialog').showModal()
+}
+if($('moveChat'))$('moveChat').onclick=openMoveChatDialog
+if($('cancelMoveChat'))$('cancelMoveChat').onclick=()=>$('moveChatDialog').close()
+if($('moveChatForm'))$('moveChatForm').onsubmit=async e=>{
+  e.preventDefault()
+  const p=project(), chat=selectedChat(), targetPid=$('moveTargetProject').value
+  if(!p||!chat||!targetPid||$('confirmMoveChat').disabled)return
+  const srcPid=p.id, srcCid=chat.id, oldKey=srcPid+'/'+srcCid
+  const rerun=!$('moveRerunWrap').hidden&&$('moveRerunPrompt').checked
+  const origin=config
+  $('confirmMoveChat').disabled=true
+  $('moveChatError').hidden=true
+  try{
+    const res=await request('/'+srcPid+'/move',{chatId:srcCid,targetProjectId:targetPid})
+    if(config!==origin)return
+    const newCid=res.chatId||srcCid
+    const newKey=targetPid+'/'+newCid
+    const srcProj=projects.find(item=>item.id===srcPid)
+    if(srcProj&&Array.isArray(srcProj.chats))srcProj.chats=srcProj.chats.filter(c=>c.id!==srcCid)
+    const dstProj=projects.find(item=>item.id===targetPid)
+    if(dstProj&&res.chat){
+      dstProj.chats=(dstProj.chats||[]).filter(c=>c.id!==newCid)
+      dstProj.chats.push(res.chat)
+    }
+    if(drafts.has(oldKey)){setDraft(newKey,drafts.get(oldKey));setDraft(oldKey,'')}
+    if(typeof draftImages!=='undefined'&&draftImages.has(oldKey)){
+      setDraftImages(newKey,draftImages.get(oldKey))
+      setDraftImages(oldKey,[])
+    }
+    if(choices.has(oldKey)){choices.set(newKey,choices.get(oldKey));choices.delete(oldKey)}
+    if(modeChoices.has(oldKey)){modeChoices.set(newKey,modeChoices.get(oldKey));modeChoices.delete(oldKey)}
+    recentRouteNotices.delete(oldKey)
+    if(historyCache)historyCache.reset()
+    $('moveChatDialog').close()
+    select(targetPid,newCid)
+    if(rerun&&res.lastUserPrompt){
+      const movedChat=res.chat||selectedChat()
+      const auth=movedChat?.auth||dstProj?.auth||'chatgpt'
+      action('chat',{
+        prompt:res.lastUserPrompt,
+        model:movedChat?.model||null,
+        effort:movedChat?.effort||null,
+        permissionMode:(auth==='google'||auth==='gemini-api-key')?(movedChat?.permissionMode||'auto'):undefined
+      })
+    }else{
+      refreshList()
+    }
+  }catch(err){
+    if(config===origin){
+      $('moveChatError').textContent=err.message
+      $('moveChatError').hidden=false
+    }
+  }finally{$('confirmMoveChat').disabled=false}
+}
+function settingsModelsFor(auth){
+  if(!auth||auth==='auto')return {list:[],efforts:{},loading:false}
+  const opt=AUTH_BY_VALUE[auth]
+  if(!opt)return {list:[],efforts:{},loading:false}
+  if(opt.agent==='antigravity'){
+    const map=agyCatalogs[auth]||{}
+    const list=Object.keys(map)
+    return {list,efforts:map,loading:!list.length&&agyModelRequests.has(auth)}
+  }
+  return {list:models,efforts:catalog,loading:false}
+}
+function renderNewChatSettings(){
+  const dAuth=$('defaultChatAuth'), dModel=$('defaultChatModel'), dEffort=$('defaultChatEffort')
+  const rAuth=$('routerAuth'), rModel=$('routerModel')
+  if(!dAuth||!dModel||!dEffort||!rAuth||!rModel)return
+  const cur=newChatSettings||{}
+  const prevDAuth=dAuth.dataset.loaded?dAuth.value:(cur.defaultAuth||'')
+  const prevDModel=dModel.dataset.loaded?dModel.value:(cur.defaultModel||'')
+  const prevDEffort=dEffort.dataset.loaded?dEffort.value:(cur.defaultEffort||'')
+  const prevRAuth=rAuth.dataset.loaded?rAuth.value:(cur.routerAuth||'')
+  const prevRModel=rModel.dataset.loaded?rModel.value:(cur.routerModel||'')
+
+  const authOpts=authOptionsFor()
+  const dAuthList=[['','Projekt-Standard'],['auto','Automatisch (per Auswahl-Modell)'],...authOpts.map(o=>[o.value,o.label])]
+  if(prevDAuth&&!dAuthList.some(([v])=>v===prevDAuth))dAuthList.push([prevDAuth,authLabel(prevDAuth)])
+  dAuth.replaceChildren(...dAuthList.map(([v,l])=>new Option(l,v)))
+  dAuth.value=prevDAuth
+  dAuth.dataset.loaded='1'
+
+  const dmInfo=settingsModelsFor(dAuth.value)
+  const dmDisabled=!dAuth.value||dAuth.value==='auto'
+  const dmItems=[['',dmDisabled?(dAuth.value==='auto'?'Automatisch':'Projekt-Standard'):(dmInfo.loading?'Modelle werden geladen …':'Standard')],...dmInfo.list.map(m=>[m,m])]
+  if(!dmDisabled&&prevDModel&&!dmItems.some(([v])=>v===prevDModel))dmItems.push([prevDModel,prevDModel])
+  dModel.replaceChildren(...dmItems.map(([v,l])=>new Option(l,v)))
+  dModel.value=dmDisabled?'':prevDModel
+  dModel.disabled=dmDisabled
+  dModel.dataset.loaded='1'
+
+  const deLevels=(!dmDisabled&&dModel.value)?(dmInfo.efforts[dModel.value]||[]):[]
+  const deDisabled=dmDisabled||!dModel.value||(!deLevels.length&&!prevDEffort)
+  const deItems=[['','Sitzungs-Standard'],...deLevels.map(v=>[v,effortNames[v]||v])]
+  if(!dmDisabled&&dModel.value&&prevDEffort&&!deItems.some(([v])=>v===prevDEffort))deItems.push([prevDEffort,effortNames[prevDEffort]||prevDEffort])
+  dEffort.replaceChildren(...deItems.map(([v,l])=>new Option(l,v)))
+  dEffort.value=(!dmDisabled&&dModel.value)?prevDEffort:''
+  dEffort.disabled=deDisabled
+  dEffort.dataset.loaded='1'
+
+  const rAuthList=[['','Automatisch (schnelles verfügbares Modell)'],...authOpts.map(o=>[o.value,o.label])]
+  if(prevRAuth&&!rAuthList.some(([v])=>v===prevRAuth))rAuthList.push([prevRAuth,authLabel(prevRAuth)])
+  rAuth.replaceChildren(...rAuthList.map(([v,l])=>new Option(l,v)))
+  rAuth.value=prevRAuth
+  rAuth.dataset.loaded='1'
+
+  const rmInfo=settingsModelsFor(rAuth.value)
+  const rmDisabled=!rAuth.value
+  const rmItems=[['',rmDisabled?'Automatisch (schnell)':(rmInfo.loading?'Modelle werden geladen …':'Standard / Schnell')],...rmInfo.list.map(m=>[m,m])]
+  if(!rmDisabled&&prevRModel&&!rmItems.some(([v])=>v===prevRModel))rmItems.push([prevRModel,prevRModel])
+  rModel.replaceChildren(...rmItems.map(([v,l])=>new Option(l,v)))
+  rModel.value=rmDisabled?'':prevRModel
+  rModel.disabled=rmDisabled
+  rModel.dataset.loaded='1'
+}
+async function loadNewChatSettings(){
+  const origin=config
+  if($('defaultsSettingsError'))$('defaultsSettingsError').hidden=true
+  if($('defaultsSettingsStatus'))$('defaultsSettingsStatus').textContent=''
+  for(const id of ['defaultChatAuth','defaultChatModel','defaultChatEffort','routerAuth','routerModel']){
+    if($(id)?.dataset)delete $(id).dataset.loaded
+  }
+  loadModels()
+  for(const a of availableAuths){
+    if(a==='google'||a==='gemini-api-key')loadAntigravityModels(a)
+  }
+  try{
+    const data=await request('/settings')
+    if(config!==origin)return
+    if(data?.newChat&&typeof data.newChat==='object')newChatSettings=data.newChat
+    if(typeof data?.managedProjects==='boolean')managedProjects=data.managedProjects
+    renderNewChatSettings()
+  }catch(e){
+    if(config===origin&&$('defaultsSettingsError')){
+      $('defaultsSettingsError').textContent=e.message
+      $('defaultsSettingsError').hidden=false
+    }
+  }
+}
+if($('defaultChatAuth'))$('defaultChatAuth').onchange=()=>{
+  if($('defaultChatModel'))$('defaultChatModel').value=''
+  if($('defaultChatEffort'))$('defaultChatEffort').value=''
+  const v=$('defaultChatAuth').value
+  if(v==='google'||v==='gemini-api-key')loadAntigravityModels(v)
+  renderNewChatSettings()
+}
+if($('defaultChatModel'))$('defaultChatModel').onchange=()=>{
+  if($('defaultChatEffort'))$('defaultChatEffort').value=''
+  renderNewChatSettings()
+}
+if($('routerAuth'))$('routerAuth').onchange=()=>{
+  if($('routerModel'))$('routerModel').value=''
+  const v=$('routerAuth').value
+  if(v==='google'||v==='gemini-api-key')loadAntigravityModels(v)
+  renderNewChatSettings()
+}
+if($('newChatSettingsForm'))$('newChatSettingsForm').onsubmit=async e=>{
+  e.preventDefault()
+  const origin=config
+  $('defaultsSettingsError').hidden=true
+  $('defaultsSettingsStatus').textContent=''
+  $('saveDefaultsBtn').disabled=true
+  try{
+    const payload={
+      newChat:{
+        defaultAuth:$('defaultChatAuth').value||null,
+        defaultModel:$('defaultChatModel').disabled?null:($('defaultChatModel').value||null),
+        defaultEffort:$('defaultChatEffort').disabled?null:($('defaultChatEffort').value||null),
+        routerAuth:$('routerAuth').value||null,
+        routerModel:$('routerModel').disabled?null:($('routerModel').value||null)
+      }
+    }
+    const res=await request('/settings',payload)
+    if(config!==origin)return
+    if(res?.newChat)newChatSettings=res.newChat
+    for(const id of ['defaultChatAuth','defaultChatModel','defaultChatEffort','routerAuth','routerModel']){
+      if($(id)?.dataset)delete $(id).dataset.loaded
+    }
+    renderNewChatSettings()
+    $('defaultsSettingsStatus').textContent='Einstellungen gespeichert.'
+  }catch(err){
+    if(config===origin){
+      $('defaultsSettingsError').textContent=err.message
+      $('defaultsSettingsError').hidden=false
+    }
+  }finally{$('saveDefaultsBtn').disabled=false}
 }
 async function action(method,body={},localImages=[]){
   const p=project()
@@ -4862,6 +5404,7 @@ $('composer').onsubmit=async e=>{
   const attached=typeof currentDraftImages==='function'?[...currentDraftImages()]:[]
   if((prompt||attached.length)&&!$('turnActions').hidden)return $('queue').click()
   if((prompt||attached.length)&&!$('send').disabled){
+    if(composingNewChat)return submitQuickNewChat(prompt,attached)
     const chat=selectedChat(), auth=chat?.auth||project().auth
     if(auth==='google'){
       const key=draftKey()
@@ -5019,6 +5562,11 @@ if(window.Android || window.desktop){
   const controls=[stop,send,steer,queue]
   let active
   mic.hidden=false
+  const voiceNew=$('newVoiceChat')
+  if(voiceNew){
+    voiceNew.hidden=false
+    voiceNew.onclick=()=>{if(typeof openQuickNewChat==='function')openQuickNewChat({voice:true})}
+  }
   if(window.desktop)mic.title='Diktat · Audio wird nach Stopp oder Senden über den Controller an OpenAI übertragen'
   function syncActions(){
     const running=!$('turnActions').hidden

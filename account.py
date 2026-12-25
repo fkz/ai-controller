@@ -352,7 +352,7 @@ def limits():
         return parse_limits(result)
 
 
-def prompt(auth, instruction, timeout_seconds=45):
+def prompt(auth, instruction, timeout_seconds=45, *, model=None):
     """Run a one-shot, tool-free Codex prompt locally on the controller."""
     if auth not in ("chatgpt", "api-key"):
         raise ValueError("Invalid Codex auth")
@@ -392,26 +392,27 @@ def prompt(auth, instruction, timeout_seconds=45):
         env["CODEX_HOME"] = str(codex_home)
         if api_key is not None:
             env["CODEX_API_KEY"] = api_key
+        cmd = [
+            "codex",
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--sandbox",
+            "read-only",
+            "-C",
+            str(work_dir),
+            "-c",
+            'cli_auth_credentials_store="file"',
+            "-c",
+            'model_reasoning_effort="low"',
+        ]
+        if isinstance(model, str) and model.strip():
+            cmd.extend(["-m", model.strip()])
+        cmd.extend(["-o", str(out_file), "-"])
         proc = subprocess.run(
-            [
-                "codex",
-                "exec",
-                "--ephemeral",
-                "--skip-git-repo-check",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--sandbox",
-                "read-only",
-                "-C",
-                str(work_dir),
-                "-c",
-                'cli_auth_credentials_store="file"',
-                "-c",
-                'model_reasoning_effort="low"',
-                "-o",
-                str(out_file),
-                "-",
-            ],
+            cmd,
             input=instruction,
             env=env,
             cwd=work_dir,

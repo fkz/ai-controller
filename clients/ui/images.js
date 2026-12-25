@@ -10,7 +10,7 @@ let incomingShared=[]
 let shareBusy=false
 
 function currentDraftImages(){
-  return current?(draftImages.get(draftKey())||[]):[]
+  return (current||(typeof composingNewChat!=='undefined'&&composingNewChat))?(draftImages.get(draftKey())||[]):[]
 }
 
 function setDraftImages(key,items){

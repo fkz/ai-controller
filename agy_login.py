@@ -415,7 +415,7 @@ def last_prompt_result():
     return getattr(_prompt_meta, "last_result", None)
 
 
-def prompt(auth, instruction, timeout_seconds=45, *, fast=False):
+def prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None):
     """Run a one-shot, tool-free Antigravity prompt locally on the controller."""
     _prompt_meta.last_result = None
     token_mode, token_bytes, api_key = _load_acp_credentials(auth)
@@ -426,13 +426,16 @@ def prompt(auth, instruction, timeout_seconds=45, *, fast=False):
             raise RuntimeError("Antigravity ACP missing sessionId")
         req_id = 4
         config_options = session.get("configOptions") or []
-        if fast:
-            model_opt = next(
-                (o for o in config_options if isinstance(o, dict) and o.get("id") == "model"),
-                {},
-            )
-            current_model = model_opt.get("currentValue")
-            fast_model = next(
+        model_opt = next(
+            (o for o in config_options if isinstance(o, dict) and o.get("id") == "model"),
+            {},
+        )
+        current_model = model_opt.get("currentValue")
+        target_model = None
+        if isinstance(model, str) and model.strip():
+            target_model = model.strip()
+        elif fast:
+            target_model = next(
                 (
                     item.get("value")
                     for item in model_opt.get("options") or []
@@ -445,18 +448,18 @@ def prompt(auth, instruction, timeout_seconds=45, *, fast=False):
                 ),
                 None,
             )
-            if fast_model and fast_model != current_model:
-                try:
-                    changed = _acp_rpc(
-                        proc,
-                        req_id,
-                        "session/set_config_option",
-                        {"sessionId": sid, "configId": "model", "value": fast_model},
-                    )
-                    config_options = changed.get("configOptions") or config_options
-                except RuntimeError:
-                    pass
-                req_id += 1
+        if target_model and target_model != current_model:
+            try:
+                changed = _acp_rpc(
+                    proc,
+                    req_id,
+                    "session/set_config_option",
+                    {"sessionId": sid, "configId": "model", "value": target_model},
+                )
+                config_options = changed.get("configOptions") or config_options
+            except RuntimeError:
+                pass
+            req_id += 1
         model_name, _ = _parse_config_values(config_options, "model")
         for opt in config_options:
             if isinstance(opt, dict) and opt.get("id") in ("thought_level", "reasoning_effort"):

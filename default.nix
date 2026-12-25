@@ -162,6 +162,11 @@ in {
             description = "Additional NixOS module for this worker.";
           };
           name = lib.mkOption { type = str; default = name; };
+          description = lib.mkOption {
+            type = str;
+            default = "";
+            description = "Optional description of this project (used e.g. for automatic chat routing).";
+          };
           newChat = lib.mkOption { type = enum [ "worktree" "empty" ]; default = "worktree"; };
           serverType = lib.mkOption { type = str; default = "cx23"; };
           fallbackServerTypes = lib.mkOption {
