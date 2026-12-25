@@ -82,19 +82,20 @@ test('renderTree places drafts at the very top and newly started chats at the to
   $('showArchived').checked=false
   $('prompt').value=''
   const drafts=new Map(), draftUpdatedAt=new Map(), localCreatedAt=new Map(), actions=new Map(), expanded=new Set(['p1','p2'])
+  const now=Math.floor(Date.now()/1000)
   const projects=[
     {id:'p1',name:'Alpha',status:'running',chats:[
-      {id:'c_old',name:'Alt',agent:'codex',lastSeq:4,lastReplyAt:100,completedAt:100,readThrough:100},
-      {id:'c_unread',name:'Offen',agent:'codex',lastSeq:2,lastReplyAt:200,completedAt:200,readThrough:null},
-      {id:'c_new',name:'Neuer Chat',agent:'codex',lastSeq:0,lastReplyAt:null,createdAt:300},
-      {id:'c_draft',name:'Mit Entwurf',agent:'codex',lastSeq:2,lastReplyAt:50,completedAt:50,readThrough:50}
+      {id:'c_old',name:'Alt',agent:'codex',lastSeq:4,lastReplyAt:now-400,completedAt:now-400,readThrough:now-400},
+      {id:'c_unread',name:'Offen',agent:'codex',lastSeq:2,lastReplyAt:now-300,completedAt:now-300,readThrough:null},
+      {id:'c_new',name:'Neuer Chat',agent:'codex',lastSeq:0,lastReplyAt:null,createdAt:now-200},
+      {id:'c_draft',name:'Mit Entwurf',agent:'codex',lastSeq:2,lastReplyAt:now-450,completedAt:now-450,readThrough:now-450}
     ]},
     {id:'p2',name:'Beta',status:'off',chats:[
-      {id:'b_main',name:'Hauptchat',agent:'antigravity',lastSeq:2,lastReplyAt:500,completedAt:500,readThrough:500}
+      {id:'b_main',name:'Hauptchat',agent:'antigravity',lastSeq:2,lastReplyAt:now-100,completedAt:now-100,readThrough:now-100}
     ]}
   ]
   drafts.set('p1/c_draft','Fertige Nachricht')
-  draftUpdatedAt.set('p1/c_draft',400)
+  draftUpdatedAt.set('p1/c_draft',now-150)
   let current='p2', activeCid='b_main'
   const ctx=vm.createContext({
     $,el:makeEl,projects,actions,drafts,draftUpdatedAt,localCreatedAt,expanded,
@@ -122,7 +123,7 @@ test('renderTree places drafts at the very top and newly started chats at the to
 
   // Typing live into the currently selected chat promotes it (and its project) immediately.
   $('prompt').value='Direkt getippt'
-  draftUpdatedAt.set('p2/b_main',900)
+  draftUpdatedAt.set('p2/b_main',now)
   ctx.renderTree()
   assert.equal($('list').children[0].children[0].children[0].children[2].text,'Beta')
 
@@ -373,7 +374,7 @@ test('overview header houses icon actions and toggles collapsible search panel',
     assert.ok(head.includes('id="'+id+'"'),id+' should be in aside-head')
   }
   const panel=html.slice(html.indexOf('<div id="searchPanel" hidden>'),html.indexOf('<div id="summary"'))
-  assert.ok(panel.includes('id="chatSearch"')&&panel.includes('id="showArchived"'))
+  assert.ok(panel.includes('id="chatSearch"')&&panel.includes('id="showOlder"')&&panel.includes('id="showArchived"'))
 
   let renders=0, focused=null
   const makeNode=id=>{
@@ -425,6 +426,131 @@ test('overview header houses icon actions and toggles collapsible search panel',
   $('toggleSearch').onclick()
   assert.equal($('searchPanel').hidden,true)
   assert.equal($('toggleSearch').classList.contains('filtered'),true)
+
+  // Active showOlder filter also keeps indicator visible even when panel is collapsed
+  $('showArchived').checked=false
+  $('showOlder').checked=true
+  $('showOlder').onchange()
+  assert.equal($('toggleSearch').classList.contains('filtered'),true)
+  $('showOlder').checked=false
+  $('showOlder').onchange()
+  assert.equal($('toggleSearch').classList.contains('filtered'),false)
+})
+
+test('read chats older than 1 day are hidden by default, kept when important or searching, and toggleable',()=>{
+  const makeEl=(tag,text='',cls='')=>{
+    const classes=new Set(cls?cls.split(/\s+/):[])
+    return {
+      tag,text,cls,hidden:false,disabled:false,checked:false,value:'',dataset:{},attrs:{},children:[],
+      classList:{
+        toggle(name,force){if(force)classes.add(name);else classes.delete(name)},
+        contains(name){return classes.has(name)}
+      },
+      append(...items){this.children.push(...items)},
+      replaceChildren(...items){this.children=items},
+      setAttribute(k,v){this.attrs[k]=v}
+    }
+  }
+  const nodes={}
+  const $=id=>nodes[id]??=makeEl('div')
+  const drafts=new Map(), draftUpdatedAt=new Map(), draftImages=new Map(), localCreatedAt=new Map()
+  const actions=new Map(), expanded=new Set(['p1','p2','p3'])
+  const now=Math.floor(Date.now()/1000)
+  const day=86400
+  const projects=[
+    {id:'p1',name:'Alpha',status:'running',createdAt:now-10*day,chats:[
+      {id:'recent_read',name:'Heute gelesen',agent:'codex',lastSeq:2,lastReplyAt:now-3600,completedAt:now-3600,readThrough:now-3600},
+      {id:'old_read_1',name:'Vor 2 Tagen gelesen',agent:'codex',lastSeq:2,lastReplyAt:now-2*day,completedAt:now-2*day,readThrough:now-2*day},
+      {id:'old_read_2',name:'Vor 5 Tagen gelesen',agent:'codex',lastSeq:2,lastReplyAt:now-5*day,completedAt:now-5*day,readThrough:now-5*day},
+      {id:'old_unread',name:'Alt ungelesen',agent:'codex',lastSeq:2,lastReplyAt:now-3*day,completedAt:now-3*day,readThrough:null},
+      {id:'old_later',name:'Alt für später',agent:'codex',lastSeq:2,lastReplyAt:now-4*day,completedAt:now-4*day,readThrough:now-4*day,savedForLater:true},
+      {id:'old_draft',name:'Alt mit Entwurf',agent:'codex',lastSeq:2,lastReplyAt:now-4*day,completedAt:now-4*day,readThrough:now-4*day},
+      {id:'old_active',name:'Alt aktiv',agent:'codex',lastSeq:2,lastReplyAt:now-4*day,completedAt:now-4*day,readThrough:now-4*day,progress:{step:'thinking'}},
+      {id:'old_new',name:'Alt leer',agent:'codex',lastSeq:0,lastReplyAt:null,createdAt:now-4*day},
+      {id:'old_archived',name:'Alt archiviert',agent:'codex',lastSeq:2,lastReplyAt:now-4*day,completedAt:now-4*day,readThrough:now-4*day,archived:true}
+    ]},
+    {id:'p2',name:'Beta',status:'off',createdAt:now-20*day,chats:[
+      {id:'b_old',name:'Beta alt',agent:'antigravity',lastSeq:2,lastReplyAt:now-2*day,completedAt:now-2*day,readThrough:now-2*day}
+    ]},
+    {id:'p3',name:'Gamma',status:'off',createdAt:now-8*day,chats:[
+      {id:'g_older',name:'Gamma älter',agent:'antigravity',lastSeq:2,lastReplyAt:now-6*day,completedAt:now-6*day,readThrough:now-6*day}
+    ]}
+  ]
+  drafts.set('p1/old_draft','Noch nicht gesendet')
+  draftUpdatedAt.set('p1/old_draft',now-50)
+
+  const ctx=vm.createContext({
+    $,el:makeEl,projects,actions,drafts,draftUpdatedAt,draftImages,localCreatedAt,expanded,
+    steps:{sending:'sending',thinking:'Agent denkt nach'},
+    current:null,chatId:()=>'main',select(){},newChat(){},
+    stamp(node,time){node.append(makeEl('time','t:'+time))}
+  })
+  const slice=source.slice(source.indexOf('let byStatus=false'),source.indexOf('const DEFAULT_PLACEHOLDER'))
+  vm.runInContext(slice,ctx)
+
+  // Unit checks on isOldReadChat
+  assert.equal(ctx.isOldReadChat(projects[0],projects[0].chats[0],now),false)
+  assert.equal(ctx.isOldReadChat(projects[0],projects[0].chats[1],now),true)
+  assert.equal(ctx.isOldReadChat(projects[0],projects[0].chats[3],now),false) // unread
+  assert.equal(ctx.isOldReadChat(projects[0],projects[0].chats[4],now),false) // savedForLater
+  assert.equal(ctx.isOldReadChat(projects[0],projects[0].chats[5],now),false) // draft
+  assert.equal(ctx.isOldReadChat(projects[0],projects[0].chats[6],now),false) // active
+  assert.equal(ctx.isOldReadChat(projects[0],projects[0].chats[7],now),false) // empty new chat
+  assert.equal(ctx.isOldReadChat(projects[0],projects[0].chats[8],now),false) // archived handled separately
+  assert.equal(ctx.isOldReadChat(projects[0],{id:'notime',lastSeq:2},now),false) // missing timestamp not hidden
+
+  // Project view: old read chats hidden by default; Beta still sorts ahead of Gamma by true latest activity.
+  ctx.renderTree()
+  const groups=$('list').children
+  assert.deepEqual(groups.map(g=>g.children[0].children[0].children[2].text),['Alpha','Beta','Gamma'])
+
+  const alphaChildren=groups[0].children[1].children
+  const alphaNames=alphaChildren.filter(c=>c.cls!=='older-toggle'&&c.cls!=='add').map(b=>b.children[0].text)
+  assert.deepEqual(alphaNames,['Alt mit Entwurf','Alt leer','Alt ungelesen','Alt aktiv','Alt für später','Heute gelesen'])
+  const alphaToggle=alphaChildren.find(c=>c.cls==='older-toggle')
+  assert.equal(alphaToggle.text,'2 ältere Chats anzeigen')
+
+  const betaChildren=groups[1].children[1].children
+  assert.equal(betaChildren.length,2) // toggle + add
+  assert.equal(betaChildren[0].text,'1 älteren Chat anzeigen')
+  assert.equal(betaChildren[1].cls,'add')
+
+  // Clicking the inline toggle checks #showOlder, lights up search indicator, and reveals older (non-archived) chats.
+  alphaToggle.onclick()
+  assert.equal($('showOlder').checked,true)
+  assert.equal($('toggleSearch').classList.contains('filtered'),true)
+  const alphaShown=$('list').children[0].children[1].children
+  const alphaShownNames=alphaShown.filter(c=>c.cls!=='older-toggle'&&c.cls!=='add').map(b=>b.children[0].text)
+  assert.ok(alphaShownNames.includes('Vor 2 Tagen gelesen')&&alphaShownNames.includes('Vor 5 Tagen gelesen'))
+  assert.ok(!alphaShownNames.includes('Alt archiviert'))
+  const hideToggle=alphaShown.find(c=>c.cls==='older-toggle')
+  assert.equal(hideToggle.text,'Ältere Chats ausblenden')
+
+  // Clicking "Ältere Chats ausblenden" hides them again.
+  hideToggle.onclick()
+  assert.equal($('showOlder').checked,false)
+  assert.equal($('toggleSearch').classList.contains('filtered'),false)
+
+  // Searching finds older non-archived chats even when showOlder is unchecked, while still hiding archived chats.
+  const searchOlder=ctx.visibleProjects(projects,'vor 2 tagen',false,null,false,now)
+  assert.equal(searchOlder.length,1)
+  assert.deepEqual(searchOlder[0].chats.map(c=>c.id),['old_read_1'])
+  const searchArchived=ctx.visibleProjects(projects,'alt archiviert',false,null,false,now)
+  assert.equal(searchArchived.length,0)
+
+  // Status view: hides older read chats from Weitere, shows summary hint and inline toggle button.
+  vm.runInContext('byStatus=true;renderTree()',ctx)
+  const weitereJump=$('summary').children.find(b=>b.text.endsWith('Weitere'))
+  assert.equal(weitereJump.text,'1 · Weitere')
+  assert.ok(weitereJump.title.includes('4 ältere ausgeblendet'))
+  const weitereSection=$('list').children[$('list').children.length-1]
+  const statusToggle=weitereSection.children.find(c=>c.cls==='older-toggle')
+  assert.equal(statusToggle.text,'4 ältere Chats anzeigen')
+  statusToggle.onclick()
+  const weitereJumpOpen=$('summary').children.find(b=>b.text.endsWith('Weitere'))
+  assert.equal(weitereJumpOpen.text,'5 · Weitere')
+  const statusHide=$('list').children[$('list').children.length-1].children.find(c=>c.cls==='older-toggle')
+  assert.equal(statusHide.text,'Ältere Chats ausblenden')
 })
 
 test('regenerate title icon sits next to editChat, calls /title and updates chat name',async()=>{

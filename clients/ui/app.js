@@ -682,7 +682,7 @@ function renderQuestion(p){
 let byStatus=false
 function syncSearchButton(){
   const btn=$('toggleSearch')
-  const filtered=!!$('chatSearch').value.trim()||$('showArchived').checked
+  const filtered=!!$('chatSearch').value.trim()||$('showArchived').checked||Boolean($('showOlder')?.checked)
   btn.classList?.toggle('filtered',filtered)
 }
 function setSearchOpen(open){
@@ -713,6 +713,7 @@ $('chatSearch').onkeydown=e=>{
     $('toggleSearch').focus?.()
   }
 }
+if($('showOlder'))$('showOlder').onchange=()=>{syncSearchButton();renderTree()}
 $('showArchived').onchange=()=>{syncSearchButton();renderTree()}
 $('archiveChat').onclick=async()=>{
   const chat=selectedChat(), id=current, origin=config
@@ -795,10 +796,11 @@ function compareChats(a,b){
 }
 function chatActivityAt(c,pid){
   const local=pid&&c?.id&&typeof localCreatedAt!=='undefined'?(localCreatedAt.get(pid+'/'+c.id)||0):0
-  return Math.max(c?.lastReplyAt??0,c?.createdAt??0,local)
+  return Math.max(c?.lastReplyAt||0,c?.completedAt||0,c?.createdAt||0,local)
 }
 function latestReply(project){
-  return (project.chats||[]).reduce((latest,c)=>Math.max(latest,chatActivityAt(c,project?.id)),project?.createdAt||0)
+  const visible=(project.chats||[]).reduce((latest,c)=>Math.max(latest,chatActivityAt(c,project?.id)),0)
+  return Math.max(visible,project?._latestActivity||0,project?.createdAt||0)
 }
 function projectDraftAt(project){
   let best=0
@@ -808,6 +810,13 @@ function projectDraftAt(project){
     best=Math.max(best,(typeof draftUpdatedAt!=='undefined'?draftUpdatedAt.get(key):0)||1)
   }
   return best
+}
+const OLD_CHAT_AGE=86400
+function isOldReadChat(p,c,now=Date.now()/1000){
+  if(!c||c.archived)return false
+  if(chatRow(p,c).rank!==5)return false
+  const activity=chatActivityAt(c,p?.id)
+  return activity>0&&now-activity>OLD_CHAT_AGE
 }
 function chatButton({p,c,rank,label,attention,draft},match,query){
   const selected=p.id===current&&c.id===chatId()
@@ -840,14 +849,25 @@ function chatButton({p,c,rank,label,attention,draft},match,query){
   button.onclick=()=>select(p.id,c.id)
   return button
 }
-function visibleProjects(projects,query,showArchived,messageMatches){
+function visibleProjects(projects,query,showArchived,messageMatches,showOlder=false,now=Date.now()/1000){
+  const checkOld=typeof isOldReadChat==='function'
+  const activityOf=typeof chatActivityAt==='function'?chatActivityAt:()=>0
   return projects.map(p=>{
-    const chats=(p.chats||[{id:'main',name:'Hauptchat'}]).filter(c=>
-      (showArchived||!c.archived)&&(
-        (p.name+' '+c.name).toLowerCase().includes(query)
+    const allChats=p.chats||[{id:'main',name:'Hauptchat'}]
+    let hiddenOlder=0, olderCount=0, latestActivity=0
+    const chats=allChats.filter(c=>{
+      if(!c.archived)latestActivity=Math.max(latestActivity,activityOf(c,p?.id))
+      if(!showArchived&&c.archived)return false
+      const matchesQuery=(p.name+' '+c.name).toLowerCase().includes(query)
         ||Boolean(query&&messageMatches?.has(p.id+'/'+c.id))
-      ))
-    return {...p,chats}
+      if(!matchesQuery)return false
+      if(!query&&checkOld&&isOldReadChat(p,c,now)){
+        olderCount++
+        if(!showOlder){hiddenOlder++;return false}
+      }
+      return true
+    })
+    return {...p,chats,hiddenOlder,olderCount,_latestActivity:latestActivity}
   }).filter(p=>!query||p.chats.length)
 }
 let searchState={query:'',matches:new Map(),loading:false,timer:null,seq:0}
@@ -901,18 +921,40 @@ function scheduleMessageSearch(immediate=false){
   if(immediate)run()
   else searchState.timer=setTimeout(run,200)
 }
+function setShowOlder(show){
+  const box=$('showOlder')
+  if(box)box.checked=show
+  syncSearchButton()
+  renderTree()
+}
+function olderToggleButton(hiddenOlder,olderCount,showOlder){
+  if(!showOlder&&hiddenOlder>0){
+    const label=hiddenOlder===1?'1 älteren Chat anzeigen':hiddenOlder+' ältere Chats anzeigen'
+    const btn=el('button',label,'older-toggle')
+    btn.type='button'
+    btn.onclick=()=>setShowOlder(true)
+    return btn
+  }
+  if(showOlder&&olderCount>0){
+    const btn=el('button','Ältere Chats ausblenden','older-toggle')
+    btn.type='button'
+    btn.onclick=()=>setShowOlder(false)
+    return btn
+  }
+  return null
+}
 function renderTree(){
   const list=$('list'), summary=$('summary')
-  const query=$('chatSearch').value.trim().toLowerCase(), showArchived=$('showArchived').checked
+  const query=$('chatSearch').value.trim().toLowerCase(), showArchived=$('showArchived').checked, showOlder=Boolean($('showOlder')?.checked)
   const activeMatches=query&&searchState.query===query?searchState.matches:null
   const searching=Boolean(query&&searchState.query===query&&searchState.loading)
-  const ordered=visibleProjects(projects,query,showArchived,activeMatches)
+  const ordered=visibleProjects(projects,query,showArchived,activeMatches,showOlder)
   if(!byStatus)ordered.sort((a,b)=>projectDraftAt(b)-projectDraftAt(a)||latestReply(b)-latestReply(a))
   const groups=ordered.map(p=>p.chats
     .map(c=>chatRow(p,c)).sort(compareChats))
   const matchFor=(p,c)=>activeMatches?.get(p.id+'/'+c.id)||null
-  const signature=JSON.stringify([byStatus,query,showArchived,searching,current,chatId(),[...expanded],[...actions.keys()],
-    ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,rank,label,draft,attention,active})=>{
+  const signature=JSON.stringify([byStatus,query,showArchived,showOlder,searching,current,chatId(),[...expanded],[...actions.keys()],
+    ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,p.hiddenOlder||0,p.olderCount||0,groups[i].map(({c,rank,label,draft,attention,active})=>{
       const m=matchFor(p,c)
       return [c.id,c.name,c.agent,c.lastReplyAt,rank,label,draft,attention,active,m?.count||0,m?.snippet||'']
     })])])
@@ -929,6 +971,8 @@ function renderTree(){
   const renderChatButton=row=>chatButton(row,matchFor(row.p,row.c),query)
   if(byStatus){
     const rows=groups.flat().sort(compareChats)
+    const totalHiddenOlder=ordered.reduce((sum,p)=>sum+(p.hiddenOlder||0),0)
+    const totalOlder=ordered.reduce((sum,p)=>sum+(p.olderCount||0),0)
     const specs=[
       {rank:0,title:'Entwürfe',optional:true,cls:'draft'},
       {rank:1,title:'Neu',optional:true},
@@ -947,12 +991,20 @@ function renderTree(){
       const heading=matches.length+' · '+title
       const jump=el('button',heading,cls||'')
       const section=el('div','','children')
-      const detail=Array.from(counts,([p,n])=>n+' × '+p.name).join(' · ')
+      const parts=Array.from(counts,([p,n])=>n+' × '+p.name)
+      if(rank===5&&!query&&!showOlder&&totalHiddenOlder>0){
+        parts.push(totalHiddenOlder===1?'1 älterer ausgeblendet':totalHiddenOlder+' ältere ausgeblendet')
+      }
+      const detail=parts.join(' · ')
       if(detail)jump.append(el('span',detail))
       jump.title=detail
       jump.onclick=()=>section.scrollIntoView({block:'start'})
       summary.append(jump)
       section.append(el('h3',heading),...matches.map(renderChatButton))
+      if(rank===5&&!query){
+        const toggle=olderToggleButton(totalHiddenOlder,totalOlder,showOlder)
+        if(toggle)section.append(toggle)
+      }
       sections.push(section)
     }
     list.replaceChildren(...sections)
@@ -988,6 +1040,10 @@ function renderTree(){
     if(!open)return group
     const children=el('div','','children')
     children.append(...rows.map(renderChatButton))
+    if(!query){
+      const toggle=olderToggleButton(item.hiddenOlder||0,item.olderCount||0,showOlder)
+      if(toggle)children.append(toggle)
+    }
     const add=el('button','＋ Neuer Chat','add')
     add.disabled=plus.disabled
     add.onclick=plus.onclick
@@ -4356,6 +4412,7 @@ async function connect(credentials){
     forkingKey=''
     if(typeof resetMessageSearch==='function')resetMessageSearch()
     $('chatSearch').value=''
+    if($('showOlder'))$('showOlder').checked=false
     $('showArchived').checked=false
     if(typeof setSearchOpen==='function')setSearchOpen(false)
     selectedChats.clear()

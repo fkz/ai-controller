@@ -123,6 +123,8 @@ nav .children{margin:0 0 12px 10px;padding-left:9px;border-left:1px solid var(--
 nav .children button{padding:8px 10px;display:block;font-size:14px}
 nav .children span,nav .children time{display:block}
 nav .children time,nav .add{color:var(--accent)}
+nav .children .older-toggle{color:var(--mute);font-size:13px;font-weight:500}
+nav .children .older-toggle:hover{color:var(--accent)}
 nav .children time{margin-top:3px;font-weight:400}
 nav .children .waiting{color:#9a5b00}
 @media(max-width:600px){.options #effort{max-width:100%}}
@@ -273,8 +275,8 @@ article .worker-file{font: .92em/1.5 monospace;background:#eef1f4;border-radius:
   body:not(.overview) .aside-actions button{flex:1}
 }
 #chatSearch{width:100%;margin:0;min-width:0;font-size:14px}
-#archiveFilter,.toggle{display:flex;align-items:center;gap:6px;margin:0;font-size:14px;cursor:pointer}
-#showArchived,.toggle input{margin:0;width:auto}
+#olderFilter,#archiveFilter,.toggle{display:flex;align-items:center;gap:6px;margin:0;font-size:14px;cursor:pointer}
+#showOlder,#showArchived,.toggle input{margin:0;width:auto}
 #pushStatus,#desktopNotifyStatus{font-weight:600;color:var(--accent);margin-bottom:8px}
 #pushProblem{color:#b91c1c}
 .notify-actions{display:flex;flex-wrap:wrap;gap:8px}
