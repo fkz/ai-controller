@@ -134,6 +134,42 @@ test('historyNodes renders script run and denial audit events cleanly',()=>{
   assert.equal(nodes[4].text,'Ausgelöst durch Skript „manual-check“')
 })
 
+test('historyNodes renders collapsible output for scriptRun events and preserves open state',()=>{
+  const el=(tag,text,cls='')=>({tag,text,cls,dataset:{},children:[],append(...xs){this.children.push(...xs)}})
+  const ctx=vm.createContext({el,renderMessage(){},setInterval(){},document:{querySelectorAll:()=>[]}})
+  vm.runInContext(part('function messageTime','function show(data'),ctx)
+  const rows=[
+    {seq:10,time:200,event:{scriptRun:{name:'nextcloud-status',target:'controller',args:[],exitCode:0,timedOut:false,durationMs:4500,stdout:'status: ok\n',stderr:'',truncated:false}}},
+    {seq:11,time:201,event:{scriptRun:{name:'deploy-prod',target:'worker',args:['prod','--dry-run'],exitCode:1,timedOut:false,durationMs:1250,stdout:'step 1',stderr:'boom',truncated:true}}},
+    {seq:12,time:202,event:{scriptRun:{name:'silent-check',target:'controller',args:[],exitCode:0,timedOut:false,durationMs:120,stdout:'',stderr:'',truncated:false}}},
+  ]
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[{dataset:{key:'script-run-10'}}]})
+  assert.equal(nodes.length,3)
+
+  const okBox=nodes[0].children[0]
+  assert.equal(okBox.tag,'details')
+  assert.equal(okBox.dataset.key,'script-run-10')
+  assert.equal(okBox.open,true)
+  assert.equal(okBox.children[0].text,'Skript „nextcloud-status“ (Controller) · Exit 0 · 4,5 s')
+  assert.equal(okBox.children[1].tag,'pre')
+  assert.equal(okBox.children[1].text,'status: ok\n')
+
+  const errBox=nodes[1].children[0]
+  assert.equal(errBox.tag,'details')
+  assert.equal(errBox.dataset.key,'script-run-11')
+  assert.equal(errBox.open,false)
+  assert.equal(errBox.children[0].text,'Skript „deploy-prod“ (Worker-VM) · Exit 1 · 1,3 s · gekürzt')
+  assert.equal(errBox.children[1].cls,'script-run-args')
+  assert.equal(errBox.children[1].text,'Args: prod --dry-run')
+  assert.equal(errBox.children[2].tag,'pre')
+  assert.equal(errBox.children[2].text,'step 1\n[stderr]\nboom')
+
+  const emptyBox=nodes[2].children[0]
+  assert.equal(emptyBox.tag,'details')
+  assert.equal(emptyBox.children[0].text,'Skript „silent-check“ (Controller) · Exit 0 · 0,1 s')
+  assert.equal(emptyBox.children[1].text,'Keine Ausgabe')
+})
+
 test('scriptSecretEnvName and parseScriptArgs format env vars and split quoted args',()=>{
   const ctx=vm.createContext({})
   vm.runInContext(part('function scriptSecretEnvName','function renderScriptCodePreview'),ctx)

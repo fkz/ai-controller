@@ -1151,6 +1151,56 @@ def event(p, body, chat_id="main"):
         )
 
 
+def _enrich_legacy_script_runs(pid, events):
+    """Attach redacted stdout/stderr from script_runs to older scriptRun events without embedded output."""
+    missing = []
+    for item in events:
+        e = item.get("event")
+        if not isinstance(e, dict):
+            continue
+        sr = e.get("scriptRun")
+        if isinstance(sr, dict) and "stdout" not in sr and "stderr" not in sr:
+            missing.append((item, sr))
+    if not missing:
+        return
+    with db_lock:
+        for item, sr in missing:
+            cid = item.get("chatId") or "main"
+            ts = item.get("time")
+            name = sr.get("name") or ""
+            if not name or ts is None:
+                continue
+            row = db.execute(
+                """
+                SELECT id, stdout, stderr, truncated
+                FROM script_runs
+                WHERE project=? AND COALESCE(chat, 'main')=? AND script=? AND source='agent'
+                  AND finished_at IS NOT NULL AND ABS(finished_at - ?) <= 5.0
+                  AND COALESCE(duration_ms, -1) = COALESCE(?, -1)
+                  AND (exit_code IS ?)
+                  AND timed_out = ?
+                ORDER BY ABS(finished_at - ?) ASC, id DESC
+                LIMIT 1
+                """,
+                (
+                    pid,
+                    cid,
+                    name,
+                    ts,
+                    sr.get("durationMs"),
+                    sr.get("exitCode"),
+                    1 if sr.get("timedOut") else 0,
+                    ts,
+                ),
+            ).fetchone()
+            if row:
+                run_id, stdout, stderr, truncated = row
+                sr["runId"] = run_id
+                sr["stdout"] = stdout or ""
+                sr["stderr"] = stderr or ""
+                sr["truncated"] = bool(truncated)
+
+
 def history(p, chat_id=None, after=None):
     with db_lock:
         if after is None:
@@ -1163,10 +1213,12 @@ def history(p, chat_id=None, after=None):
                 "SELECT seq,ts,body,chat FROM events WHERE project=? AND (? IS NULL OR chat=?) AND seq>? ORDER BY seq",
                 (p["id"], chat_id, chat_id, after),
             )
-        return [
+        events = [
             dict(seq=i, time=t, event=json.loads(b), chatId=cid)
             for i, t, b, cid in rows
         ]
+    _enrich_legacy_script_runs(p["id"], events)
+    return events
 
 
 IGNORED_SESSION_UPDATES = (
@@ -1261,6 +1313,7 @@ def compact_history(p, chat_id, after=None):
                 events[-1]["seq"] = seq
                 continue
         events.append(dict(seq=seq, time=ts, event=e, chatId=cid))
+    _enrich_legacy_script_runs(p["id"], events)
     return dict(events=events, lastSeq=max_seq)
 
 
@@ -3091,6 +3144,7 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
             p,
             {
                 "scriptRun": {
+                    "runId": res.get("runId"),
                     "name": name,
                     "target": res["target"],
                     "args": clean_args,
@@ -3098,6 +3152,9 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
                     "timedOut": res["timedOut"],
                     "durationMs": res["durationMs"],
                     "approved": "auto" if auto_approve else "user",
+                    "stdout": res.get("stdout", ""),
+                    "stderr": res.get("stderr", ""),
+                    "truncated": bool(res.get("truncated")),
                 }
             },
             cid,

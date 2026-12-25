@@ -1719,8 +1719,38 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
                 )
                 self.assertEqual(len(run_events), 2)
                 self.assertEqual(run_events[0]["approved"], "user")
+                self.assertEqual(run_events[0]["stdout"], "deployed:prod token:[REDACTED]\n")
+                self.assertEqual(run_events[0]["stderr"], "")
+                self.assertFalse(run_events[0]["truncated"])
+                self.assertIsInstance(run_events[0]["runId"], int)
                 self.assertEqual(run_events[1]["approved"], "auto")
                 self.assertEqual(run_events[1]["args"], ["prod-2"])
+                self.assertEqual(run_events[1]["stdout"], "deployed:prod-2 token:[REDACTED]\n")
+
+                # Legacy scriptRun events without embedded stdout/stderr are enriched from script_runs
+                with api.db_lock, api.db:
+                    row = api.db.execute(
+                        "SELECT seq, body FROM events WHERE project=? AND json_extract(body, '$.scriptRun.name')='deploy-site' ORDER BY seq LIMIT 1",
+                        (pid,),
+                    ).fetchone()
+                    legacy_body = json.loads(row[1])
+                    for k in ("stdout", "stderr", "truncated", "runId"):
+                        legacy_body["scriptRun"].pop(k, None)
+                    api.db.execute(
+                        "UPDATE events SET body=? WHERE seq=?",
+                        (json.dumps(legacy_body), row[0]),
+                    )
+                compact = self.call(f"/{pid}/history?compact=1")
+                compact_runs = [
+                    r["event"]["scriptRun"]
+                    for r in compact["events"]
+                    if "scriptRun" in r["event"]
+                ]
+                self.assertEqual(len(compact_runs), 2)
+                self.assertEqual(compact_runs[0]["stdout"], "deployed:prod token:[REDACTED]\n")
+                self.assertEqual(compact_runs[0]["stderr"], "")
+                self.assertFalse(compact_runs[0]["truncated"])
+                self.assertIsInstance(compact_runs[0]["runId"], int)
 
 
 if __name__ == "__main__":

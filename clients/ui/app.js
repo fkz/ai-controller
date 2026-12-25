@@ -1679,7 +1679,23 @@ function historyNodes(data,feed,opts=null){
       const where=r.target==='worker'?'Worker-VM':'Controller'
       const outcome=r.timedOut?'Zeitüberschreitung':r.exitCode===0?'Exit 0':'Exit '+r.exitCode
       const label='Skript „'+(r.name||'')+'“ ('+where+') · '+outcome+(sec?' · '+sec:'')
-      pushCall(el('div',label,'tool'),seq,'tool')
+      const hasOutput=typeof r.stdout==='string'||typeof r.stderr==='string'
+      if(hasOutput){
+        const row=el('div','','tool')
+        const summary=label+(r.truncated?' · gekürzt':'')
+        const box=fold('script-run-'+seq,summary,'')
+        if(Array.isArray(r.args)&&r.args.length){
+          box.append(el('div','Args: '+r.args.join(' '),'script-run-args'))
+        }
+        const parts=[]
+        if(r.stdout)parts.push(r.stdout)
+        if(r.stderr)parts.push('[stderr]\n'+r.stderr)
+        box.append(el('pre',parts.join('\n')||'Keine Ausgabe'))
+        row.append(box)
+        pushCall(row,seq,'tool')
+      }else{
+        pushCall(el('div',label,'tool'),seq,'tool')
+      }
     }else if(e.cronTrigger){
       flush()
       const t=e.cronTrigger

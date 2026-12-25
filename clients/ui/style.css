@@ -209,6 +209,7 @@ article.agent time{white-space:nowrap}article time{display:block;color:var(--mut
 .tool summary,.steps summary{cursor:pointer;padding:4px 0}
 .tool summary:hover,.steps summary:hover{color:var(--accent)}
 .tool pre{white-space:pre-wrap;max-height:45vh;overflow:auto;background:#eef1f4;padding:12px;border-radius:6px;margin:4px 0}
+.tool .script-run-args{font-size:12px;color:var(--mute);margin:2px 0 4px}
 nav .children .meta{margin-top:3px;font-size:12px;font-weight:400;color:var(--mute)}
 nav .children .meta time{display:inline;margin-top:0;color:inherit}
 nav .children time[data-seconds]{color:var(--mute)}
