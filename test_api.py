@@ -2484,6 +2484,107 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(prompts[1][0]["type"], "image")
         self.assertEqual(prompts[1][0]["mimeType"], "image/png")
 
+    def test_queue_edit_delete_and_steer(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        pid = self.json_call("", {"name": "q-manage"}, 201)["id"]
+        _, raw = self.raw_call(f"/{pid}/images", self.PNG, {"Content-Type": "image/png"}, 201)
+        img_id = json.loads(raw)["id"]
+
+        prompt_seen = threading.Event()
+        cancel_seen = threading.Event()
+
+        class FakeProc:
+            def __init__(self):
+                self.lines = []
+                self.stdin = self
+                self._r = iter(self._gen())
+
+            def write(self, data):
+                self.lines.append(data)
+                msg = json.loads(data)
+                if msg.get("method") == "session/prompt" and msg.get("id") == 3:
+                    prompt_seen.set()
+                elif msg.get("method") == "session/cancel":
+                    cancel_seen.set()
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+            def wait(self, timeout=None):
+                pass
+
+            def kill(self):
+                pass
+
+            def _gen(self):
+                yield json.dumps({"id": 1, "result": {"protocolVersion": 1}}) + "\n"
+                yield json.dumps({"id": 2, "result": {"sessionId": "s"}}) + "\n"
+                cancel_seen.wait(5)
+                yield json.dumps({"id": 3, "result": {"stopReason": "cancelled"}}) + "\n"
+                yield json.dumps({"id": 10, "result": {"stopReason": "end_turn"}}) + "\n"
+                yield json.dumps({"id": 11, "result": {"stopReason": "end_turn"}}) + "\n"
+
+            @property
+            def stdout(self):
+                return self
+
+            def __iter__(self):
+                return self._r
+
+        proc = FakeProc()
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(worker, "connect", return_value=proc):
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(self.json_call, f"/{pid}/chat", {"prompt": "initial"})
+                self.assertTrue(prompt_seen.wait(5))
+
+                q1 = self.json_call(f"/{pid}/queue", {"prompt": "first"})
+                q2 = self.json_call(f"/{pid}/queue", {"prompt": "second", "images": [img_id]})
+                q3 = self.json_call(f"/{pid}/queue", {"prompt": "third"})
+                self.assertTrue(q1["id"] and q2["id"] and q3["id"])
+
+                proj = self.json_call("")[0]
+                self.assertEqual(proj["progress"]["queued"], ["first", "second [1 Bild]", "third"])
+                self.assertEqual([it["id"] for it in proj["progress"]["queuedItems"]], [q1["id"], q2["id"], q3["id"]])
+                self.assertNotIn("_queued_items", proj["progress"])
+
+                # Validation checks
+                self.json_call(f"/{pid}/queue", {"action": "unknown", "id": q1["id"]}, 400)
+                self.json_call(f"/{pid}/queue", {"action": "delete"}, 400)
+                self.json_call(f"/{pid}/queue", {"action": "edit", "id": q1["id"], "prompt": "   "}, 400)
+                self.json_call(f"/{pid}/queue", {"action": "delete", "id": "missing"}, 409)
+
+                # Edit text-only item and image-backed item (preserving image)
+                edited1 = self.json_call(f"/{pid}/queue", {"action": "edit", "id": q1["id"], "prompt": "first edited"})
+                self.assertEqual(edited1["queued"], ["first edited", "second [1 Bild]", "third"])
+                edited2 = self.json_call(f"/{pid}/queue", {"action": "edit", "id": q2["id"], "prompt": "second edited"})
+                self.assertEqual(edited2["queued"], ["first edited", "second edited [1 Bild]", "third"])
+                self.assertEqual(len(edited2["queuedItems"][1]["images"]), 1)
+
+                # Delete third item
+                deleted = self.json_call(f"/{pid}/queue", {"action": "delete", "id": q3["id"]})
+                self.assertEqual(deleted["queued"], ["first edited", "second edited [1 Bild]"])
+                self.json_call(f"/{pid}/queue", {"action": "delete", "id": q3["id"]}, 409)
+
+                # Steer second item immediately (with its attached image), leaving first edited queued after it
+                steered = self.json_call(f"/{pid}/queue", {"action": "steer", "id": q2["id"]})
+                self.assertEqual(steered["queued"], ["first edited"])
+                self.assertTrue(cancel_seen.wait(5))
+                fut.result(timeout=5)
+
+        calls = [json.loads(line) for line in proc.lines]
+        self.assertIn("session/cancel", [c.get("method") for c in calls])
+        prompts = [c["params"]["prompt"] for c in calls if c.get("method") == "session/prompt"]
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(prompts[0][0]["text"], "initial")
+        self.assertEqual(prompts[1][0]["text"], "second edited")
+        self.assertEqual(prompts[1][1]["type"], "image")
+        self.assertEqual(prompts[2][0]["text"], "first edited")
+
 
 class SuggestionTests(unittest.TestCase):
     def setUp(self):

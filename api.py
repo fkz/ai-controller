@@ -1075,6 +1075,31 @@ def queue_label(text, images):
     return f"{text} [{tag}]" if text else f"[{tag}]"
 
 
+def _public_queued_item(item):
+    return {
+        "id": item["id"],
+        "text": item["text"],
+        "label": queue_label(item["text"], item["images"]),
+        "images": [dict(img) for img in item["images"]],
+    }
+
+
+def _set_queued_items(state, items):
+    state["_queued_items"] = items
+    state["queued"] = [queue_label(item["text"], item["images"]) for item in items]
+    state["queuedItems"] = [_public_queued_item(item) for item in items]
+
+
+def _enqueue_item(state, text, turn_images):
+    item = {
+        "id": uuid.uuid4().hex[:12],
+        "text": text,
+        "images": list(turn_images),
+    }
+    _set_queued_items(state, state.get("_queued_items", []) + [item])
+    return item
+
+
 class AgentError(Exception):
     """Only locally generated diagnostics, never raw agent messages."""
 
@@ -1894,8 +1919,7 @@ def _trigger_chat_from_script(
         with admission:
             state = active.get((pid, cid), {})
             if state.get("controllable") and state.get("interrupt") != "stop":
-                state["queued"] = state["queued"] + [queue_label(prompt, [])]
-                state["_queued_items"] = state["_queued_items"] + [(prompt, [])]
+                _enqueue_item(state, prompt, [])
                 queued_directly = True
 
     def _run_turn():
@@ -4261,7 +4285,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         turn_purpose = "user"
         last_prompt = prompt or "[Bild]"
         stopped = False
-        state.update(controllable=True, queued=[], steering=[], _queued_items=[], _steering_items=[])
+        state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
         while True:
             phase(p, "working")
             turn_answer.clear()
@@ -4325,8 +4349,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     user_message = False
                     turn_purpose = "followup"
                 elif state["_queued_items"]:
-                    (text, turn_images), *state["_queued_items"] = state["_queued_items"]
-                    state["queued"] = state["queued"][1:]
+                    item, *rest = state["_queued_items"]
+                    text, turn_images = item["text"], item["images"]
+                    _set_queued_items(state, rest)
                     turn_purpose = "queue"
                 else:
                     state["controllable"] = False
@@ -5072,6 +5097,61 @@ class Handler(BaseHTTPRequestHandler):
                     with title_regen_lock:
                         title_regen_active.discard(key)
             if action in ("steer", "queue", "interrupt"):
+                sub = body.get("action") if action == "queue" else None
+                if sub in ("delete", "edit", "steer"):
+                    item_id = body.get("id")
+                    if not isinstance(item_id, str) or not item_id:
+                        return self.reply(400, {"error": "Missing queue item id"})
+                    new_text = ""
+                    has_images_field = False
+                    new_images = []
+                    if sub == "edit":
+                        new_text = body.get("prompt", "")
+                        if not isinstance(new_text, str):
+                            return self.reply(400, {"error": "Missing prompt"})
+                        has_images_field = "images" in body
+                        if has_images_field:
+                            try:
+                                new_images = load_images(pid, body.get("images"))
+                            except ValueError:
+                                return self.reply(400, {"error": "Ungültiges Bild"})
+                    with admission:
+                        state = active.get((pid, cid), {})
+                        if not state.get("controllable") or state.get("interrupt") == "stop":
+                            raise Conflict("Kein laufender Auftrag")
+                        items = list(state.get("_queued_items", []))
+                        idx = next((i for i, it in enumerate(items) if it["id"] == item_id), None)
+                        if idx is None:
+                            raise Conflict("Nachricht wurde bereits gesendet oder entfernt")
+                        if sub == "delete":
+                            items.pop(idx)
+                            _set_queued_items(state, items)
+                        elif sub == "edit":
+                            target_images = new_images if has_images_field else items[idx]["images"]
+                            if not new_text.strip() and not target_images:
+                                return self.reply(400, {"error": "Missing prompt"})
+                            items[idx] = {
+                                "id": item_id,
+                                "text": new_text,
+                                "images": list(target_images),
+                            }
+                            _set_queued_items(state, items)
+                        else:
+                            item = items.pop(idx)
+                            _set_queued_items(state, items)
+                            state.update(
+                                interrupt="steer",
+                                steering=state["steering"] + [queue_label(item["text"], item["images"])],
+                                _steering_items=state["_steering_items"] + [(item["text"], item["images"])],
+                            )
+                        resp = {
+                            "ok": True,
+                            "queued": list(state["queued"]),
+                            "queuedItems": list(state["queuedItems"]),
+                        }
+                    return self.reply(200, resp)
+                if sub is not None and sub != "add":
+                    return self.reply(400, {"error": "Unknown queue action"})
                 text = body.get("prompt", "")
                 if not isinstance(text, str):
                     return self.reply(400, {"error": "Missing prompt"})
@@ -5086,17 +5166,24 @@ class Handler(BaseHTTPRequestHandler):
                     if not state.get("controllable") or state.get("interrupt") == "stop":
                         raise Conflict("Kein laufender Auftrag")
                     if action == "interrupt":
-                        state.update(interrupt="stop", queued=[], steering=[], _queued_items=[], _steering_items=[])
+                        state.update(interrupt="stop", queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
+                        resp = {"ok": True}
                     elif action == "steer":
                         state.update(
                             interrupt="steer",
                             steering=state["steering"] + [queue_label(text, turn_images)],
                             _steering_items=state["_steering_items"] + [(text, turn_images)],
                         )
+                        resp = {"ok": True}
                     else:
-                        state["queued"] = state["queued"] + [queue_label(text, turn_images)]
-                        state["_queued_items"] = state["_queued_items"] + [(text, turn_images)]
-                return self.reply(200, {"ok": True})
+                        item = _enqueue_item(state, text, turn_images)
+                        resp = {
+                            "ok": True,
+                            "id": item["id"],
+                            "queued": list(state["queued"]),
+                            "queuedItems": list(state["queuedItems"]),
+                        }
+                return self.reply(200, resp)
             notify_completed = False
             with operation(pid, action, cid):
                 p = projects()[pid]

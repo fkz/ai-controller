@@ -1042,7 +1042,7 @@ function render(){
   const busy=!!(progress||task||(p.exclusive??p.busy))
   $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
   $('turnActions').hidden=!progress?.controllable||progress.interrupt==='stop'
-  $('waiting').textContent=(progress?.queued||[]).map((text,i)=>(i+1)+'. '+text).join('\n')
+  renderWaiting(progress)
   $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   updateTurnActions()
   window.updateSpeechActions?.()
@@ -1072,6 +1072,190 @@ function render(){
   if(inChat&&chat){
     const emptyNode=$('feed').querySelector?.('.empty[data-empty-chat]')
     if(emptyNode)updateEmptyAuthPicker(emptyNode,p,chat,busy)
+  }
+}
+let editingQueued=null
+const busyQueued=new Set()
+function queueIcon(kind){
+  if(typeof document==='undefined'||!document.createElementNS)return null
+  const ns='http://www.w3.org/2000/svg'
+  const svg=document.createElementNS(ns,'svg')
+  svg.setAttribute('aria-hidden','true')
+  svg.setAttribute('viewBox','0 0 24 24')
+  const p=document.createElementNS(ns,'path')
+  p.setAttribute('d',kind==='steer'
+    ?'M5 20v-6a6 6 0 0 1 6-6h9m-5-5 5 5-5 5'
+    :kind==='edit'
+      ?'M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z'
+      :'M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V6m4 5v6m4-6v6')
+  svg.append(p)
+  return svg
+}
+function normalizedQueuedItems(progress){
+  if(Array.isArray(progress?.queuedItems)){
+    return progress.queuedItems.map(item=>({
+      id:item.id,
+      text:typeof item.text==='string'?item.text:'',
+      label:typeof item.label==='string'?item.label:(item.text||''),
+      images:Array.isArray(item.images)?item.images:[]
+    }))
+  }
+  return (progress?.queued||[]).map((label,i)=>({id:null,text:label,label,images:[],readonly:true,fallbackIndex:i}))
+}
+async function mutateQueuedItem(item,action,extra=null){
+  const pid=current, cid=chatId(), key=draftKey()
+  if(!pid||!item?.id)return
+  const busyKey=key+':'+item.id
+  if(busyQueued.has(busyKey))return
+  busyQueued.add(busyKey)
+  render()
+  try{
+    const res=await request('/'+pid+'/queue',{chatId:cid,action,id:item.id,...(extra||{})})
+    if(editingQueued&&editingQueued.key===key&&editingQueued.id===item.id)editingQueued=null
+    const chat=projects.find(p=>p.id===pid)?.chats?.find(c=>c.id===cid)
+    if(chat?.progress){
+      if(Array.isArray(res?.queued))chat.progress.queued=res.queued
+      if(Array.isArray(res?.queuedItems))chat.progress.queuedItems=res.queuedItems
+      if(action==='steer')chat.progress.interrupt='steer'
+    }
+  }catch{
+    if(editingQueued&&editingQueued.key===key&&editingQueued.id===item.id&&action!=='edit')editingQueued=null
+  }finally{
+    busyQueued.delete(busyKey)
+    render()
+    refresh()
+  }
+}
+function renderWaiting(progress){
+  const box=$('waiting')
+  if(!box)return
+  const key=current?draftKey():''
+  const controllable=Boolean(progress?.controllable&&progress.interrupt!=='stop')
+  const items=normalizedQueuedItems(progress)
+  if(editingQueued&&(editingQueued.key!==key||!controllable||!items.some(it=>it.id&&it.id===editingQueued.id))){
+    editingQueued=null
+  }
+  const editingId=editingQueued?.id||null
+  const busyIds=items.filter(it=>it.id&&busyQueued.has(key+':'+it.id)).map(it=>it.id)
+  const sig=JSON.stringify([
+    key,
+    controllable,
+    editingId,
+    busyIds,
+    items.map(it=>[it.id,it.label,it.text,it.images.length,Boolean(it.readonly)])
+  ])
+  if(box.dataset?.sig===sig)return
+  if(box.dataset)box.dataset.sig=sig
+  if(!items.length){
+    box.replaceChildren?.()
+    return
+  }
+  const activeEl=typeof document!=='undefined'?document.activeElement:null
+  const prevEdit=activeEl?.classList?.contains?.('queued-edit-input')?activeEl:null
+  const preserveFocus=Boolean(prevEdit&&editingId&&prevEdit.dataset?.queueId===editingId)
+  const selStart=preserveFocus?prevEdit.selectionStart:null
+  const selEnd=preserveFocus?prevEdit.selectionEnd:null
+  let focusInput=null
+  const rows=items.map((item,i)=>{
+    const row=el('div','','queued-item')
+    if(item.id&&row.dataset)row.dataset.queueId=item.id
+    const isBusy=Boolean(item.id&&busyQueued.has(key+':'+item.id))
+    const canAct=controllable&&!item.readonly&&Boolean(item.id)
+    if(canAct&&editingId===item.id){
+      row.classList?.add('editing')
+      const editor=el('div','','queued-edit')
+      const input=el('textarea','','queued-edit-input')
+      if(input.dataset)input.dataset.queueId=item.id
+      input.rows=Math.min(5,Math.max(2,(editingQueued.draft||'').split('\n').length))
+      input.value=editingQueued.draft
+      input.disabled=isBusy
+      input.setAttribute?.('aria-label','Eingereihte Nachricht bearbeiten')
+      const saveBtn=el('button','Speichern','primary queued-save')
+      saveBtn.type='button'
+      const canSave=()=>Boolean(input.value.trim()||item.images.length)
+      saveBtn.disabled=isBusy||!canSave()
+      const cancelBtn=el('button','Abbrechen','queued-cancel')
+      cancelBtn.type='button'
+      cancelBtn.disabled=isBusy
+      const save=()=>{
+        const nextText=input.value.trim()
+        if(!nextText&&!item.images.length)return input.focus?.()
+        mutateQueuedItem(item,'edit',{prompt:nextText})
+      }
+      input.oninput=()=>{
+        if(editingQueued&&editingQueued.id===item.id)editingQueued.draft=input.value
+        input.rows=Math.min(5,Math.max(2,input.value.split('\n').length))
+        saveBtn.disabled=isBusy||!canSave()
+      }
+      input.onkeydown=e=>{
+        if(e.key==='Escape'){
+          e.preventDefault()
+          e.stopPropagation?.()
+          editingQueued=null
+          renderWaiting(selectedChat()?.progress)
+          return
+        }
+        if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&typeof innerWidth!=='undefined'&&innerWidth>740){
+          e.preventDefault()
+          e.stopPropagation?.()
+          save()
+        }
+      }
+      saveBtn.onclick=save
+      cancelBtn.onclick=()=>{
+        editingQueued=null
+        renderWaiting(selectedChat()?.progress)
+      }
+      const controls=el('div','','queued-edit-actions')
+      if(item.images.length){
+        const tag=item.images.length===1?'1 Bild bleibt angehängt':item.images.length+' Bilder bleiben angehängt'
+        controls.append(el('span',tag,'queued-edit-note'))
+      }
+      controls.append(cancelBtn,saveBtn)
+      editor.append(input,controls)
+      row.append(el('span',(i+1)+'.','queued-index'),editor)
+      focusInput=input
+      return row
+    }
+    const textSpan=el('span',item.label,'queued-text')
+    row.append(el('span',(i+1)+'.','queued-index'),textSpan)
+    if(canAct){
+      const actBar=el('div','','queued-actions')
+      const makeBtn=(kind,label,title,cls,onClick)=>{
+        const btn=el('button','','queued-btn '+cls)
+        btn.type='button'
+        btn.disabled=isBusy
+        btn.title=title
+        btn.setAttribute?.('aria-label',label)
+        const icon=queueIcon(kind)
+        if(icon)btn.append(icon)
+        else btn.textContent=label
+        btn.onclick=onClick
+        return btn
+      }
+      actBar.append(
+        makeBtn('steer','Direkt abschicken (Steer)','Direkt abschicken (Steer) – Antwort unterbrechen und sofort senden','queued-steer',()=>mutateQueuedItem(item,'steer')),
+        makeBtn('edit','Editieren','Eingereihte Nachricht bearbeiten','queued-edit-btn',()=>{
+          editingQueued={key,id:item.id,draft:item.text,focus:true}
+          renderWaiting(selectedChat()?.progress)
+        }),
+        makeBtn('delete','Löschen','Aus Warteschlange löschen','queued-delete',()=>mutateQueuedItem(item,'delete'))
+      )
+      row.append(actBar)
+    }
+    return row
+  })
+  box.replaceChildren?.(...rows)
+  if(focusInput){
+    if(editingQueued?.focus){
+      editingQueued.focus=false
+      focusInput.focus?.()
+      const end=focusInput.value.length
+      focusInput.setSelectionRange?.(end,end)
+    }else if(preserveFocus){
+      focusInput.focus?.()
+      if(selStart!=null&&selEnd!=null)focusInput.setSelectionRange?.(selStart,selEnd)
+    }
   }
 }
 function updateEmptyAuthPicker(node,p,chat,busy){
@@ -4136,7 +4320,10 @@ for(const method of ['steer','queue','interrupt']){
     try{
       const payload={chatId:chatId(),prompt}
       if(attached.length)payload.images=await uploadDraftImages(current,attached)
-      await request('/'+current+'/'+method,payload)
+      const res=await request('/'+current+'/'+method,payload)
+      const chat=selectedChat()
+      if(chat?.progress&&Array.isArray(res?.queued))chat.progress.queued=res.queued
+      if(chat?.progress&&Array.isArray(res?.queuedItems))chat.progress.queuedItems=res.queuedItems
       if(prompt&&drafts.get(key)===original)drafts.delete(key)
       if(prompt&&key===draftKey()&&input.value===original)input.value=''
       if(attached.length&&typeof setDraftImages==='function')setDraftImages(key,[])

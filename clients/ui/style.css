@@ -218,7 +218,27 @@ article .worker-file{font: .92em/1.5 monospace;background:#eef1f4;border-radius:
 #turnActions svg,#steerSpeech svg,#queueSpeech svg{display:block;width:22px;height:22px;margin:auto}
 #turnActions path,#steerSpeech path,#queueSpeech path{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 #waiting:not(:empty){margin-bottom:8px}
-#waiting{white-space:pre-wrap;overflow-wrap:anywhere;max-height:12vh;overflow:auto;font-size:13px}#interrupt{color:#c92a2a}
+#waiting{display:flex;flex-direction:column;gap:6px;max-height:24vh;overflow:auto;font-size:13px}
+.queued-item{display:flex;align-items:flex-start;gap:8px;padding:6px 8px 6px 10px;background:var(--panel);border:1px solid var(--stroke);border-radius:12px}
+.queued-item.editing{border-color:var(--accent);background:var(--bg)}
+.queued-index{color:var(--mute);font-weight:600;flex:none;line-height:28px;font-variant-numeric:tabular-nums}
+.queued-text{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45;padding:4px 0}
+.queued-actions{display:flex;align-items:center;gap:4px;flex:none}
+.queued-btn{display:grid;place-items:center;width:28px;height:28px;padding:0;border-radius:8px;background:var(--bg);border:1px solid var(--stroke);color:var(--mute)}
+.queued-btn:hover:not(:disabled){background:#e7ecf0;color:#182026}
+.queued-btn svg{display:block;width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.queued-steer{color:var(--accent)}
+.queued-steer:hover:not(:disabled){background:#e4f4ee;border-color:#8ccbb7;color:var(--accent)}
+.queued-delete{color:#c92a2a}
+.queued-delete:hover:not(:disabled){background:#fdeceb;border-color:#e5b4b4;color:#b91c1c}
+.queued-edit{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.queued-edit-input{flex:none;width:100%;padding:6px 8px;background:var(--panel);border:1px solid #bcc5d0;border-radius:8px;font-size:13px;line-height:1.4;resize:vertical}
+.queued-edit-input:focus{border-color:var(--accent)}
+.queued-edit-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap}
+.queued-edit-actions button{padding:5px 10px;font-size:12px;border-radius:8px}
+.queued-edit-note{font-size:12px;color:var(--mute);margin-right:auto}
+@media(max-width:740px){.queued-btn{width:32px;height:32px}.queued-index{line-height:32px}}
+#interrupt{color:#c92a2a}
 #dictate{width:42px;height:42px;padding:0;border-radius:13px}#dictate svg{vertical-align:middle}
 #speechBar:not([hidden]){display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
 #speechStatus{font-size:14px;font-variant-numeric:tabular-nums}
