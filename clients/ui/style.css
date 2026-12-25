@@ -170,7 +170,8 @@ nav .children .waiting{color:#9a5b00}
 #summary button{text-align:left;padding-inline:9px}
 #summary span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--mute);font-size:12px}
 nav h3{margin:8px;font-size:14px}
-nav .waiting,#summary button:first-child{color:#9a5b00}
+nav .waiting,#summary button.waiting{color:#9a5b00}
+nav .draft,#summary button.draft{color:var(--accent)}
 nav .children span{white-space:normal;overflow-wrap:anywhere}
 @media(min-width:741px){
   .overview #summary:not([hidden]){flex-direction:row}

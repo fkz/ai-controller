@@ -168,6 +168,9 @@ class Lifecycle(unittest.TestCase):
         path = "/" + pid
         chat = self.call(path + "/chats", {}, 201)
         self.assertEqual(chat["name"], "Neuer Chat")
+        self.assertIsInstance(chat.get("createdAt"), (int, float))
+        listed = next(c for c in self.call()[0]["chats"] if c["id"] == chat["id"])
+        self.assertEqual(listed.get("createdAt"), chat["createdAt"])
         cid = chat["id"]
         proc = adapter(cid, "ok")
         def chunk(session, text):

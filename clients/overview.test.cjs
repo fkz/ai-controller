@@ -3,31 +3,151 @@ const assert=require('node:assert/strict')
 const vm=require('node:vm')
 const source=require('node:fs').readFileSync(__dirname+'/ui/app.js','utf8')
 
-test('questions and unread results lead active and idle chats',()=>{
+test('drafts lead new chats, questions and unread results, active and idle chats',()=>{
+  const drafts=new Map()
+  const draftImages=new Map()
   const chatRow=vm.runInNewContext(
     source.slice(source.indexOf('function isUnread'),source.indexOf('function chatButton'))+
-    'chatRow',{actions:new Map(),steps:{sending:'sending'}})
-  const p={id:'one'}, c={id:'main',completedAt:1}
-  assert.equal(chatRow(p,{id:'empty'}).rank,3)
-  assert.equal(chatRow(p,{...c,progress:{}}).rank,1)
-  assert.equal(chatRow(p,{...c,progress:{question:{}}}).rank,0)
+    'chatRow',{actions:new Map(),drafts,draftImages,steps:{sending:'sending'}})
+  const p={id:'one'}, c={id:'main',completedAt:1,lastReplyAt:1,lastSeq:2}
+  assert.equal(chatRow(p,{id:'empty',lastSeq:0}).rank,1)
+  assert.equal(chatRow(p,{id:'empty',lastSeq:0}).label,'Neu')
+  assert.equal(chatRow(p,{...c,progress:{}}).rank,3)
+  assert.equal(chatRow(p,{...c,progress:{question:{}}}).rank,2)
+  assert.equal(chatRow(p,c).rank,2)
   assert.equal(chatRow(p,c).label,'Ungelesen')
   const later={...c,savedForLater:true}
-  assert.equal(chatRow(p,later).rank,2)
+  assert.equal(chatRow(p,later).rank,4)
   assert.equal(chatRow(p,later).label,'Für später')
-  assert.equal(chatRow(p,{...later,progress:{}}).rank,1)
-  assert.equal(chatRow(p,{...later,progress:{question:{}}}).rank,0)
+  assert.equal(chatRow(p,{...later,progress:{}}).rank,3)
+  assert.equal(chatRow(p,{...later,progress:{question:{}}}).rank,2)
   c.readThrough=1
-  assert.equal(chatRow(p,c).rank,3)
+  assert.equal(chatRow(p,c).rank,5)
+  assert.equal(chatRow(p,{...c,completedAt:2}).rank,2)
+
+  // Whitespace-only draft does not promote a chat
+  drafts.set('one/main','   \n  ')
+  assert.equal(chatRow(p,c).rank,5)
+  assert.equal(chatRow(p,c).draft,false)
+
+  // Non-empty draft text puts any chat at the very top (rank 0)
+  drafts.set('one/main','Bitte prüfen')
+  assert.equal(chatRow(p,c).rank,0)
+  assert.equal(chatRow(p,c).label,'Entwurf')
+  assert.equal(chatRow(p,c).draft,true)
   assert.equal(chatRow(p,{...c,completedAt:2}).rank,0)
+  assert.equal(chatRow(p,{...c,completedAt:2}).label,'Entwurf · Ungelesen')
+  assert.equal(chatRow(p,{...c,completedAt:2}).attention,true)
+  assert.equal(chatRow(p,{...c,progress:{question:{}}}).label,'Entwurf · Rückfrage offen')
+  assert.equal(chatRow(p,{...c,archived:true}).rank,6)
+
+  // Attached draft images also promote a chat to rank 0
+  drafts.clear()
+  draftImages.set('one/empty',[{id:'img1'}])
+  assert.equal(chatRow(p,{id:'empty',lastSeq:0}).rank,0)
+  assert.equal(chatRow(p,{id:'empty',lastSeq:0}).label,'Entwurf')
 })
 
-test('latest replies first within each priority, empty chats last',()=>{
+test('drafts first, then newly created chats, then latest replies within each priority',()=>{
   const compare=vm.runInNewContext(
     source.slice(source.indexOf('function compareChats'),source.indexOf('function latestReply'))+'compareChats')
-  const rows=[[2,null],[1,8],[0,2],[2,10],[0,5],[1,9],[2,6]]
-    .map(([rank,lastReplyAt])=>({rank,c:{lastReplyAt}}))
-  assert.deepEqual(rows.sort(compare).map(row=>row.c.lastReplyAt),[5,2,9,8,10,6,null])
+  const rows=[
+    {rank:5,c:{id:'old',lastReplyAt:6}},
+    {rank:1,c:{id:'new1',lastReplyAt:null,createdAt:100}},
+    {rank:2,c:{id:'att2',lastReplyAt:2}},
+    {rank:5,c:{id:'idle',lastReplyAt:10}},
+    {rank:0,draftAt:50,c:{id:'draft1',lastReplyAt:1}},
+    {rank:1,c:{id:'new2',lastReplyAt:null,createdAt:200}},
+    {rank:2,c:{id:'att5',lastReplyAt:5}},
+    {rank:0,draftAt:80,c:{id:'draft2',lastReplyAt:1}},
+    {rank:3,c:{id:'act9',lastReplyAt:9}},
+    {rank:3,c:{id:'act8',lastReplyAt:8}}
+  ]
+  assert.deepEqual(
+    rows.sort(compare).map(row=>row.c.id),
+    ['draft2','draft1','new2','new1','att5','att2','act9','act8','idle','old']
+  )
+})
+
+test('renderTree places drafts at the very top and newly started chats at the top in project and status views',()=>{
+  const makeEl=(tag,text='',cls='')=>({
+    tag,text,cls,hidden:false,disabled:false,dataset:{},attrs:{},children:[],
+    append(...items){this.children.push(...items)},
+    replaceChildren(...items){this.children=items},
+    setAttribute(k,v){this.attrs[k]=v}
+  })
+  const nodes={}
+  const $=id=>nodes[id]??=makeEl('div')
+  $('chatSearch').value=''
+  $('showArchived').checked=false
+  $('prompt').value=''
+  const drafts=new Map(), draftUpdatedAt=new Map(), localCreatedAt=new Map(), actions=new Map(), expanded=new Set(['p1','p2'])
+  const projects=[
+    {id:'p1',name:'Alpha',status:'running',chats:[
+      {id:'c_old',name:'Alt',agent:'codex',lastSeq:4,lastReplyAt:100,completedAt:100,readThrough:100},
+      {id:'c_unread',name:'Offen',agent:'codex',lastSeq:2,lastReplyAt:200,completedAt:200,readThrough:null},
+      {id:'c_new',name:'Neuer Chat',agent:'codex',lastSeq:0,lastReplyAt:null,createdAt:300},
+      {id:'c_draft',name:'Mit Entwurf',agent:'codex',lastSeq:2,lastReplyAt:50,completedAt:50,readThrough:50}
+    ]},
+    {id:'p2',name:'Beta',status:'off',chats:[
+      {id:'b_main',name:'Hauptchat',agent:'antigravity',lastSeq:2,lastReplyAt:500,completedAt:500,readThrough:500}
+    ]}
+  ]
+  drafts.set('p1/c_draft','Fertige Nachricht')
+  draftUpdatedAt.set('p1/c_draft',400)
+  let current='p2', activeCid='b_main'
+  const ctx=vm.createContext({
+    $,el:makeEl,projects,actions,drafts,draftUpdatedAt,localCreatedAt,expanded,
+    steps:{sending:'sending'},
+    get current(){return current},
+    chatId:()=>activeCid,
+    select(pid,cid){current=pid;activeCid=cid},
+    newChat(){},
+    stamp(node,time){node.append(makeEl('time','t:'+time))}
+  })
+  const slice=source.slice(source.indexOf('let byStatus=false'),source.indexOf('const DEFAULT_PLACEHOLDER'))
+  vm.runInContext(slice,ctx)
+
+  // Project view: project with draft leads even if another project has a newer reply.
+  ctx.renderTree()
+  const projGroups=$('list').children
+  assert.equal(projGroups.length,2)
+  const firstProjHeader=projGroups[0].children[0].children[0]
+  assert.equal(firstProjHeader.children[2].text,'Alpha')
+  assert.ok(firstProjHeader.children.some(ch=>ch.text==='1 Entwurf'&&ch.cls==='draft'))
+  assert.ok(firstProjHeader.children.some(ch=>ch.text==='1 offen'&&ch.cls==='waiting'))
+
+  const alphaChats=projGroups[0].children[1].children.slice(0,-1).map(btn=>btn.children[0].text)
+  assert.deepEqual(alphaChats,['Mit Entwurf','Neuer Chat','Offen','Alt'])
+
+  // Typing live into the currently selected chat promotes it (and its project) immediately.
+  $('prompt').value='Direkt getippt'
+  draftUpdatedAt.set('p2/b_main',900)
+  ctx.renderTree()
+  assert.equal($('list').children[0].children[0].children[0].children[2].text,'Beta')
+
+  // Status view: Entwürfe first, then Neu, then Aufmerksamkeit (with .waiting), then Aktiv/Für später/Weitere.
+  $('prompt').value=''
+  draftUpdatedAt.delete('p2/b_main')
+  vm.runInContext('byStatus=true;renderTree()',ctx)
+  const summaryButtons=$('summary').children
+  assert.deepEqual(summaryButtons.map(b=>b.text),[
+    '1 · Entwürfe','1 · Neu','1 · Aufmerksamkeit','0 · Aktiv','0 · Für später','2 · Weitere'
+  ])
+  assert.equal(summaryButtons[0].cls,'draft')
+  assert.equal(summaryButtons[2].cls,'waiting')
+  const sections=$('list').children
+  assert.equal(sections[0].children[1].children[0].text,'Alpha · Mit Entwurf')
+  assert.equal(sections[1].children[1].children[0].text,'Alpha · Neuer Chat')
+  assert.equal(sections[2].children[1].children[0].text,'Alpha · Offen')
+
+  // When no drafts and no empty chats exist, Entwürfe and Neu sections are omitted.
+  drafts.clear()
+  projects[0].chats=projects[0].chats.filter(c=>c.id!=='c_new')
+  ctx.renderTree()
+  assert.deepEqual($('summary').children.map(b=>b.text),[
+    '1 · Aufmerksamkeit','0 · Aktiv','0 · Für später','3 · Weitere'
+  ])
 })
 
 test('chatButton puts agent name and reply time in one muted meta line',()=>{
@@ -48,7 +168,7 @@ test('chatButton puts agent name and reply time in one muted meta line',()=>{
     source.slice(source.indexOf('function chatButton'),source.indexOf('function renderTree'))+
     'chatButton',context)
 
-  const withTime=chatButton({p:{id:'one',name:'Proj'},c:{id:'main',name:'Hauptchat',agent:'antigravity',lastReplyAt:123},rank:0,label:'Ungelesen'})
+  const withTime=chatButton({p:{id:'one',name:'Proj'},c:{id:'main',name:'Hauptchat',agent:'antigravity',lastReplyAt:123},rank:2,label:'Ungelesen',attention:true})
   assert.equal(withTime.children.length,3)
   const meta=withTime.children[1]
   assert.equal(meta.cls,'meta')

@@ -1,6 +1,6 @@
 'use strict'
 const $ = id => document.getElementById(id)
-const pending = new Map(), actions = new Map(), drafts = new Map(), restored = new Map()
+const pending = new Map(), actions = new Map(), drafts = new Map(), draftUpdatedAt = new Map(), localCreatedAt = new Map(), restored = new Map()
 const choices=new Map(),modeChoices=new Map()
 $('permissionMode').onchange=()=>{
   modeChoices.set(draftKey(),$('permissionMode').value)
@@ -447,6 +447,8 @@ async function newChat(id){
     const auth=typeof defaultAuthFor==='function'?defaultAuthFor(target):(target.auth||'chatgpt')
     const chat=await request('/'+id+'/chats',{auth})
     if(typeof config!=='undefined'&&config!==origin)return
+    if(!Number.isFinite(chat.createdAt))chat.createdAt=Date.now()/1000
+    if(typeof localCreatedAt!=='undefined')localCreatedAt.set(id+'/'+chat.id,chat.createdAt)
     const latest=projects.find(item=>item.id===id)||target
     if(!latest.chats.some(c=>c.id===chat.id))latest.chats.push(chat)
     select(id,chat.id)
@@ -567,7 +569,7 @@ $('regenTitle').onclick=async()=>{
 }
 function select(id,cid) {
   window.cancelDictation?.()
-  if(current) drafts.set(draftKey(),$('prompt').value)
+  if(current) setDraft(draftKey(),$('prompt').value)
   current=id
   if(id)expanded.add(id)
   if(cid)selectedChats.set(id,cid)
@@ -746,21 +748,68 @@ async function setReplyStatus(action){
 function isUnread(c){
   return !!c?.completedAt&&c.readThrough!==c.completedAt
 }
+function isNewChat(c){
+  return !c?.archived&&!c?.lastReplyAt&&!c?.completedAt&&!(c?.lastSeq>0)
+}
+function draftTextFor(key){
+  if(typeof current!=='undefined'&&current&&typeof chatId==='function'&&key===current+'/'+chatId()){
+    const input=typeof $==='function'?$('prompt'):null
+    if(input&&typeof input.value==='string')return input.value
+  }
+  return typeof drafts!=='undefined'?(drafts.get(key)||''):''
+}
+function hasDraftImagesFor(key){
+  return typeof draftImages!=='undefined'&&Boolean(draftImages.get(key)?.length)
+}
+function setDraft(key,text){
+  if(!key||typeof drafts==='undefined')return
+  if(text)drafts.set(key,text)
+  else drafts.delete(key)
+  if(typeof draftUpdatedAt==='undefined')return
+  if(typeof text==='string'&&text.trim())draftUpdatedAt.set(key,Date.now()/1000)
+  else if(!hasDraftImagesFor(key))draftUpdatedAt.delete(key)
+}
+function hasDraft(p,c){
+  if(!p||!c)return false
+  const key=p.id+'/'+c.id
+  return Boolean(draftTextFor(key).trim())||hasDraftImagesFor(key)
+}
 function chatRow(p,c){
-  if(c.archived)return {p,c,rank:4,label:'Archiviert'}
-  const progress=c.progress, active=progress||actions.has(p.id+'/'+c.id)
+  if(c.archived)return {p,c,rank:6,label:'Archiviert',draft:false,attention:false,active:false,draftAt:0}
+  const key=p.id+'/'+c.id
+  const progress=c.progress, active=Boolean(progress||actions.has(key))
   const unread=!active&&!c.savedForLater&&isUnread(c)
-  const rank=progress?.question||unread?0:active?1:c.savedForLater?2:3
-  const label=progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:c.savedForLater?'Für später':''
-  return {p,c,rank,label}
+  const attention=Boolean(progress?.question||unread)
+  const draft=hasDraft(p,c)
+  const fresh=!active&&!attention&&!c.savedForLater&&isNewChat(c)
+  const statusLabel=progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:c.savedForLater?'Für später':''
+  const rank=draft?0:fresh?1:attention?2:active?3:c.savedForLater?4:5
+  const label=draft?(statusLabel?'Entwurf · '+statusLabel:'Entwurf'):fresh?'Neu':statusLabel
+  const draftAt=draft&&typeof draftUpdatedAt!=='undefined'?(draftUpdatedAt.get(key)||0):0
+  return {p,c,rank,label,draft,attention,active:active&&!progress?.question,draftAt}
 }
 function compareChats(a,b){
-  return a.rank-b.rank || (b.c.lastReplyAt??0)-(a.c.lastReplyAt??0)
+  return a.rank-b.rank
+    || (b.draftAt??0)-(a.draftAt??0)
+    || chatActivityAt(b.c,b.p?.id)-chatActivityAt(a.c,a.p?.id)
+}
+function chatActivityAt(c,pid){
+  const local=pid&&c?.id&&typeof localCreatedAt!=='undefined'?(localCreatedAt.get(pid+'/'+c.id)||0):0
+  return Math.max(c?.lastReplyAt??0,c?.createdAt??0,local)
 }
 function latestReply(project){
-  return (project.chats||[]).reduce((latest,c)=>Math.max(latest,c.lastReplyAt||0),0)
+  return (project.chats||[]).reduce((latest,c)=>Math.max(latest,chatActivityAt(c,project?.id)),project?.createdAt||0)
 }
-function chatButton({p,c,rank,label},match,query){
+function projectDraftAt(project){
+  let best=0
+  for(const c of project?.chats||[]){
+    if(c.archived||!hasDraft(project,c))continue
+    const key=project.id+'/'+c.id
+    best=Math.max(best,(typeof draftUpdatedAt!=='undefined'?draftUpdatedAt.get(key):0)||1)
+  }
+  return best
+}
+function chatButton({p,c,rank,label,attention,draft},match,query){
   const selected=p.id===current&&c.id===chatId()
   const button=el('button','',selected?'active':'')
   if(selected)button.setAttribute('aria-current','true')
@@ -786,7 +835,8 @@ function chatButton({p,c,rank,label},match,query){
     }
     button.append(snippet)
   }
-  if(label)button.append(el('time',label,rank===0?'waiting':''))
+  const badgeClass=attention?'waiting':draft?'draft':''
+  if(label)button.append(el('time',label,badgeClass))
   button.onclick=()=>select(p.id,c.id)
   return button
 }
@@ -857,14 +907,14 @@ function renderTree(){
   const activeMatches=query&&searchState.query===query?searchState.matches:null
   const searching=Boolean(query&&searchState.query===query&&searchState.loading)
   const ordered=visibleProjects(projects,query,showArchived,activeMatches)
-  if(!byStatus)ordered.sort((a,b)=>latestReply(b)-latestReply(a))
+  if(!byStatus)ordered.sort((a,b)=>projectDraftAt(b)-projectDraftAt(a)||latestReply(b)-latestReply(a))
   const groups=ordered.map(p=>p.chats
     .map(c=>chatRow(p,c)).sort(compareChats))
   const matchFor=(p,c)=>activeMatches?.get(p.id+'/'+c.id)||null
   const signature=JSON.stringify([byStatus,query,showArchived,searching,current,chatId(),[...expanded],[...actions.keys()],
-    ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,label})=>{
+    ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,groups[i].map(({c,rank,label,draft,attention,active})=>{
       const m=matchFor(p,c)
-      return [c.id,c.name,c.agent,c.lastReplyAt,label,m?.count||0,m?.snippet||'']
+      return [c.id,c.name,c.agent,c.lastReplyAt,rank,label,draft,attention,active,m?.count||0,m?.snippet||'']
     })])])
   if(list.dataset.signature===signature)return
   list.dataset.signature=signature
@@ -879,14 +929,23 @@ function renderTree(){
   const renderChatButton=row=>chatButton(row,matchFor(row.p,row.c),query)
   if(byStatus){
     const rows=groups.flat().sort(compareChats)
-    const titles=['Aufmerksamkeit','Aktiv','Für später','Weitere']
-    if(showArchived)titles.push('Archiviert')
-    const sections=titles.map((title,rank)=>{
+    const specs=[
+      {rank:0,title:'Entwürfe',optional:true,cls:'draft'},
+      {rank:1,title:'Neu',optional:true},
+      {rank:2,title:'Aufmerksamkeit',cls:'waiting'},
+      {rank:3,title:'Aktiv'},
+      {rank:4,title:'Für später'},
+      {rank:5,title:'Weitere'}
+    ]
+    if(showArchived)specs.push({rank:6,title:'Archiviert'})
+    const sections=[]
+    for(const {rank,title,optional,cls} of specs){
       const matches=rows.filter(row=>row.rank===rank)
+      if(optional&&!matches.length)continue
       const counts=new Map()
       for(const {p} of matches)counts.set(p,(counts.get(p)||0)+1)
       const heading=matches.length+' · '+title
-      const jump=el('button',heading)
+      const jump=el('button',heading,cls||'')
       const section=el('div','','children')
       const detail=Array.from(counts,([p,n])=>n+' × '+p.name).join(' · ')
       if(detail)jump.append(el('span',detail))
@@ -894,8 +953,8 @@ function renderTree(){
       jump.onclick=()=>section.scrollIntoView({block:'start'})
       summary.append(jump)
       section.append(el('h3',heading),...matches.map(renderChatButton))
-      return section
-    })
+      sections.push(section)
+    }
     list.replaceChildren(...sections)
     return
   }
@@ -904,10 +963,12 @@ function renderTree(){
     const open=!!query||expanded.has(item.id)
     const b=el('button','','project')
     const rows=groups[i]
-    const attention=rows.filter(r=>r.rank===0).length
-    const running=rows.filter(r=>r.rank===1).length
+    const draftCount=rows.filter(r=>r.draft).length
+    const attention=rows.filter(r=>r.attention).length
+    const running=rows.filter(r=>r.active).length
     b.setAttribute('aria-expanded',String(open))
     b.append(el('b','❯'),el('i','',item.status),el('span',item.name))
+    if(draftCount)b.append(el('time',draftCount===1?'1 Entwurf':draftCount+' Entwürfe','draft'))
     if(attention)b.append(el('time',attention+' offen','waiting'))
     if(running)b.append(el('time',running+' aktiv'))
     b.disabled=!!query
@@ -976,13 +1037,25 @@ function acceptSuggestion(){
   if(!suggestion)return
   const input=$('prompt')
   input.value=suggestion
-  if(current)drafts.set(draftKey(),suggestion)
+  if(current){
+    if(typeof setDraft==='function')setDraft(draftKey(),suggestion)
+    else drafts.set(draftKey(),suggestion)
+  }
   updateTurnActions()
+  if(typeof renderTree==='function')renderTree()
   input.focus?.()
   input.setSelectionRange?.(suggestion.length,suggestion.length)
 }
 $('acceptSuggestion').onclick=acceptSuggestion
-$('prompt').oninput=updateTurnActions
+$('prompt').oninput=()=>{
+  if(current){
+    if(typeof setDraft==='function')setDraft(draftKey(),$('prompt').value)
+    else if($('prompt').value)drafts.set(draftKey(),$('prompt').value)
+    else drafts.delete(draftKey())
+  }
+  updateTurnActions()
+  if(typeof renderTree==='function')renderTree()
+}
 
 function renderChatActions(chat,hidden){
   const bar=$('replyStatus'), buttons=$('chatActions')
@@ -1666,8 +1739,16 @@ function show(data,p) {
     const entry=restored.get(key)
     if(entry&&data.some(row=>row.event.requestId===entry.requestId)){
       restored.delete(key)
-      if(entry.text&&drafts.get(key)===entry.text)drafts.delete(key)
-      if(entry.text&&$('prompt').value===entry.text){$('prompt').value='';updateTurnActions()}
+      if(entry.text&&drafts.get(key)===entry.text){
+        if(typeof setDraft==='function')setDraft(key,'')
+        else drafts.delete(key)
+      }
+      if(entry.text&&$('prompt').value===entry.text){
+        $('prompt').value=''
+        if(typeof setDraft==='function')setDraft(key,'')
+        updateTurnActions()
+        if(typeof renderTree==='function')renderTree()
+      }
       if(entry.hadImages&&typeof setDraftImages==='function'){setDraftImages(key,[]);renderAttachments();updateTurnActions()}
     }
     if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||'')&&show._forkDisabled===forkDisabled)return
@@ -4262,6 +4343,8 @@ async function connect(credentials){
     $('connection').close()
     current=null
     drafts.clear()
+    if(typeof draftUpdatedAt!=='undefined')draftUpdatedAt.clear()
+    if(typeof localCreatedAt!=='undefined')localCreatedAt.clear()
     restored.clear()
     if(typeof draftImages!=='undefined')draftImages.clear()
     if(typeof uploadedImages!=='undefined')uploadedImages.clear()
@@ -4318,7 +4401,8 @@ async function action(method,body={},localImages=[]){
   if(isChat){
     body.supportsQuestions=true
     body.chatId=chatId()
-    drafts.delete(key)
+    if(typeof setDraft==='function')setDraft(key,'')
+    else drafts.delete(key)
     restored.delete(key)
     if(typeof setDraftImages==='function')setDraftImages(key,[])
     body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
@@ -4358,8 +4442,16 @@ async function action(method,body={},localImages=[]){
     if(isChat&&!task.accepted){
       let saved=false
       if(body.prompt){
-        if(key!==draftKey()&&!drafts.get(key)){drafts.set(key,body.prompt);saved=true}
-        if(key===draftKey()&&!$('prompt').value){$('prompt').value=body.prompt;saved=true}
+        if(key!==draftKey()&&!drafts.get(key)){
+          if(typeof setDraft==='function')setDraft(key,body.prompt)
+          else drafts.set(key,body.prompt)
+          saved=true
+        }
+        if(key===draftKey()&&!$('prompt').value){
+          $('prompt').value=body.prompt
+          if(typeof setDraft==='function')setDraft(key,body.prompt)
+          saved=true
+        }
       }
       if(localImages.length&&typeof setDraftImages==='function'){
         if(key!==draftKey()&&!draftImages.get(key)?.length){setDraftImages(key,localImages);saved=true}
@@ -4385,8 +4477,14 @@ for(const method of ['steer','queue','interrupt']){
       const chat=selectedChat()
       if(chat?.progress&&Array.isArray(res?.queued))chat.progress.queued=res.queued
       if(chat?.progress&&Array.isArray(res?.queuedItems))chat.progress.queuedItems=res.queuedItems
-      if(prompt&&drafts.get(key)===original)drafts.delete(key)
-      if(prompt&&key===draftKey()&&input.value===original)input.value=''
+      if(prompt&&drafts.get(key)===original){
+        if(typeof setDraft==='function')setDraft(key,'')
+        else drafts.delete(key)
+      }
+      if(prompt&&key===draftKey()&&input.value===original){
+        input.value=''
+        if(typeof setDraft==='function')setDraft(key,'')
+      }
       if(attached.length&&typeof setDraftImages==='function')setDraftImages(key,[])
     }catch{}
     finally{button.disabled=false;render();refresh()}
@@ -4609,7 +4707,12 @@ if(window.Android || window.desktop){
   window.cancelDictation=$('discardSpeech').onclick=()=>{
     const d=active
     if(!d)return
-    if(d.key===draftKey() && field.value===d.preview){field.value=d.before;if(typeof updateTurnActions==='function')updateTurnActions()}
+    if(d.key===draftKey() && field.value===d.preview){
+      field.value=d.before
+      if(typeof setDraft==='function')setDraft(d.key,d.before)
+      if(typeof updateTurnActions==='function')updateTurnActions()
+      if(typeof renderTree==='function')renderTree()
+    }
     reset()
     if(d.desktop)return d.desktop.stop(true)
     transport({stopSpeech:d.id,cancel:true}).catch(()=>{})
@@ -4654,7 +4757,12 @@ if(window.Android || window.desktop){
       if(!d.desktop)d.id=seq
       const words=(await result)?.trim()
       if(active!==d)return
-      if(!words && d.key===draftKey() && field.value===d.preview){field.value=d.before;if(typeof updateTurnActions==='function')updateTurnActions()}
+      if(!words && d.key===draftKey() && field.value===d.preview){
+        field.value=d.before
+        if(typeof setDraft==='function')setDraft(d.key,d.before)
+        if(typeof updateTurnActions==='function')updateTurnActions()
+        if(typeof renderTree==='function')renderTree()
+      }
       if(insert(d,words))action=d.action
     }catch(error){
       if(active===d)$('speechError').textContent=error.message

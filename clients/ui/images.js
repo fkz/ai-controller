@@ -15,8 +15,16 @@ function currentDraftImages(){
 
 function setDraftImages(key,items){
   const list=(items||[]).slice(0,MAX_CHAT_IMAGES)
-  if(list.length)draftImages.set(key,list)
-  else draftImages.delete(key)
+  if(list.length){
+    draftImages.set(key,list)
+    if(typeof draftUpdatedAt!=='undefined')draftUpdatedAt.set(key,Date.now()/1000)
+  }else{
+    draftImages.delete(key)
+    if(typeof draftUpdatedAt!=='undefined'&&(typeof drafts==='undefined'||!(drafts.get(key)||'').trim())){
+      draftUpdatedAt.delete(key)
+    }
+  }
+  if(typeof renderTree==='function')renderTree()
 }
 
 function appendDraftImages(key,items){
@@ -173,10 +181,8 @@ function renderImageGrid(){
           await transport({images:'delete',id:item.id})
           appImages=appImages.filter(i=>i.id!==item.id)
           pickerSelected.delete(item.id)
-          for(const [k,list] of draftImages.entries()){
-            const next=list.filter(i=>i.id!==item.id)
-            if(next.length)draftImages.set(k,next)
-            else draftImages.delete(k)
+          for(const [k,list] of [...draftImages.entries()]){
+            setDraftImages(k,list.filter(i=>i.id!==item.id))
           }
           renderAttachments()
           updateTurnActions()

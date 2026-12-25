@@ -1975,6 +1975,7 @@ def _trigger_chat_from_script(
                 auth=auth,
                 setup=worker.specs.get(pid, {}).get("newChat", "worktree"),
                 auto_name=title is None,
+                createdAt=time.time(),
             )
             save(p, p["status"])
         settings = p["chats"][cid]
@@ -3933,6 +3934,7 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
             auth=auth,
             setup=source_thread.get("setup", worker.specs.get(pid, {}).get("newChat", "worktree")),
             auto_name=False,
+            createdAt=time.time(),
             forkedFrom=forked_from,
             fork=dict(
                 sourceChatId=effective_source_cid,
@@ -4694,11 +4696,12 @@ def public(p, catalog_cache=None, all_projects=None):
         }
         proj_prog = dict(project_progress[pid]) if pid in project_progress else None
         busy = pid in locks and locks[pid].locked()
-    chats = [{"id": "main", "name": p.get("main_name", "Hauptchat"), "progress": running.get("main")}]
+    chats = [{"id": "main", "name": p.get("main_name", "Hauptchat"), "progress": running.get("main"), "createdAt": p.get("createdAt")}]
     for cid, item in p.get("chats", {}).items():
         chats.append(dict(id=cid, name=item["name"], progress=running.get(cid),
                           model=item.get("model"), effort=item.get("effort"),
                           sessionEffort=item.get("sessionEffort"),
+                          createdAt=item.get("createdAt"),
                           forkedFrom=item.get("forkedFrom")))
     with db_lock:
         last_seqs = dict(
@@ -5061,7 +5064,7 @@ class Handler(BaseHTTPRequestHandler):
                 auth = body.get("auth", "chatgpt")
                 if not isinstance(auth, str) or auth not in AGENTS:
                     return self.reply(400, {"error": "Invalid login method"})
-                p = dict(id=uuid.uuid4().hex, name=name, agent=AGENTS[auth], auth=auth)
+                p = dict(id=uuid.uuid4().hex, name=name, agent=AGENTS[auth], auth=auth, createdAt=time.time())
                 save(p, "off")
                 return self.reply(201, public(p))
             if len(parts) != 3 or parts[0] != "projects":
@@ -5425,7 +5428,8 @@ class Handler(BaseHTTPRequestHandler):
                                 return self.reply(400, {"error": "Invalid auth"})
                             cid = uuid.uuid4().hex
                             p.setdefault("chats", {})[cid] = dict(name=name, auth=auth,
-                                setup=worker.specs.get(pid, {}).get("newChat", "worktree"), auto_name="name" not in body)
+                                setup=worker.specs.get(pid, {}).get("newChat", "worktree"), auto_name="name" not in body,
+                                createdAt=time.time())
                         else:
                             thread = p if cid == "main" else p.get("chats", {}).get(cid)
                             if thread is None:
@@ -5461,6 +5465,7 @@ class Handler(BaseHTTPRequestHandler):
                                                                    models=chat_models, efforts=chat_efforts,
                                                                    model=thread.get("model"), effort=thread.get("effort"),
                                                                    suggestion=thread.get("suggestion"),
+                                                                   createdAt=thread.get("createdAt"),
                                                                    lastSeq=last_seq,
                                                                    canChangeAuth=can_change_auth(p, cid, last_seq)))
                 if action == "chat":
