@@ -323,3 +323,43 @@ test('refreshView caches usage responses and skips redundant polling when unchan
   assert.deepEqual(requests,['/p1/usage?chatId=main','/p1/usage?chatId=main'])
   assert.equal(shown.length,3)
 })
+
+test('usageViewNodes renders multi-week history notes and separate Google model pools',()=>{
+  const {ctx}=loadUsageHelpers({usageScope:'project'})
+  const proj={
+    id:'p1',auth:'google',
+    chats:[
+      {id:'main',name:'Gemini Chat',auth:'google'},
+      {id:'c2',name:'Claude Chat',auth:'google'}
+    ]
+  }
+  const data={
+    scope:'project',chatId:null,measured:2,vmSeconds:0,vmHours:0,
+    totals:{totalTokens:100000,inputTokens:90000,outputTokens:10000},
+    cost:{currency:'USD',totalUsd:15.0,inputUsd:10.0,cachedReadUsd:0,cachedWriteUsd:0,outputUsd:5.0,pricedPrompts:2,fallbackPrompts:0,unpricedPrompts:0},
+    weeklyBudget:{
+      providers:[
+        {
+          provider:'google',pool:'gemini',poolLabel:'Gemini',label:'Antigravity · Gemini',
+          plan:'Google AI Pro',estimatedWeeklyUsd:120,source:'calibrated',
+          calibratedWeeks:3,calibratedFromHistory:false,
+          usd:6.0,percent:5.0,windowUsd:6.0,windowPercent:5.0
+        },
+        {
+          provider:'google',pool:'partner',poolLabel:'Claude & GPT',label:'Antigravity · Claude & GPT',
+          plan:'Google AI Pro',estimatedWeeklyUsd:36,source:'calibrated',
+          calibratedWeeks:1,calibratedFromHistory:true,
+          usd:9.0,percent:25.0,windowUsd:9.0,windowPercent:25.0
+        }
+      ],
+      apiKeyUsd:0,hasSubscriptionUsage:true
+    },
+    prompts:[],chats:[]
+  }
+  const nodes=ctx.usageViewNodes(data,proj)
+  const text=nodes.map(collectText).join(' ')
+  assert.match(text,/Wochenbudget · Antigravity · Gemini/)
+  assert.match(text,/Kalibriert aus 3 Wochenfenstern \(Google AI Pro · ≈ 120 \$\/Woche\)/)
+  assert.match(text,/Wochenbudget · Antigravity · Claude & GPT/)
+  assert.match(text,/Kalibriert aus früherem Wochenfenster \(Google AI Pro · ≈ 36 \$\/Woche\)/)
+})

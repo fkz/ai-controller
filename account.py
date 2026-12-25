@@ -304,10 +304,12 @@ def parse_limits(result):
                 and raw_reset > 0
                 else None
             )
+            used_exact = round(max(0.0, min(100.0, float(used))), 4)
             windows.append(
                 dict(
                     label=_window_label(mins, fallback),
-                    usedPercent=max(0, min(100, round(used))),
+                    usedPercent=max(0, min(100, round(used_exact))),
+                    usedPercentExact=used_exact,
                     windowMins=mins,
                     resetsAt=resets,
                 )
@@ -317,7 +319,10 @@ def parse_limits(result):
             name = (snap.get("limitName") or "").strip() or (
                 "Codex" if limit_id in (None, "", "codex") else str(limit_id)
             )
-            groups.append(dict(name=name, windows=windows))
+            group_entry = dict(name=name, windows=windows)
+            if isinstance(limit_id, str) and limit_id.strip():
+                group_entry["id"] = limit_id.strip()
+            groups.append(group_entry)
     out = dict(state="connected", groups=groups)
     if plan:
         out["plan"] = plan

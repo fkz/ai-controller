@@ -1,5 +1,6 @@
 """Count only final ACP prompt results, estimate API cost equivalents, and project weekly budget shares."""
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 import math
 import re
@@ -17,6 +18,9 @@ FIELDS = (
 WEEK_SECONDS = 7 * 86400
 CALIBRATION_MIN_PERCENT = 5
 CALIBRATION_MIN_RATIO = 0.5
+CALIBRATION_HALF_LIFE_DAYS = 21.0
+CALIBRATION_MAX_AGE_DAYS = 90
+WINDOW_RESET_CLUSTER_SECONDS = 6 * 3600
 
 
 @dataclass(frozen=True)
@@ -183,6 +187,32 @@ WEEKLY_BUDGET_USD = {
 DEFAULT_WEEKLY_BUDGET = {
     "chatgpt": (80.0, "Plus"),
     "google": (90.0, "Google AI Pro"),
+}
+
+# Pool-specific heuristic baselines when a provider splits weekly quotas by model group.
+WEEKLY_BUDGET_POOL_USD = {
+    ("google", "partner"): {
+        "free": 5.0,
+        "pro": 40.0,
+        "ai pro": 40.0,
+        "google ai pro": 40.0,
+        "team standard": 50.0,
+        "standard": 40.0,
+        "ultra": 200.0,
+        "ai ultra": 200.0,
+        "google ai ultra": 200.0,
+        "team premium": 200.0,
+    },
+}
+
+DEFAULT_WEEKLY_BUDGET_POOL = {
+    ("google", "partner"): (40.0, "Google AI Pro"),
+}
+
+POOL_LABELS = {
+    ("google", "gemini"): "Gemini",
+    ("google", "partner"): "Claude & GPT",
+    ("chatgpt", "spark"): "Spark",
 }
 
 # Fallback context window sizes (in tokens) when ACP usage_update omits `size`.
@@ -571,133 +601,648 @@ def _is_weekly_window(win):
     if win.get("windowMins") == 10080:
         return True
     label = (win.get("label") or "").lower()
-    return "wochenfenster" in label or "weekly" in label or "7-tage" in label
+    bid = (win.get("bucketId") or "").lower()
+    return (
+        "wochenfenster" in label
+        or "weekly" in label
+        or "7-tage" in label
+        or "weekly" in bid
+    )
 
 
-def _extract_weekly_info(provider_limits, now):
-    """Extract plan and active weekly quota window metadata from a limits snapshot."""
-    if not isinstance(provider_limits, dict):
-        return None
-    if provider_limits.get("state") != "connected":
-        return None
-    plan = provider_limits.get("plan")
+def _norm_plan(plan):
     if not isinstance(plan, str) or not plan.strip():
-        plan = None
-    else:
-        plan = plan.strip()
+        return None
+    return re.sub(r"[\s_-]+", " ", plan.strip().lower())
 
-    weekly_windows = []
+
+def _is_partner_model(norm):
+    if not norm:
+        return False
+    if any(tok in norm for tok in ("claude", "anthropic", "gpt", "codex", "openai")):
+        return True
+    return bool(re.search(r"(?:^|-)o[134](?:-|$)", norm))
+
+
+def model_quota_pool(auth, model=None, *, available_pools=None):
+    """Map an (auth, model) pair to its canonical weekly quota pool key."""
+    if auth == "google":
+        norm = _normalize_model(model) or _normalize_model(DEFAULT_AUTH_MODEL["google"])
+        pool = "partner" if _is_partner_model(norm) else "gemini"
+        if available_pools and pool not in available_pools and "default" in available_pools:
+            return "default"
+        return pool
+    if auth == "chatgpt":
+        norm = _normalize_model(model)
+        if "spark" in norm and available_pools and "spark" in available_pools:
+            return "spark"
+        return "default"
+    return "default"
+
+
+def _classify_group_pool(auth, group, win, total_weekly_groups):
+    parts = [
+        group.get("name"),
+        group.get("id"),
+        group.get("limitId"),
+        win.get("bucketId") if isinstance(win, dict) else None,
+        win.get("label") if isinstance(win, dict) else None,
+    ]
+    text = " ".join(str(p).strip().lower() for p in parts if isinstance(p, str) and p.strip())
+
+    if auth == "google":
+        raw_models = group.get("models")
+        if isinstance(raw_models, list):
+            norms = [_normalize_model(m) for m in raw_models if isinstance(m, str) and m.strip()]
+            norms = [n for n in norms if n]
+            if norms:
+                partner_flags = [_is_partner_model(n) for n in norms]
+                if all(partner_flags):
+                    return "partner"
+                if not any(partner_flags):
+                    return "gemini"
+        has_partner = any(
+            tok in text for tok in ("claude", "anthropic", "gpt", "openai", "partner", "third-party", "third party")
+        ) or bool(re.search(r"(?:^|[^a-z0-9])3p(?:$|[^a-z0-9])", text))
+        has_gemini = any(tok in text for tok in ("gemini", "neon", "carbon", "hydrogen", "helium"))
+        if has_partner and not has_gemini:
+            return "partner"
+        if has_gemini and not has_partner:
+            return "gemini"
+        if total_weekly_groups == 1:
+            return "default"
+        return None
+
+    if auth == "chatgpt":
+        if "spark" in text and total_weekly_groups > 1:
+            return "spark"
+        if "codex" in text or "chatgpt" in text or total_weekly_groups == 1:
+            return "default"
+        return None
+
+    return "default" if total_weekly_groups == 1 else None
+
+
+def _window_used_exact(win):
+    if not isinstance(win, dict):
+        return None
+    for key in ("usedPercentExact", "usedPercent"):
+        raw = win.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and 0 <= raw <= 100:
+            return float(raw)
+    return None
+
+
+def extract_weekly_pools(provider_limits, auth, now=None):
+    """Extract (plan, {pool_key: pool_info}) for all active weekly quota windows."""
+    if not isinstance(provider_limits, dict):
+        return None, {}
+    if provider_limits.get("state") != "connected":
+        return None, {}
+    now = time.time() if now is None else now
+    plan = provider_limits.get("plan")
+    plan = plan.strip() if isinstance(plan, str) and plan.strip() else None
+
+    pairs = []
     for group in provider_limits.get("groups") or []:
         if not isinstance(group, dict):
             continue
         for win in group.get("windows") or []:
             if _is_weekly_window(win) and not win.get("disabled"):
-                weekly_windows.append(win)
+                pairs.append((group, win))
 
-    selected = weekly_windows[0] if weekly_windows else None
-    used_percent = None
-    resets_at = None
-    # Only calibrate against global controller spend when there is a single shared weekly bucket.
-    calibratable = len(weekly_windows) == 1
-    if selected is not None:
-        raw_reset = selected.get("resetsAt")
-        if isinstance(raw_reset, (int, float)) and not isinstance(raw_reset, bool) and raw_reset > 0:
-            resets_at = int(raw_reset)
+    classified = []
+    pool_counts = {}
+    for group, win in pairs:
+        pool = _classify_group_pool(auth, group, win, len(pairs))
+        if pool is None:
+            continue
+        pool_counts[pool] = pool_counts.get(pool, 0) + 1
+        classified.append((pool, group, win))
+
+    pools = {}
+    for pool, group, win in classified:
+        if pool in pools:
+            continue
+        raw_reset = win.get("resetsAt")
+        resets_at = (
+            int(raw_reset)
+            if isinstance(raw_reset, (int, float)) and not isinstance(raw_reset, bool) and raw_reset > 0
+            else None
+        )
         expired = resets_at is not None and resets_at <= now
-        raw_used = selected.get("usedPercent")
-        if (
-            not expired
-            and isinstance(raw_used, (int, float))
-            and not isinstance(raw_used, bool)
-            and 0 <= raw_used <= 100
-        ):
-            used_percent = int(round(raw_used))
+        used_exact = None if expired else _window_used_exact(win)
+        used_int = int(round(used_exact)) if used_exact is not None else None
         if expired:
             resets_at = None
-            calibratable = False
+        window_start = int(resets_at - WEEK_SECONDS) if resets_at is not None else None
+        group_name = (group.get("name") or "").strip() or None
+        pools[pool] = dict(
+            pool=pool,
+            groupName=group_name,
+            usedPercent=used_int,
+            usedPercentExact=used_exact,
+            resetsAt=resets_at,
+            windowStart=window_start,
+            calibratable=(pool_counts.get(pool) == 1 and not expired and used_exact is not None),
+        )
+    return plan, pools
 
-    return dict(
-        plan=plan,
-        usedPercent=used_percent,
-        resetsAt=resets_at,
-        calibratable=calibratable and used_percent is not None,
-    )
+
+def extract_weekly_samples(limits_payload, sampled_at=None):
+    """Extract persistable weekly quota samples from a /limits payload."""
+    if not isinstance(limits_payload, dict):
+        return []
+    ts = sampled_at
+    if ts is None:
+        raw_fetched = limits_payload.get("fetchedAt")
+        ts = float(raw_fetched) if isinstance(raw_fetched, (int, float)) and raw_fetched > 0 else time.time()
+    else:
+        ts = float(ts)
+    out = []
+    for auth, (limits_key, _) in SUBSCRIPTION_PROVIDERS.items():
+        plan, pools = extract_weekly_pools(limits_payload.get(limits_key), auth, now=ts)
+        for pool, info in pools.items():
+            if not info["calibratable"] or info["usedPercentExact"] is None:
+                continue
+            out.append(
+                dict(
+                    provider=auth,
+                    pool=pool,
+                    groupName=info["groupName"],
+                    plan=plan,
+                    sampledAt=ts,
+                    windowStart=info["windowStart"],
+                    resetsAt=info["resetsAt"],
+                    usedPercent=info["usedPercentExact"],
+                )
+            )
+    return out
+
+
+class SpendSeries:
+    """Sorted (ts, usd) prefix sums per (provider, pool) for O(log N) range queries."""
+
+    def __init__(self, entries_by_key=None):
+        self._data = {}
+        for key, items in (entries_by_key or {}).items():
+            if not items:
+                continue
+            ordered = sorted(items, key=lambda x: x[0])
+            ts_list = [x[0] for x in ordered]
+            prefix = [0.0]
+            acc = 0.0
+            for _, usd in ordered:
+                acc += usd
+                prefix.append(acc)
+            self._data[key] = (ts_list, prefix)
+
+    def _keys_for(self, provider, pool):
+        if pool == "default":
+            return [k for k in self._data if k[0] == provider]
+        key = (provider, pool)
+        return [key] if key in self._data else []
+
+    def range_usd(self, provider, pool, start_ts, end_ts, *, include_start=True):
+        if end_ts < start_ts:
+            return 0.0
+        total = 0.0
+        for key in self._keys_for(provider, pool):
+            ts_list, prefix = self._data[key]
+            lo = bisect_left(ts_list, start_ts) if include_start else bisect_right(ts_list, start_ts)
+            hi = bisect_right(ts_list, end_ts)
+            if hi > lo:
+                total += prefix[hi] - prefix[lo]
+        return total
 
 
 def active_weekly_windows(limits, now=None):
-    """Return {auth_provider: window_start_ts} for providers eligible for live calibration."""
+    """Return {(auth, pool): window_start_ts} for all active weekly quota windows."""
     if not isinstance(limits, dict):
         return {}
     now = time.time() if now is None else now
     out = {}
     for auth, (limits_key, _) in SUBSCRIPTION_PROVIDERS.items():
-        info = _extract_weekly_info(limits.get(limits_key), now)
-        if not info or not info["calibratable"]:
-            continue
-        if info["usedPercent"] < CALIBRATION_MIN_PERCENT:
-            continue
-        window_start = (
-            info["resetsAt"] - WEEK_SECONDS
-            if info["resetsAt"] is not None
-            else now - WEEK_SECONDS
-        )
-        out[auth] = window_start
+        _, pools = extract_weekly_pools(limits.get(limits_key), auth, now=now)
+        for pool, info in pools.items():
+            window_start = (
+                info["windowStart"]
+                if info["windowStart"] is not None
+                else int(now - WEEK_SECONDS)
+            )
+            out[(auth, pool)] = window_start
     return out
 
 
-def _plan_baseline_usd(auth, plan):
-    table = WEEKLY_BUDGET_USD[auth]
+def calibration_earliest_ts(limits=None, limit_samples=None, now=None):
+    """Return earliest prompt timestamp needed for current windows and historical calibration."""
+    now = time.time() if now is None else now
+    cutoff = now - CALIBRATION_MAX_AGE_DAYS * 86400
+    earliest = None
+
+    def consider(ts):
+        nonlocal earliest
+        if ts is None:
+            return
+        if earliest is None or ts < earliest:
+            earliest = ts
+
+    for ws in active_weekly_windows(limits, now=now).values():
+        consider(ws)
+    for sample in limit_samples or ():
+        if not isinstance(sample, dict):
+            continue
+        st = sample.get("sampledAt")
+        if not isinstance(st, (int, float)) or st < cutoff:
+            continue
+        ws = sample.get("windowStart")
+        if isinstance(ws, (int, float)) and ws > 0:
+            consider(ws)
+        else:
+            consider(st - WEEK_SECONDS)
+    return earliest
+
+
+def _plan_baseline_usd(auth, plan, pool="default"):
+    table = WEEKLY_BUDGET_POOL_USD.get((auth, pool)) or WEEKLY_BUDGET_USD[auth]
     if isinstance(plan, str) and plan.strip():
-        norm = re.sub(r"[\s_-]+", " ", plan.strip().lower())
+        norm = _norm_plan(plan)
         if norm in table:
             return table[norm], plan.strip(), True
         for key, value in sorted(table.items(), key=lambda kv: len(kv[0]), reverse=True):
             if key in norm:
                 return value, plan.strip(), True
-    default_usd, default_plan = DEFAULT_WEEKLY_BUDGET[auth]
+    default_usd, default_plan = DEFAULT_WEEKLY_BUDGET_POOL.get(
+        (auth, pool), DEFAULT_WEEKLY_BUDGET[auth]
+    )
     return default_usd, (plan.strip() if isinstance(plan, str) and plan.strip() else default_plan), False
 
 
-def estimate_provider_budget(auth, limits=None, controller_window_usd=None, now=None):
-    """Return heuristic weekly budget model for a subscription auth ('chatgpt' or 'google')."""
+def _cluster_weekly_samples(samples):
+    """Group sorted quota samples into weekly window clusters."""
+    ordered = sorted(samples, key=lambda s: (s["sampledAt"], s["usedPercent"]))
+    windows = []
+    for s in ordered:
+        ts = float(s["sampledAt"])
+        used = float(s["usedPercent"])
+        resets_at = s.get("resetsAt")
+        resets_at = float(resets_at) if isinstance(resets_at, (int, float)) and resets_at > 0 else None
+        ws = s.get("windowStart")
+        ws = float(ws) if isinstance(ws, (int, float)) and ws > 0 else (
+            resets_at - WEEK_SECONDS if resets_at is not None else None
+        )
+
+        joined = False
+        if windows:
+            prev = windows[-1]
+            prev_ts, prev_used = prev["points"][-1]
+            non_decreasing = used + 1.0 >= prev_used
+            if non_decreasing:
+                if resets_at is not None and prev["resetsAt"] is not None:
+                    same_cycle = abs(resets_at - prev["resetsAt"]) <= WINDOW_RESET_CLUSTER_SECONDS
+                elif resets_at is None and prev["resetsAt"] is None:
+                    same_cycle = (ts - prev["points"][0][0]) < WEEK_SECONDS
+                else:
+                    same_cycle = False
+                if same_cycle:
+                    clamped_used = max(prev_used, used)
+                    if prev_used >= 100.0 and clamped_used >= 100.0:
+                        # Keep first timestamp when 100% cap was hit to avoid post-cap overage bias.
+                        pass
+                    elif abs(clamped_used - prev_used) < 1e-4 and abs(ts - prev_ts) < 1e-4:
+                        pass
+                    else:
+                        prev["points"].append((ts, clamped_used))
+                    if resets_at is not None:
+                        prev["resetsAt"] = resets_at
+                        prev["windowStart"] = resets_at - WEEK_SECONDS
+                    joined = True
+        if not joined:
+            windows.append(
+                dict(
+                    resetsAt=resets_at,
+                    windowStart=ws,
+                    points=[(ts, used)],
+                )
+            )
+    return windows
+
+
+def _extract_window_observations(auth, pool, win, baseline_usd, spend_series, is_current):
+    """Extract valid (spend_usd, delta_pct, end_ts, is_current) observations from one weekly window."""
+    points = win["points"]
+    if not points:
+        return []
+    ws = win["windowStart"]
+    min_implied = CALIBRATION_MIN_RATIO * baseline_usd
+
+    # Path A: Whole-window measurement (with leading zero-spend external prefix trimmed).
+    if ws is not None:
+        anchor_ts = ws
+        anchor_used = 0.0
+        include_start = True
+        for t_i, u_i in points:
+            if u_i <= anchor_used:
+                continue
+            if spend_series.range_usd(auth, pool, ws, t_i, include_start=True) <= 1e-9:
+                anchor_ts = t_i
+                anchor_used = u_i
+                include_start = False
+            else:
+                break
+
+        # Prefer latest unsaturated reading if it already covers >= CALIBRATION_MIN_PERCENT.
+        best_end = points[-1]
+        for t_i, u_i in reversed(points):
+            if u_i < 99.999 and (u_i - anchor_used) >= CALIBRATION_MIN_PERCENT:
+                if spend_series.range_usd(auth, pool, anchor_ts, t_i, include_start=include_start) > 0:
+                    best_end = (t_i, u_i)
+                    break
+
+        t_end, u_end = best_end
+        delta_pct = u_end - anchor_used
+        if delta_pct >= CALIBRATION_MIN_PERCENT:
+            spend = spend_series.range_usd(auth, pool, anchor_ts, t_end, include_start=include_start)
+            if spend > 0 and (spend / (delta_pct / 100.0)) >= min_implied:
+                return [(spend, delta_pct, t_end, is_current)]
+
+    # Path B: Disjoint >= 5% sub-intervals (fallback when external usage contaminated part of the week,
+    # or when windowStart is unknown).
+    if ws is None and len(points) == 1:
+        t_only, u_only = points[0]
+        if u_only >= CALIBRATION_MIN_PERCENT:
+            spend = spend_series.range_usd(auth, pool, t_only - WEEK_SECONDS, t_only, include_start=True)
+            if spend > 0 and (spend / (u_only / 100.0)) >= min_implied:
+                return [(spend, u_only, t_only, is_current)]
+        return []
+
+    observations = []
+    if ws is not None:
+        anchor_ts, anchor_used, include_start = ws, 0.0, True
+        start_idx = 0
+    else:
+        anchor_ts, anchor_used, include_start = points[0][0], points[0][1], False
+        start_idx = 1
+
+    for t_i, u_i in points[start_idx:]:
+        delta = u_i - anchor_used
+        if delta <= 0:
+            continue
+        spend = spend_series.range_usd(auth, pool, anchor_ts, t_i, include_start=include_start)
+        if spend <= 1e-9:
+            anchor_ts, anchor_used, include_start = t_i, u_i, False
+            continue
+        if delta >= CALIBRATION_MIN_PERCENT:
+            implied = spend / (delta / 100.0)
+            if implied >= min_implied:
+                observations.append((spend, delta, t_i, is_current))
+            anchor_ts, anchor_used, include_start = t_i, u_i, False
+
+    return observations
+
+
+def _calibrate_from_samples(
+    auth,
+    pool,
+    baseline_usd,
+    current_plan,
+    samples,
+    spend_series,
+    now,
+    current_resets_at=None,
+):
+    """Calibrate weekly USD budget from current + historical quota samples."""
+    if not samples or spend_series is None:
+        return None
+    cutoff = now - CALIBRATION_MAX_AGE_DAYS * 86400
+    cur_plan_norm = _norm_plan(current_plan)
+
+    filtered = []
+    for s in samples:
+        if not isinstance(s, dict):
+            continue
+        if s.get("provider") != auth or s.get("pool") != pool:
+            continue
+        st = s.get("sampledAt")
+        used = s.get("usedPercent")
+        if not isinstance(st, (int, float)) or not isinstance(used, (int, float)):
+            continue
+        if st < cutoff or st > now + 300:
+            continue
+        if used < 0 or used > 100:
+            continue
+        s_plan_norm = _norm_plan(s.get("plan"))
+        if cur_plan_norm and s_plan_norm and s_plan_norm != cur_plan_norm:
+            continue
+        filtered.append(s)
+
+    if not filtered:
+        return None
+
+    clusters = _cluster_weekly_samples(filtered)
+    valid_obs = []
+    contributing_windows = set()
+    for idx, win in enumerate(clusters):
+        w_reset = win["resetsAt"]
+        is_current = bool(
+            (
+                current_resets_at is not None
+                and w_reset is not None
+                and abs(w_reset - current_resets_at) <= WINDOW_RESET_CLUSTER_SECONDS
+            )
+            or (w_reset is not None and w_reset > now)
+        )
+        obs = _extract_window_observations(auth, pool, win, baseline_usd, spend_series, is_current)
+        if obs:
+            contributing_windows.add(idx)
+            valid_obs.extend(obs)
+
+    if not valid_obs:
+        return None
+
+    num = 0.0
+    den = 0.0
+    used_current = False
+    for spend, delta_pct, end_ts, is_current in valid_obs:
+        age_days = max(0.0, (now - end_ts) / 86400.0)
+        weight = 1.0 if is_current else (0.5 ** (age_days / CALIBRATION_HALF_LIFE_DAYS))
+        num += weight * spend
+        den += weight * (delta_pct / 100.0)
+        if is_current:
+            used_current = True
+
+    if den <= 0:
+        return None
+    return dict(
+        estimatedWeeklyUsd=round(num / den, 2),
+        calibratedWeeks=len(contributing_windows),
+        calibratedSamples=len(valid_obs),
+        calibratedFromHistory=not used_current,
+    )
+
+
+def estimate_provider_budget(
+    auth,
+    limits=None,
+    controller_window_usd=None,
+    now=None,
+    *,
+    pool="default",
+    limit_samples=None,
+    spend_series=None,
+):
+    """Return heuristic weekly budget model for a subscription (auth, pool)."""
     if auth not in SUBSCRIPTION_PROVIDERS:
         return None
     now = time.time() if now is None else now
     limits_key, label = SUBSCRIPTION_PROVIDERS[auth]
-    info = _extract_weekly_info((limits or {}).get(limits_key), now)
-    plan_raw = info["plan"] if info else None
-    baseline_usd, plan_label, matched_plan = _plan_baseline_usd(auth, plan_raw)
+    provider_limits = (limits or {}).get(limits_key)
+    plan_raw, pools = extract_weekly_pools(provider_limits, auth, now=now)
+
+    # Resolve matching pool info (if provider only has a single "default" pool, reuse it).
+    info = pools.get(pool)
+    resolved_pool = pool
+    if info is None and pool != "default" and "default" in pools and len(pools) == 1:
+        info = pools["default"]
+        resolved_pool = "default"
+
+    # Fall back to most recent compatible sample's plan if live limits are absent or omit plan.
+    if not plan_raw and limit_samples:
+        for s in reversed(limit_samples):
+            if (
+                isinstance(s, dict)
+                and s.get("provider") == auth
+                and s.get("pool") in (pool, resolved_pool)
+                and isinstance(s.get("plan"), str)
+                and s["plan"].strip()
+            ):
+                plan_raw = s["plan"].strip()
+                break
+
+    baseline_usd, plan_label, matched_plan = _plan_baseline_usd(auth, plan_raw, pool=resolved_pool)
 
     resets_at = info["resetsAt"] if info else None
     live_used = info["usedPercent"] if info else None
+    live_used_exact = info["usedPercentExact"] if info else None
     window_start = int(resets_at - WEEK_SECONDS) if resets_at is not None else int(now - WEEK_SECONDS)
+
+    # Combine historical samples with current live reading (if not already present).
+    combined_samples = list(limit_samples or ())
+    if info and info["calibratable"] and live_used_exact is not None:
+        raw_fetched = (limits or {}).get("fetchedAt")
+        live_ts = (
+            float(raw_fetched)
+            if isinstance(raw_fetched, (int, float)) and raw_fetched > 0
+            else float(now)
+        )
+        # If fetchedAt is integer seconds and coincides with now, avoid subsecond truncation.
+        if isinstance(raw_fetched, int) and abs(now - raw_fetched) < 2.0:
+            live_ts = max(live_ts, float(now))
+        already = any(
+            isinstance(s, dict)
+            and s.get("provider") == auth
+            and s.get("pool") == resolved_pool
+            and abs(float(s.get("sampledAt", 0)) - live_ts) < 60
+            and abs(float(s.get("usedPercent", -1)) - live_used_exact) < 1e-3
+            and (
+                (s.get("resetsAt") is None and resets_at is None)
+                or (
+                    isinstance(s.get("resetsAt"), (int, float))
+                    and resets_at is not None
+                    and abs(s["resetsAt"] - resets_at) <= WINDOW_RESET_CLUSTER_SECONDS
+                )
+            )
+            for s in combined_samples
+        )
+        if not already:
+            combined_samples.append(
+                dict(
+                    provider=auth,
+                    pool=resolved_pool,
+                    groupName=info["groupName"],
+                    plan=plan_raw,
+                    sampledAt=live_ts,
+                    windowStart=info["windowStart"],
+                    resetsAt=resets_at,
+                    usedPercent=live_used_exact,
+                )
+            )
 
     estimated_usd = baseline_usd
     source = "plan" if matched_plan else "default"
-    ctrl_usd = (
-        controller_window_usd.get(auth)
-        if isinstance(controller_window_usd, dict)
-        else None
+    calibrated_weeks = 0
+    calibrated_samples = 0
+    calibrated_from_history = False
+
+    ctrl_usd = None
+    if spend_series is not None:
+        ctrl_usd = spend_series.range_usd(auth, resolved_pool, window_start, now, include_start=True)
+    elif isinstance(controller_window_usd, dict):
+        if (auth, resolved_pool) in controller_window_usd:
+            ctrl_usd = controller_window_usd[(auth, resolved_pool)]
+        elif auth in controller_window_usd:
+            ctrl_usd = controller_window_usd[auth]
+
+    cal = _calibrate_from_samples(
+        auth,
+        resolved_pool,
+        baseline_usd,
+        plan_raw,
+        combined_samples,
+        spend_series,
+        now,
+        current_resets_at=resets_at,
     )
-    if (
-        info
+    if cal is not None:
+        estimated_usd = cal["estimatedWeeklyUsd"]
+        source = "calibrated"
+        calibrated_weeks = cal["calibratedWeeks"]
+        calibrated_samples = cal["calibratedSamples"]
+        calibrated_from_history = cal["calibratedFromHistory"]
+    elif (
+        spend_series is None
+        and info
         and info["calibratable"]
-        and live_used is not None
-        and live_used >= CALIBRATION_MIN_PERCENT
+        and live_used_exact is not None
+        and live_used_exact >= CALIBRATION_MIN_PERCENT
         and isinstance(ctrl_usd, (int, float))
         and ctrl_usd > 0
     ):
-        implied = ctrl_usd / (live_used / 100.0)
+        implied = ctrl_usd / (live_used_exact / 100.0)
         if implied >= CALIBRATION_MIN_RATIO * baseline_usd:
             estimated_usd = round(implied, 2)
             source = "calibrated"
+            calibrated_weeks = 1
+            calibrated_samples = 1
+            calibrated_from_history = False
+
+    pool_label = None
+    if resolved_pool != "default":
+        group_name = info["groupName"] if info else None
+        if not group_name and limit_samples:
+            for s in reversed(limit_samples):
+                if (
+                    isinstance(s, dict)
+                    and s.get("provider") == auth
+                    and s.get("pool") == resolved_pool
+                    and isinstance(s.get("groupName"), str)
+                    and s["groupName"].strip()
+                ):
+                    group_name = s["groupName"].strip()
+                    break
+        pool_label = group_name or POOL_LABELS.get((auth, resolved_pool))
 
     return dict(
         provider=auth,
+        pool=resolved_pool,
+        poolLabel=pool_label,
         label=label,
         plan=plan_label,
         estimatedWeeklyUsd=estimated_usd,
         source=source,
+        calibratedWeeks=calibrated_weeks,
+        calibratedSamples=calibrated_samples,
+        calibratedFromHistory=calibrated_from_history,
         windowStart=window_start,
         windowResetAt=resets_at,
         liveUsedPercent=live_used,
@@ -713,6 +1258,8 @@ def report(
     chat_meta=None,
     limits=None,
     controller_window_usd=None,
+    limit_samples=None,
+    spend_series=None,
     context_override=None,
 ):
     now = time.time() if now is None else now
@@ -826,6 +1373,8 @@ def report(
         chat_meta=chat_meta,
         limits=limits,
         controller_window_usd=controller_window_usd,
+        limit_samples=limit_samples,
+        spend_series=spend_series,
         window_usage=window_usage,
     )
 
@@ -840,6 +1389,8 @@ def _finalize_report(
     chat_meta,
     limits,
     controller_window_usd,
+    limit_samples,
+    spend_series,
     window_usage,
 ):
     for item in prompts:
@@ -850,15 +1401,55 @@ def _finalize_report(
             compacted=bool(item.get("compacted")),
         )
 
-    # Compute API-equivalent costs and weekly budget shares.
-    budget_models = {}
-    for auth in SUBSCRIPTION_PROVIDERS:
-        budget_models[auth] = estimate_provider_budget(
-            auth,
-            limits=limits,
-            controller_window_usd=controller_window_usd,
-            now=now,
+    # Determine available pools per subscription provider from live limits + historical samples.
+    available_pools = {auth: set() for auth in SUBSCRIPTION_PROVIDERS}
+    for auth, (limits_key, _) in SUBSCRIPTION_PROVIDERS.items():
+        _, pools = extract_weekly_pools((limits or {}).get(limits_key), auth, now=now)
+        available_pools[auth].update(pools.keys())
+    for s in limit_samples or ():
+        if isinstance(s, dict) and s.get("provider") in available_pools and s.get("pool"):
+            available_pools[s["provider"]].add(s["pool"])
+
+    # Price prompts first so we can build a fallback local SpendSeries if caller didn't pass one.
+    priced_items = []
+    local_entries = {}
+    for item in prompts:
+        cid = item["chatId"]
+        meta = chat_meta.get(cid) or {}
+        auth = item.get("auth") or meta.get("auth")
+        cost = (
+            prompt_cost(item["usage"], model=item.get("model"), auth=auth)
+            if item["usage"] is not None
+            else None
         )
+        pool = (
+            model_quota_pool(auth, item.get("model"), available_pools=available_pools.get(auth))
+            if auth in SUBSCRIPTION_PROVIDERS
+            else None
+        )
+        priced_items.append((item, auth, pool, cost))
+        if cost is not None and auth in SUBSCRIPTION_PROVIDERS:
+            local_entries.setdefault((auth, pool), []).append((item["time"], cost["usd"]))
+
+    effective_series = spend_series
+    if effective_series is None and controller_window_usd is None and (limit_samples or limits):
+        effective_series = SpendSeries(local_entries)
+
+    budget_models = {}
+
+    def get_budget_model(auth, pool):
+        key = (auth, pool)
+        if key not in budget_models:
+            budget_models[key] = estimate_provider_budget(
+                auth,
+                limits=limits,
+                controller_window_usd=controller_window_usd,
+                now=now,
+                pool=pool,
+                limit_samples=limit_samples,
+                spend_series=effective_series,
+            )
+        return budget_models[key]
 
     cost_totals = {
         "totalUsd": 0.0,
@@ -870,19 +1461,16 @@ def _finalize_report(
     priced_prompts = 0
     fallback_prompts = 0
     unpriced_prompts = 0
-    provider_usd = {auth: 0.0 for auth in SUBSCRIPTION_PROVIDERS}
-    provider_window_usd = {auth: 0.0 for auth in SUBSCRIPTION_PROVIDERS}
-    provider_seen = set()
+    pool_usd = {}
+    pool_window_usd = {}
+    pools_seen = set()
     api_key_usd = 0.0
     chat_buckets = {}
     model_buckets = {}
     purpose_buckets = {}
 
-    for item in prompts:
+    for item, auth, pool, cost in priced_items:
         cid = item["chatId"]
-        meta = chat_meta.get(cid) or {}
-        auth = item.get("auth") or meta.get("auth")
-        cost = prompt_cost(item["usage"], model=item.get("model"), auth=auth) if item["usage"] is not None else None
         item["cost"] = cost
         item["weeklyBudgetPercent"] = None
 
@@ -897,11 +1485,12 @@ def _finalize_report(
                 cost_totals["cachedWriteUsd"] += cost["cachedWriteUsd"]
                 cost_totals["outputUsd"] += cost["outputUsd"]
                 if auth in SUBSCRIPTION_PROVIDERS:
-                    provider_seen.add(auth)
-                    bm = budget_models[auth]
-                    provider_usd[auth] += cost["usd"]
+                    bm = get_budget_model(auth, pool)
+                    key = (auth, bm["pool"])
+                    pools_seen.add(key)
+                    pool_usd[key] = pool_usd.get(key, 0.0) + cost["usd"]
                     if item["time"] >= bm["windowStart"]:
-                        provider_window_usd[auth] += cost["usd"]
+                        pool_window_usd[key] = pool_window_usd.get(key, 0.0) + cost["usd"]
                     item["weeklyBudgetPercent"] = round(
                         (cost["usd"] / bm["estimatedWeeklyUsd"]) * 100.0, 3
                     )
@@ -952,6 +1541,8 @@ def _finalize_report(
                     costUsd=None,
                     weeklyBudgetPercent=None,
                     lastTime=None,
+                    _exactPct=0.0,
+                    _hasPct=False,
                 ),
             )
             bucket["prompts"] += 1
@@ -963,24 +1554,43 @@ def _finalize_report(
             if cost is not None:
                 bucket["costUsd"] = round((bucket["costUsd"] or 0.0) + cost["usd"], 6)
                 if auth in SUBSCRIPTION_PROVIDERS:
-                    bm = budget_models[auth]
-                    bucket["weeklyBudgetPercent"] = round(
-                        (bucket["costUsd"] / bm["estimatedWeeklyUsd"]) * 100.0, 2
-                    )
+                    bm = get_budget_model(auth, pool)
+                    bucket["_exactPct"] += (cost["usd"] / bm["estimatedWeeklyUsd"]) * 100.0
+                    bucket["_hasPct"] = True
+                    bucket["weeklyBudgetPercent"] = round(bucket["_exactPct"], 2)
+
+    for bucket in chat_buckets.values():
+        bucket.pop("_exactPct", None)
+        bucket.pop("_hasPct", None)
 
     # Include subscription provider metadata even if chat has 0 priced prompts yet (in chat scope).
     if chat_id is not None:
-        chat_auth = (chat_meta.get(chat_id) or {}).get("auth")
-        if chat_auth in SUBSCRIPTION_PROVIDERS and not provider_seen:
-            provider_seen.add(chat_auth)
+        meta = chat_meta.get(chat_id) or {}
+        chat_auth = meta.get("auth")
+        if chat_auth in SUBSCRIPTION_PROVIDERS and not pools_seen:
+            pool = model_quota_pool(
+                chat_auth, meta.get("model"), available_pools=available_pools.get(chat_auth)
+            )
+            bm = get_budget_model(chat_auth, pool)
+            pools_seen.add((chat_auth, bm["pool"]))
+
+    pool_order = {"default": 0, "gemini": 0, "partner": 1, "spark": 1}
+    ordered_keys = sorted(
+        pools_seen,
+        key=lambda k: (0 if k[0] == "chatgpt" else 1, pool_order.get(k[1], 2), k[1]),
+    )
+    provider_pool_counts = {}
+    for auth, _ in ordered_keys:
+        provider_pool_counts[auth] = provider_pool_counts.get(auth, 0) + 1
 
     weekly_providers = []
-    for auth in ("chatgpt", "google"):
-        if auth not in provider_seen:
-            continue
-        bm = budget_models[auth]
-        usd = round(provider_usd[auth], 6)
-        win_usd = round(provider_window_usd[auth], 6)
+    for auth, pool in ordered_keys:
+        bm = dict(get_budget_model(auth, pool))
+        if provider_pool_counts.get(auth, 0) > 1 and bm.get("poolLabel"):
+            base_short = "Antigravity" if auth == "google" else "ChatGPT"
+            bm["label"] = f"{base_short} · {bm['poolLabel']}"
+        usd = round(pool_usd.get((auth, pool), 0.0), 6)
+        win_usd = round(pool_window_usd.get((auth, pool), 0.0), 6)
         weekly_providers.append(
             dict(
                 **bm,
@@ -1049,6 +1659,8 @@ def report_from_records(
     chat_meta=None,
     limits=None,
     controller_window_usd=None,
+    limit_samples=None,
+    spend_series=None,
     window_usage=None,
 ):
     now = time.time() if now is None else now
@@ -1090,5 +1702,7 @@ def report_from_records(
         chat_meta=chat_meta,
         limits=limits,
         controller_window_usd=controller_window_usd,
+        limit_samples=limit_samples,
+        spend_series=spend_series,
         window_usage=window_usage,
     )

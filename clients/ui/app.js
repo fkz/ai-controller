@@ -2734,8 +2734,19 @@ function formatBudgetPercent(pct){
 }
 function budgetSourceNote(provider){
   const weekly=Math.round(provider.estimatedWeeklyUsd).toLocaleString('de-DE')+' $/Woche'
+  const details=[]
+  if(provider.plan)details.push(provider.plan)
+  details.push('≈ '+weekly)
+  const detailText=details.join(' · ')
   if(provider.source==='calibrated'){
-    return 'Kalibriert aus aktuellem Wochenfenster ('+(provider.plan?provider.plan+' · ':'')+'≈ '+weekly+')'
+    const weeks=Number.isFinite(provider.calibratedWeeks)?provider.calibratedWeeks:0
+    if(weeks>1){
+      return 'Kalibriert aus '+weeks+' Wochenfenstern ('+detailText+')'
+    }
+    if(provider.calibratedFromHistory){
+      return 'Kalibriert aus früherem Wochenfenster ('+detailText+')'
+    }
+    return 'Kalibriert aus aktuellem Wochenfenster ('+detailText+')'
   }
   if(provider.source==='plan'){
     return 'Heuristik für '+provider.plan+' (≈ '+weekly+' API-Äquivalent)'
@@ -2817,7 +2828,13 @@ function usageViewNodes(data,p){
     for(const prov of providers){
       const card=el('div','','usage-card')
       const head=el('div','','usage-card-head')
-      head.append(el('span',providers.length>1?'Wochenbudget · '+prov.label:'Wochenbudget (Heuristik)','usage-card-label'))
+      const provTitle=prov.poolLabel&&!String(prov.label||'').includes(prov.poolLabel)
+        ? prov.label+' · '+prov.poolLabel
+        : prov.label
+      const cardTitle=providers.length>1
+        ? 'Wochenbudget · '+provTitle
+        : (prov.poolLabel ? 'Wochenbudget · '+prov.poolLabel : 'Wochenbudget (Heuristik)')
+      head.append(el('span',cardTitle,'usage-card-label'))
       if(prov.plan)head.append(el('span',prov.plan,'quota-badge'))
       card.append(head)
       const pct=Number.isFinite(prov.percent)?prov.percent:null

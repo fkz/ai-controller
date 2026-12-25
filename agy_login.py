@@ -173,14 +173,21 @@ def parse_limits(payload):
                 continue
             frac = bucket.get("remaining_fraction")
             used = None
+            used_exact = None
             if isinstance(frac, (int, float)) and not isinstance(frac, bool):
                 clamped = max(0.0, min(1.0, float(frac)))
-                used = max(0, min(100, round((1.0 - clamped) * 100)))
+                used_exact = round((1.0 - clamped) * 100.0, 4)
+                used = max(0, min(100, round(used_exact)))
             entry = dict(
                 label=_bucket_label(bucket),
                 usedPercent=used,
                 resetsAt=_parse_reset(bucket.get("reset_time")),
             )
+            if used_exact is not None:
+                entry["usedPercentExact"] = used_exact
+            bid = (bucket.get("id") or "").strip()
+            if bid:
+                entry["bucketId"] = bid
             if bucket.get("disabled"):
                 entry["disabled"] = True
             amount = bucket.get("remaining_amount")
@@ -190,13 +197,22 @@ def parse_limits(payload):
                 entry["description"] = str(bucket["description"])
             windows.append(entry)
         item = dict(name=(group.get("name") or "").strip() or "Antigravity", windows=windows)
+        gid = (group.get("id") or "").strip()
+        if gid:
+            item["id"] = gid
+        raw_models = group.get("models")
+        if isinstance(raw_models, list):
+            group_models = [m.strip() for m in raw_models if isinstance(m, str) and m.strip()]
+            if group_models:
+                item["models"] = group_models
         if group.get("description"):
             item["description"] = str(group["description"])
         if windows or item.get("description"):
             groups.append(item)
     out = dict(state="connected", groups=groups)
-    if data.get("plan"):
-        out["plan"] = str(data["plan"])
+    plan_val = data.get("plan") or data.get("plan_name") or data.get("tier")
+    if isinstance(plan_val, str) and plan_val.strip():
+        out["plan"] = plan_val.strip()
     if data.get("description"):
         out["description"] = str(data["description"])
     return out

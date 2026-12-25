@@ -66,15 +66,41 @@ models_lock = threading.Lock()
 antigravity_models_cache = {}
 
 
-def invalidate_limits(clear_persisted=True):
+def invalidate_limits_cache():
+    """Expire the short-lived /limits HTTP cache without discarding persisted history."""
+    global limits_cache, weekly_spend_cache
+    limits_cache = None
+    weekly_spend_cache = None
+
+
+def invalidate_limits(clear_persisted=True, provider=None):
     global limits_cache, last_known_limits, weekly_spend_cache
     limits_cache = None
-    last_known_limits = None
     weekly_spend_cache = None
+    if provider in ("chatgpt", "google"):
+        limits_key = "chatgpt" if provider == "chatgpt" else "antigravity"
+        if isinstance(last_known_limits, dict):
+            updated = dict(last_known_limits)
+            updated.pop(limits_key, None)
+            last_known_limits = updated if any(k in updated for k in ("chatgpt", "antigravity")) else None
+        if clear_persisted and db is not None:
+            with contextlib.suppress(sqlite3.Error):
+                with db_lock, db:
+                    if last_known_limits:
+                        db.execute(
+                            "INSERT OR REPLACE INTO controller_meta(key, value) VALUES('limits', ?)",
+                            (json.dumps(last_known_limits),),
+                        )
+                    else:
+                        db.execute("DELETE FROM controller_meta WHERE key='limits'")
+                    db.execute("DELETE FROM usage_limit_samples WHERE provider=?", (provider,))
+        return
+    last_known_limits = None
     if clear_persisted and db is not None:
         with contextlib.suppress(sqlite3.Error):
             with db_lock, db:
                 db.execute("DELETE FROM controller_meta WHERE key='limits'")
+                db.execute("DELETE FROM usage_limit_samples")
 
 
 def invalidate_models(auth=None):
@@ -176,7 +202,58 @@ def read_antigravity_models(auth, refresh=False):
     return {m: list(efforts.get(m, [])) for m in models_list}
 
 
-def _persist_limits(payload):
+LIMIT_SAMPLES_RETENTION_DAYS = 180
+
+
+def _record_limit_samples_locked(payload, sampled_at=None):
+    """Persist new weekly quota observations into usage_limit_samples (caller holds db_lock + tx)."""
+    global weekly_spend_cache
+    samples = usage.extract_weekly_samples(payload, sampled_at=sampled_at)
+    if not samples:
+        return False
+    inserted = False
+    for s in samples:
+        prev = db.execute(
+            "SELECT plan, resets_at, used_percent FROM usage_limit_samples "
+            "WHERE provider=? AND pool=? ORDER BY sampled_at DESC, id DESC LIMIT 1",
+            (s["provider"], s["pool"]),
+        ).fetchone()
+        if prev is not None:
+            prev_plan, prev_reset, prev_used = prev
+            same_plan = usage._norm_plan(prev_plan) == usage._norm_plan(s["plan"])
+            cur_reset = s["resetsAt"]
+            if prev_reset is None and cur_reset is None:
+                same_cycle = True
+            elif prev_reset is not None and cur_reset is not None:
+                same_cycle = abs(prev_reset - cur_reset) <= usage.WINDOW_RESET_CLUSTER_SECONDS
+            else:
+                same_cycle = False
+            if same_plan and same_cycle and abs(prev_used - s["usedPercent"]) < 1e-3:
+                continue
+        db.execute(
+            "INSERT INTO usage_limit_samples("
+            "provider, pool, group_name, plan, sampled_at, window_start, resets_at, used_percent"
+            ") VALUES(?,?,?,?,?,?,?,?)",
+            (
+                s["provider"],
+                s["pool"],
+                s["groupName"],
+                s["plan"],
+                s["sampledAt"],
+                s["windowStart"],
+                s["resetsAt"],
+                s["usedPercent"],
+            ),
+        )
+        inserted = True
+    if inserted:
+        cutoff = time.time() - LIMIT_SAMPLES_RETENTION_DAYS * 86400
+        db.execute("DELETE FROM usage_limit_samples WHERE sampled_at < ?", (cutoff,))
+        weekly_spend_cache = None
+    return inserted
+
+
+def _persist_limits(payload, sampled_at=None):
     global last_known_limits
     if not isinstance(payload, dict):
         return
@@ -194,6 +271,7 @@ def _persist_limits(payload):
                     "INSERT OR REPLACE INTO controller_meta(key, value) VALUES('limits', ?)",
                     (json.dumps(merged),),
                 )
+                _record_limit_samples_locked(payload, sampled_at=sampled_at)
 
 
 def _load_persisted_limits():
@@ -209,10 +287,43 @@ def _load_persisted_limits():
             parsed = json.loads(row[0])
             if isinstance(parsed, dict):
                 last_known_limits = parsed
+                with contextlib.suppress(sqlite3.Error):
+                    with db_lock, db:
+                        has_any = db.execute("SELECT 1 FROM usage_limit_samples LIMIT 1").fetchone()
+                        if not has_any:
+                            _record_limit_samples_locked(parsed)
                 return parsed
     except (sqlite3.Error, ValueError):
         pass
     return None
+
+
+def _load_limit_samples(now):
+    if db is None:
+        return []
+    cutoff = now - usage.CALIBRATION_MAX_AGE_DAYS * 86400
+    try:
+        with db_lock:
+            rows = db.execute(
+                "SELECT provider, pool, group_name, plan, sampled_at, window_start, resets_at, used_percent "
+                "FROM usage_limit_samples WHERE sampled_at >= ? ORDER BY sampled_at ASC, id ASC",
+                (cutoff,),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [
+        dict(
+            provider=r[0],
+            pool=r[1],
+            groupName=r[2],
+            plan=r[3],
+            sampledAt=r[4],
+            windowStart=r[5],
+            resetsAt=r[6],
+            usedPercent=r[7],
+        )
+        for r in rows
+    ]
 
 
 def _project_chat_meta(p):
@@ -578,9 +689,9 @@ def sync_usage_index():
     return max_seq
 
 
-def _compute_weekly_spend_from_rows(rows, windows, all_projs):
+def _build_spend_series_from_rows(rows, all_projs):
     chat_auth_cache = {}
-    totals = {k: 0.0 for k in windows}
+    entries = {}
     for pid, cid, ts, model, row_auth, usage_json in rows:
         proj = all_projs.get(pid)
         if not proj:
@@ -593,16 +704,20 @@ def _compute_weekly_spend_from_rows(rows, windows, all_projs):
             if auth is None:
                 auth = chat_auth(proj, cid)
                 chat_auth_cache[key] = auth
-        if auth not in windows or ts < windows[auth]:
+        if auth not in usage.SUBSCRIPTION_PROVIDERS:
             continue
         try:
             counts = json.loads(usage_json)
         except ValueError:
             continue
         cost = usage.prompt_cost(counts, model=model, auth=auth)
-        if cost is not None:
-            totals[auth] += cost["usd"]
-    return {k: round(v, 6) for k, v in totals.items()}
+        if cost is None:
+            continue
+        pool = usage.model_quota_pool(
+            auth, model, available_pools={"spark"} if auth == "chatgpt" else None
+        )
+        entries.setdefault((auth, pool), []).append((ts, cost["usd"]))
+    return usage.SpendSeries(entries)
 
 
 def _weekly_spend_auth_sig(all_projs):
@@ -620,31 +735,22 @@ def _weekly_spend_auth_sig(all_projs):
     )
 
 
-def _weekly_spend_cached(windows, all_projs, last_seq):
+def _spend_series_cached(earliest_ts, all_projs, last_seq):
     global weekly_spend_cache
-    cache_key = (last_seq, tuple(sorted(windows.items())), _weekly_spend_auth_sig(all_projs))
+    bucket_start = int(earliest_ts)
+    cache_key = (last_seq, bucket_start, _weekly_spend_auth_sig(all_projs))
     cached = weekly_spend_cache
     if cached and cached[0] == cache_key:
-        return dict(cached[1])
+        return cached[1]
     with db_lock:
         rows = db.execute(
             "SELECT project, chat, ts, model, auth, usage_json FROM usage_prompts "
             "WHERE ts >= ? AND usage_json IS NOT NULL",
-            (min(windows.values()),),
+            (bucket_start,),
         ).fetchall()
-    totals = _compute_weekly_spend_from_rows(rows, windows, all_projs)
-    weekly_spend_cache = (cache_key, totals)
-    return dict(totals)
-
-
-def _controller_weekly_spend(limits, now):
-    windows = usage.active_weekly_windows(limits, now=now)
-    if not windows:
-        return {}
-    all_projs = projects()
-    with db_lock:
-        last_seq = sync_usage_index()
-    return _weekly_spend_cached(windows, all_projs, last_seq)
+    series = _build_spend_series_from_rows(rows, all_projs)
+    weekly_spend_cache = (cache_key, series)
+    return series
 
 
 def _historical_context_usage(pid, cid, model=None, auth=None):
@@ -663,8 +769,9 @@ def project_usage(p, chat_id=None, now=None):
     now = time.time() if now is None else now
     pid = p["id"]
     limits_snap = last_known_limits
-    windows = usage.active_weekly_windows(limits_snap, now=now) if limits_snap else {}
-    all_projs = projects() if windows else None
+    limit_samples = _load_limit_samples(now)
+    earliest_ts = usage.calibration_earliest_ts(limits_snap, limit_samples, now=now)
+    all_projs = projects() if earliest_ts is not None else None
     context_override = None
     if chat_id is not None:
         with admission:
@@ -703,10 +810,10 @@ def project_usage(p, chat_id=None, now=None):
                 (pid, chat_id),
             ).fetchone()
 
-    ctrl_spend = (
-        _weekly_spend_cached(windows, all_projs, last_seq)
-        if windows
-        else {}
+    spend_series = (
+        _spend_series_cached(earliest_ts, all_projs, last_seq)
+        if earliest_ts is not None
+        else None
     )
     chat_meta = _project_chat_meta(p)
     records = []
@@ -748,7 +855,8 @@ def project_usage(p, chat_id=None, now=None):
         chat_id=chat_id,
         chat_meta=chat_meta,
         limits=limits_snap,
-        controller_window_usd=ctrl_spend,
+        limit_samples=limit_samples,
+        spend_series=spend_series,
         window_usage=window_usage,
     )
 
@@ -762,12 +870,15 @@ def read_limits(refresh=False):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             chatgpt = pool.submit(account.limits)
             antigravity = pool.submit(agy_login.limits)
+            cg_res = chatgpt.result()
+            ag_res = antigravity.result()
+            sampled_at = time.time()
             payload = dict(
-                fetchedAt=int(time.time()),
-                chatgpt=chatgpt.result(),
-                antigravity=antigravity.result(),
+                fetchedAt=int(sampled_at),
+                chatgpt=cg_res,
+                antigravity=ag_res,
             )
-        _persist_limits(payload)
+        _persist_limits(payload, sampled_at=sampled_at)
         if (
             payload["chatgpt"].get("state") != "error"
             and payload["antigravity"].get("state") != "error"
@@ -1249,6 +1360,19 @@ def init():
             PRIMARY KEY(project, chat)
         );
         CREATE TABLE IF NOT EXISTS usage_meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS usage_limit_samples(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT NOT NULL,
+            pool TEXT NOT NULL,
+            group_name TEXT,
+            plan TEXT,
+            sampled_at REAL NOT NULL,
+            window_start REAL,
+            resets_at REAL,
+            used_percent REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS usage_limit_samples_lookup
+            ON usage_limit_samples(provider, pool, sampled_at DESC);
     """
     )
 
@@ -3069,7 +3193,7 @@ def _trigger_chat_from_script(
                             [],
                         )
                     finally:
-                        invalidate_limits()
+                        invalidate_limits_cache()
                         with writer(pid):
                             notify_completed = touch(pid, cid)
                 if notify_completed:
@@ -6992,7 +7116,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, agy_login.status())
                 if body.get("action") == "logout" and active:
                     raise Conflict("Bitte laufende Aufträge abwarten.")
-                invalidate_limits()
+                invalidate_limits(provider="google")
                 invalidate_models("google")
                 return self.reply(200, agy_login.manage(body.get("action"), body.get("code")))
             if parts == ["projects", "settings"]:
@@ -7042,12 +7166,12 @@ class Handler(BaseHTTPRequestHandler):
                         },
                     )
                 if body.get("action") == "login":
-                    invalidate_limits()
+                    invalidate_limits(provider="chatgpt")
                     return self.reply(200, account.login())
                 if body.get("action") == "logout":
                     if any(lock.locked() for lock in list(locks.values())):
                         raise Conflict("Project busy")
-                    invalidate_limits()
+                    invalidate_limits(provider="chatgpt")
                     return self.reply(200, account.logout())
                 return self.reply(400, {"error": "Unknown action"})
             if parts == ["projects"]:
@@ -7694,7 +7818,7 @@ class Handler(BaseHTTPRequestHandler):
                         result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode, turn_images)
                         completed = cid
                     finally:
-                        invalidate_limits()
+                        invalidate_limits_cache()
                         with writer(pid):
                             notify_completed = touch(pid, completed)
                 elif action in ("start", "stop"):

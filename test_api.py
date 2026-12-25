@@ -1171,6 +1171,307 @@ class Lifecycle(unittest.TestCase):
         api.invalidate_limits()
         self.assertIsNone(api._load_persisted_limits())
 
+    def test_usage_google_two_weekly_pools_and_multi_week_calibration(self):
+        now = 2_000_000_000.0
+        week = 7 * 86400
+        # Two earlier weeks + current week
+        w1_reset = int(now - week)
+        w1_start = w1_reset - week
+        w2_reset = int(now)
+        w2_start = w2_reset - week
+        w3_reset = int(now + week)
+        w3_start = w3_reset - week
+
+        p = self.call("", {"name": "agy-multi", "auth": "google"}, 201)
+        pid = p["id"]
+        c_claude = self.call(f"/{pid}/chats", {"name": "Claude Chat", "auth": "google"}, 201)
+        cid_claude = c_claude["id"]
+
+        def insert_prompt(cid, ts, model, input_tokens):
+            with api.db_lock, api.db:
+                api.db.execute(
+                    "INSERT INTO events(project, chat, ts, body) VALUES(?,?,?,?)",
+                    (pid, cid, ts, json.dumps({"role": "user", "text": "x", "model": model, "auth": "google"})),
+                )
+                api.db.execute(
+                    "INSERT INTO events(project, chat, ts, body) VALUES(?,?,?,?)",
+                    (
+                        pid,
+                        cid,
+                        ts + 1,
+                        json.dumps(
+                            {
+                                "stopReason": "end_turn",
+                                "usage": {
+                                    "totalTokens": input_tokens,
+                                    "inputTokens": input_tokens,
+                                    "outputTokens": 0,
+                                },
+                            }
+                        ),
+                    ),
+                )
+
+        # gemini-4-neon: $3.00 / 1M input.
+        # Week 1: $60 Gemini (20M input) -> 50% used => $120/week.
+        # Week 2: $72 Gemini (24M input) -> 60% used => $120/week.
+        # Week 3 (current): $6 Gemini (2M input) -> 2% used (<5%, so calibration carries over from W1+W2!).
+        insert_prompt("main", w1_start + 86400, "gemini-4-neon", 20_000_000)
+        insert_prompt("main", w2_start + 86400, "gemini-4-neon", 24_000_000)
+        insert_prompt("main", w3_start + 3600, "gemini-4-neon", 2_000_000)
+
+        # claude-sonnet-5-6: $2.00 / 1M input.
+        # Week 2: $18 Claude (9M input) -> 50% used => $36/week.
+        # Week 3 (current): $9 Claude (4.5M input) -> 25% used => $36/week.
+        insert_prompt(cid_claude, w2_start + 86400, "claude-sonnet-5-6", 9_000_000)
+        insert_prompt(cid_claude, w3_start + 3600, "claude-sonnet-5-6", 4_500_000)
+
+        # Build two-group Antigravity payloads via agy_login.parse_limits
+        def agy_payload(gem_rem, gem_reset, partner_rem, partner_reset):
+            from datetime import datetime, timezone
+
+            fmt = lambda ts: datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return agy_login.parse_limits(
+                {
+                    "status": "success",
+                    "command": {
+                        "name": "usage",
+                        "data": {
+                            "plan": "Google AI Pro",
+                            "groups": [
+                                {
+                                    "id": "gemini",
+                                    "name": "Gemini",
+                                    "models": ["gemini-4-neon", "gemini-4-hydrogen"],
+                                    "buckets": [
+                                        {
+                                            "id": "gemini-weekly",
+                                            "name": "Weekly",
+                                            "window": "7 days",
+                                            "remaining_fraction": gem_rem,
+                                            "reset_time": fmt(gem_reset),
+                                        }
+                                    ],
+                                },
+                                {
+                                    "id": "3p",
+                                    "name": "Claude & GPT",
+                                    "models": ["claude-sonnet-5-6", "claude-opus-5-6"],
+                                    "buckets": [
+                                        {
+                                            "id": "3p-weekly",
+                                            "name": "Weekly",
+                                            "window": "7 days",
+                                            "remaining_fraction": partner_rem,
+                                            "reset_time": fmt(partner_reset),
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                    },
+                }
+            )
+
+        # Persist historical samples from Week 1 and Week 2, plus current Week 3 reading
+        with patch.object(api.time, "time", return_value=w1_start + 2 * 86400):
+            api._persist_limits(
+                {
+                    "fetchedAt": int(w1_start + 2 * 86400),
+                    "chatgpt": {"state": "disconnected"},
+                    "antigravity": agy_payload(0.50, w1_reset, 1.0, w1_reset),
+                },
+                sampled_at=w1_start + 2 * 86400,
+            )
+        with patch.object(api.time, "time", return_value=w2_start + 2 * 86400):
+            api._persist_limits(
+                {
+                    "fetchedAt": int(w2_start + 2 * 86400),
+                    "chatgpt": {"state": "disconnected"},
+                    "antigravity": agy_payload(0.40, w2_reset, 0.50, w2_reset),
+                },
+                sampled_at=w2_start + 2 * 86400,
+            )
+        with patch.object(api.time, "time", return_value=w3_start + 7200):
+            api._persist_limits(
+                {
+                    "fetchedAt": int(w3_start + 7200),
+                    "chatgpt": {"state": "disconnected"},
+                    "antigravity": agy_payload(0.98, w3_reset, 0.75, w3_reset),
+                },
+                sampled_at=w3_start + 7200,
+            )
+
+        # Verify post-chat cache invalidation does NOT wipe persisted limits or historical samples
+        api.invalidate_limits_cache()
+        self.assertIsNotNone(api.last_known_limits)
+
+        # Per-chat Gemini: current week is only 2% used, so calibration carries over from W1+W2 ($120/week)!
+        proj = api.projects()[pid]
+        gem_rep = api.project_usage(proj, chat_id="main", now=w3_start + 7200)
+        self.assertEqual(len(gem_rep["weeklyBudget"]["providers"]), 1)
+        wb_gem = gem_rep["weeklyBudget"]["providers"][0]
+        self.assertEqual(wb_gem["provider"], "google")
+        self.assertEqual(wb_gem["pool"], "gemini")
+        self.assertEqual(wb_gem["poolLabel"], "Gemini")
+        self.assertEqual(wb_gem["source"], "calibrated")
+        self.assertEqual(wb_gem["calibratedWeeks"], 2)
+        self.assertTrue(wb_gem["calibratedFromHistory"])
+        self.assertAlmostEqual(wb_gem["estimatedWeeklyUsd"], 120.0, places=2)
+
+        # Per-chat Claude: calibrates independently from W2 + W3 ($36/week)!
+        claude_rep = api.project_usage(proj, chat_id=cid_claude, now=w3_start + 7200)
+        self.assertEqual(len(claude_rep["weeklyBudget"]["providers"]), 1)
+        wb_claude = claude_rep["weeklyBudget"]["providers"][0]
+        self.assertEqual(wb_claude["provider"], "google")
+        self.assertEqual(wb_claude["pool"], "partner")
+        self.assertEqual(wb_claude["poolLabel"], "Claude & GPT")
+        self.assertEqual(wb_claude["source"], "calibrated")
+        self.assertEqual(wb_claude["calibratedWeeks"], 2)
+        self.assertFalse(wb_claude["calibratedFromHistory"])
+        self.assertAlmostEqual(wb_claude["estimatedWeeklyUsd"], 36.0, places=2)
+
+        # Whole project report shows BOTH Google pools separately with distinct labels and budgets
+        proj_rep = api.project_usage(proj, chat_id=None, now=w3_start + 7200)
+        self.assertEqual(len(proj_rep["weeklyBudget"]["providers"]), 2)
+        by_pool = {w["pool"]: w for w in proj_rep["weeklyBudget"]["providers"]}
+        self.assertEqual(by_pool["gemini"]["label"], "Antigravity · Gemini")
+        self.assertAlmostEqual(by_pool["gemini"]["estimatedWeeklyUsd"], 120.0, places=2)
+        self.assertEqual(by_pool["partner"]["label"], "Antigravity · Claude & GPT")
+        self.assertAlmostEqual(by_pool["partner"]["estimatedWeeklyUsd"], 36.0, places=2)
+
+        # Prompt occurring AFTER the last sample must NOT inflate calibration
+        insert_prompt(cid_claude, w3_start + 10_000, "claude-sonnet-5-6", 9_000_000)  # +$18 after sample
+        claude_after = api.project_usage(api.projects()[pid], chat_id=cid_claude, now=w3_start + 12_000)
+        self.assertAlmostEqual(
+            claude_after["weeklyBudget"]["providers"][0]["estimatedWeeklyUsd"], 36.0, places=2
+        )
+
+        # Provider-scoped invalidate_limits(provider="chatgpt") leaves Google samples intact
+        api.invalidate_limits(provider="chatgpt")
+        self.assertEqual(len(api._load_limit_samples(w3_start + 12_000)), 6)
+        api.invalidate_limits(provider="google")
+        self.assertEqual(len(api._load_limit_samples(w3_start + 12_000)), 0)
+
+    def test_usage_subwindow_external_usage_recovery_and_delta_calibration(self):
+        now = 2_000_000_000.0
+        week = 7 * 86400
+        reset_at = int(now + 2 * 86400)
+        w_start = reset_at - week
+
+        # Case A: Leading pure external usage (30% with $0 controller spend), then $40 for +40% => $100/week
+        series_a = usage.SpendSeries({("chatgpt", "default"): [(w_start + 2 * 86400, 40.0)]})
+        samples_a = [
+            {
+                "provider": "chatgpt",
+                "pool": "default",
+                "plan": "Plus",
+                "sampledAt": w_start + 86400,
+                "windowStart": w_start,
+                "resetsAt": reset_at,
+                "usedPercent": 30.0,
+            },
+            {
+                "provider": "chatgpt",
+                "pool": "default",
+                "plan": "Plus",
+                "sampledAt": w_start + 3 * 86400,
+                "windowStart": w_start,
+                "resetsAt": reset_at,
+                "usedPercent": 70.0,
+            },
+        ]
+        bm_a = usage.estimate_provider_budget(
+            "chatgpt",
+            now=now,
+            limit_samples=samples_a,
+            spend_series=series_a,
+        )
+        self.assertEqual(bm_a["source"], "calibrated")
+        self.assertAlmostEqual(bm_a["estimatedWeeklyUsd"], 100.0, places=2)
+
+        # Case B: Mid-week heavy external usage (20%/$20, then 80%/$0 external, then 95%/$15)
+        # Whole window ($35 / 95% = $36.84 < $40 guard) fails, so sub-intervals recover ($20+$15)/(20%+15%) = $100!
+        series_b = usage.SpendSeries(
+            {
+                ("chatgpt", "default"): [
+                    (w_start + 10_000, 20.0),
+                    (w_start + 200_000, 15.0),
+                ]
+            }
+        )
+        samples_b = [
+            {
+                "provider": "chatgpt",
+                "pool": "default",
+                "plan": "Plus",
+                "sampledAt": w_start + 20_000,
+                "windowStart": w_start,
+                "resetsAt": reset_at,
+                "usedPercent": 20.0,
+            },
+            {
+                "provider": "chatgpt",
+                "pool": "default",
+                "plan": "Plus",
+                "sampledAt": w_start + 100_000,
+                "windowStart": w_start,
+                "resetsAt": reset_at,
+                "usedPercent": 80.0,
+            },
+            {
+                "provider": "chatgpt",
+                "pool": "default",
+                "plan": "Plus",
+                "sampledAt": w_start + 220_000,
+                "windowStart": w_start,
+                "resetsAt": reset_at,
+                "usedPercent": 95.0,
+            },
+        ]
+        bm_b = usage.estimate_provider_budget(
+            "chatgpt",
+            now=now,
+            limit_samples=samples_b,
+            spend_series=series_b,
+        )
+        self.assertEqual(bm_b["source"], "calibrated")
+        self.assertAlmostEqual(bm_b["estimatedWeeklyUsd"], 100.0, places=2)
+
+        # Case C: Periodic measurements WITHOUT resetsAt still calibrate from consecutive deltas
+        series_c = usage.SpendSeries({("google", "gemini"): [(now - 3600, 35.0)]})
+        samples_c = [
+            {
+                "provider": "google",
+                "pool": "gemini",
+                "groupName": "Gemini",
+                "plan": None,
+                "sampledAt": now - 7200,
+                "windowStart": None,
+                "resetsAt": None,
+                "usedPercent": 20.0,
+            },
+            {
+                "provider": "google",
+                "pool": "gemini",
+                "groupName": "Gemini",
+                "plan": None,
+                "sampledAt": now - 60,
+                "windowStart": None,
+                "resetsAt": None,
+                "usedPercent": 55.0,
+            },
+        ]
+        bm_c = usage.estimate_provider_budget(
+            "google",
+            pool="gemini",
+            now=now,
+            limit_samples=samples_c,
+            spend_series=series_c,
+        )
+        self.assertEqual(bm_c["source"], "calibrated")
+        self.assertAlmostEqual(bm_c["estimatedWeeklyUsd"], 100.0, places=2)
+
     def test_usage_pricing_edge_cases(self):
         # Additive thoughtTokens (total == input + output + thought)
         c_add = usage.prompt_cost(
