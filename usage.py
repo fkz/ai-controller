@@ -138,6 +138,22 @@ MODEL_RATES = (
     ("claude-4.5-haiku", Rate(1.00, 0.10, 1.25, 5.00)),
     ("claude-3-5-haiku", Rate(0.80, 0.08, 1.00, 4.00)),
     ("claude-3.5-haiku", Rate(0.80, 0.08, 1.00, 4.00)),
+    # Mistral / Vibe
+    ("mistral-large-4", Rate(2.00, 0.20, 2.00, 6.00)),
+    ("mistral-large", Rate(2.00, 0.20, 2.00, 6.00)),
+    ("mistral-medium-3.5", Rate(1.50, 0.15, 1.50, 7.50)),
+    ("mistral-medium", Rate(0.40, 0.04, 0.40, 2.00)),
+    ("mistral-vibe-cli", Rate(1.50, 0.15, 1.50, 7.50)),
+    ("mistral-5-flash", Rate(0.30, 0.03, 0.30, 1.50)),
+    ("mistral-5-nano", Rate(0.10, 0.01, 0.10, 0.40)),
+    ("mistral-small", Rate(0.10, 0.01, 0.10, 0.30)),
+    ("devstral-small", Rate(0.10, 0.01, 0.10, 0.30)),
+    ("devstral-medium", Rate(0.40, 0.04, 0.40, 2.00)),
+    ("devstral-2", Rate(0.40, 0.04, 0.40, 2.00)),
+    ("devstral", Rate(0.40, 0.04, 0.40, 2.00)),
+    ("codestral", Rate(0.30, 0.03, 0.30, 0.90)),
+    ("magistral-medium", Rate(2.00, 0.20, 2.00, 5.00)),
+    ("magistral-small", Rate(0.50, 0.05, 0.50, 1.50)),
 )
 
 MODEL_RATES_MAP = dict(MODEL_RATES)
@@ -147,11 +163,14 @@ DEFAULT_AUTH_MODEL = {
     "api-key": "gpt-6.2-sol",
     "google": "gemini-4-neon",
     "gemini-api-key": "gemini-4-neon",
+    "mistral": "devstral-2",
+    "mistral-api-key": "devstral-2",
 }
 
 SUBSCRIPTION_PROVIDERS = {
     "chatgpt": ("chatgpt", "ChatGPT (Codex)"),
     "google": ("antigravity", "Antigravity (Google)"),
+    "mistral": ("vibe", "Mistral Vibe"),
 }
 
 # Heuristic API-equivalent weekly subscription budgets in USD.
@@ -182,11 +201,20 @@ WEEKLY_BUDGET_USD = {
         "google ai ultra": 450.0,
         "team premium": 450.0,
     },
+    "mistral": {
+        "free": 5.0,
+        "student": 15.0,
+        "pro": 30.0,
+        "team": 50.0,
+        "max": 150.0,
+        "enterprise": 250.0,
+    },
 }
 
 DEFAULT_WEEKLY_BUDGET = {
     "chatgpt": (80.0, "Plus"),
     "google": (90.0, "Google AI Pro"),
+    "mistral": (30.0, "Pro"),
 }
 
 # Pool-specific heuristic baselines when a provider splits weekly quotas by model group.
@@ -233,6 +261,14 @@ MODEL_CONTEXT_WINDOWS = (
     ("o1", 200_000),
     ("gemini-", 1_000_000),
     ("claude-", 200_000),
+    ("devstral", 262_144),
+    ("mistral-vibe", 262_144),
+    ("mistral-large", 262_144),
+    ("mistral-medium", 262_144),
+    ("mistral-5", 262_144),
+    ("mistral-small", 128_000),
+    ("codestral", 256_000),
+    ("magistral", 128_000),
 )
 
 PURPOSE_LABELS = {
@@ -260,6 +296,8 @@ def lookup_context_window(model, auth=None):
             return 200_000
         if "codex" in norm:
             return 400_000
+        if "mistral" in norm or "devstral" in norm or "codestral" in norm:
+            return 262_144
     if auth in DEFAULT_AUTH_MODEL:
         return lookup_context_window(DEFAULT_AUTH_MODEL[auth], auth=None)
     return None
@@ -507,6 +545,12 @@ def lookup_pricing(model, auth=None):
                 return MODEL_RATES_MAP["claude-haiku-4-5"], "claude-haiku-4-5", True
             if "sonnet" in norm:
                 return MODEL_RATES_MAP["claude-sonnet-4"], "claude-sonnet-4", True
+        if "mistral" in norm or "devstral" in norm or "codestral" in norm or "magistral" in norm:
+            if "small" in norm or "nano" in norm:
+                return MODEL_RATES_MAP["devstral-small"], "devstral-small", True
+            if "large" in norm:
+                return MODEL_RATES_MAP["mistral-large"], "mistral-large", True
+            return MODEL_RATES_MAP["devstral-2"], "devstral-2", True
     if auth in DEFAULT_AUTH_MODEL:
         target = DEFAULT_AUTH_MODEL[auth]
         return MODEL_RATES_MAP[target], target, True
@@ -1494,7 +1538,7 @@ def _finalize_report(
                     item["weeklyBudgetPercent"] = round(
                         (cost["usd"] / bm["estimatedWeeklyUsd"]) * 100.0, 3
                     )
-                elif auth in ("api-key", "gemini-api-key"):
+                elif auth in ("api-key", "gemini-api-key", "mistral-api-key"):
                     api_key_usd += cost["usd"]
             else:
                 unpriced_prompts += 1
@@ -1574,10 +1618,11 @@ def _finalize_report(
             bm = get_budget_model(chat_auth, pool)
             pools_seen.add((chat_auth, bm["pool"]))
 
+    provider_order = {"chatgpt": 0, "google": 1, "mistral": 2}
     pool_order = {"default": 0, "gemini": 0, "partner": 1, "spark": 1}
     ordered_keys = sorted(
         pools_seen,
-        key=lambda k: (0 if k[0] == "chatgpt" else 1, pool_order.get(k[1], 2), k[1]),
+        key=lambda k: (provider_order.get(k[0], 3), pool_order.get(k[1], 2), k[1]),
     )
     provider_pool_counts = {}
     for auth, _ in ordered_keys:
@@ -1587,7 +1632,11 @@ def _finalize_report(
     for auth, pool in ordered_keys:
         bm = dict(get_budget_model(auth, pool))
         if provider_pool_counts.get(auth, 0) > 1 and bm.get("poolLabel"):
-            base_short = "Antigravity" if auth == "google" else "ChatGPT"
+            base_short = (
+                "Antigravity" if auth == "google"
+                else "Mistral Vibe" if auth == "mistral"
+                else "ChatGPT"
+            )
             bm["label"] = f"{base_short} · {bm['poolLabel']}"
         usd = round(pool_usd.get((auth, pool), 0.0), 6)
         win_usd = round(pool_window_usd.get((auth, pool), 0.0), 6)

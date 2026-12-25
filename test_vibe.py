@@ -1,0 +1,675 @@
+"""Unit and integration tests for Mistral Vibe (vibe_login, worker, usage, and api)."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from unittest.mock import patch
+
+import account
+import api
+import test_api
+import usage
+import vibe_login
+import worker
+
+
+FAKE_VIBE_ACP = textwrap.dedent(
+    """\
+    #!{python}
+    import json, os, sys
+    from pathlib import Path
+
+    vibe_home = Path(os.environ["VIBE_HOME"])
+    cfg_file = Path({cfg_path!r})
+    cfg = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {{}}
+    mode = cfg.get("mode", "v3")
+    ask_perm = bool(cfg.get("ask_perm"))
+    current_model = "devstral-2"
+    current_thinking = "high"
+
+    def write(msg):
+        sys.stdout.write(json.dumps(msg) + "\\n")
+        sys.stdout.flush()
+
+    def config_options():
+        if mode == "v2":
+            return [
+                {{
+                    "id": "model",
+                    "currentValue": current_model,
+                    "options": [
+                        {{"value": "mistral-medium-3.5", "name": "mistral-medium-3.5"}},
+                        {{"value": "devstral-small", "name": "devstral-small"}},
+                    ],
+                }},
+                {{
+                    "id": "thinking",
+                    "currentValue": current_thinking,
+                    "options": [
+                        {{"value": "off", "name": "Off"}},
+                        {{"value": "low", "name": "Low"}},
+                        {{"value": "high", "name": "High"}},
+                    ],
+                }},
+            ]
+        return [
+            {{
+                "id": "model",
+                "currentValue": current_model,
+                "options": [
+                    {{
+                        "value": "devstral-2",
+                        "name": "Devstral 2",
+                        "_meta": {{"thinking_levels": ["off", "low", "medium", "high"]}},
+                    }},
+                    {{
+                        "value": "devstral-small",
+                        "name": "Devstral Small",
+                        "_meta": {{"thinking_levels": ["off", "low"]}},
+                    }},
+                ],
+            }},
+            {{
+                "id": "thinking",
+                "currentValue": current_thinking,
+                "options": [
+                    {{"value": "off", "name": "Off"}},
+                    {{"value": "low", "name": "Low"}},
+                    {{"value": "medium", "name": "Medium"}},
+                    {{"value": "high", "name": "High"}},
+                ],
+            }},
+        ]
+
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {{}}
+        if method == "initialize":
+            write({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "protocolVersion": 1,
+                    "agentCapabilities": {{
+                        "loadSession": True,
+                        "promptCapabilities": {{"image": mode != "v2"}},
+                        "mcpCapabilities": {{"http": mode != "v2"}},
+                        "sessionCapabilities": {{"fork": {{}}}},
+                    }},
+                }},
+            }})
+        elif method == "authenticate":
+            if params.get("methodId") == "browser-auth-delegated" and params.get("action") == "start":
+                meta = {{
+                    "attemptId": "att-123",
+                    "signInUrl": "https://console.mistral.ai/sign-in?attempt=att-123",
+                }}
+                if mode == "oidc":
+                    meta["flow"] = "device"
+                    meta["userCode"] = "MIST-4242"
+                write({{"jsonrpc": "2.0", "id": mid, "result": {{"_meta": {{"browser-auth-delegated": meta}}}}}})
+            elif params.get("methodId") == "browser-auth-delegated" and params.get("action") == "complete":
+                vibe_home.mkdir(parents=True, exist_ok=True)
+                if mode == "oidc":
+                    (vibe_home / "oidc_tokens.json").write_text(
+                        json.dumps({{"version": 1, "entries": {{"default": json.dumps({{"access_token": "oidc-tok-1"}})}}}}),
+                        encoding="utf-8",
+                    )
+                    (vibe_home / "auth_mechanism.json").write_text(
+                        json.dumps({{"mechanism": "oidc", "ignore_shell_api_key": True}}),
+                        encoding="utf-8",
+                    )
+                else:
+                    (vibe_home / ".env").write_text("MISTRAL_API_KEY=vibe-key-123\\n", encoding="utf-8")
+                write({{"jsonrpc": "2.0", "id": mid, "result": {{"_meta": {{"browser-auth-delegated": {{"status": "completed"}}}}}}}})
+            else:
+                write({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "Unsupported auth method"}}}})
+        elif method == "session/new":
+            if mode == "v2":
+                current_model = "mistral-medium-3.5"
+            write({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{"sessionId": "vibe-sess-1", "configOptions": config_options()}},
+            }})
+        elif method == "session/set_config_option":
+            if params.get("configId") == "model":
+                current_model = params["value"]
+            elif params.get("configId") == "thinking":
+                current_thinking = params["value"]
+            write({{"jsonrpc": "2.0", "id": mid, "result": {{"configOptions": config_options()}}}})
+        elif method == "session/prompt":
+            if ask_perm:
+                write({{
+                    "jsonrpc": "2.0",
+                    "id": 900,
+                    "method": "session/request_permission",
+                    "params": {{"sessionId": "vibe-sess-1", "toolCall": {{"title": "rm -rf /"}}, "options": [{{"optionId": "allow_once", "kind": "allow_once"}}]}},
+                }})
+                # Drain client response
+                sys.stdin.readline()
+            write({{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": "vibe-sess-1",
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": json.dumps({{"model": current_model, "thinking": current_thinking, "envKey": bool(os.environ.get("MISTRAL_API_KEY"))}})}},
+                    }},
+                }},
+            }})
+            write({{
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {{
+                    "stopReason": "end_turn",
+                    "usage": {{"inputTokens": 120, "outputTokens": 40, "totalTokens": 160}},
+                }},
+            }})
+        elif method == "_account/read":
+            if mode == "v2":
+                write({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32601, "message": "Not implemented"}}}})
+            else:
+                write({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {{
+                        "status": "authenticated",
+                        "plan": {{"kind": "chat", "name": "INDIVIDUAL", "title": "Pro"}},
+                        "budget": {{
+                            "usage_percentage": 42.5,
+                            "reset_at": "2027-01-01T00:00:00Z",
+                            "payg_enabled": True,
+                            "windows": [
+                                {{"name": "week", "usage_percentage": 18.2, "resets_at": "2026-12-30T00:00:00Z"}}
+                            ],
+                        }},
+                    }},
+                }})
+        else:
+            write({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32601, "message": "Unknown"}}}})
+    """
+)
+
+
+class VibeLoginTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state = self.root / ".state"
+        self.secrets = self.root / ".secrets"
+        self.bin_dir = self.root / "bin"
+        self.state.mkdir(mode=0o700)
+        self.secrets.mkdir(mode=0o700)
+        self.bin_dir.mkdir(mode=0o755)
+        self.cfg_path = self.root / "fake-vibe-cfg.json"
+        fake = self.bin_dir / "vibe-acp"
+        fake.write_text(
+            FAKE_VIBE_ACP.format(python=sys.executable, cfg_path=str(self.cfg_path)),
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        self.orig_state = worker.STATE
+        self.orig_secrets = worker.SECRETS
+        self.orig_path = os.environ.get("PATH", "")
+        worker.STATE = self.state
+        worker.SECRETS = self.secrets
+        os.environ["PATH"] = str(self.bin_dir) + os.pathsep + self.orig_path
+        vibe_login.pending = None
+        vibe_login.failure = False
+
+    def _set_fake_cfg(self, **kwargs):
+        self.cfg_path.write_text(json.dumps(kwargs), encoding="utf-8")
+
+    def tearDown(self):
+        vibe_login.manage("logout")
+        os.environ["PATH"] = self.orig_path
+        worker.STATE = self.orig_state
+        worker.SECRETS = self.orig_secrets
+        self.tmp.cleanup()
+
+    def _wait_connected(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            st = vibe_login.status()
+            if st["state"] == "connected":
+                return st
+            time.sleep(0.05)
+        self.fail(f"Expected connected state, got {vibe_login.status()}")
+
+    def test_delegated_browser_login_oidc_and_logout(self):
+        self._set_fake_cfg(mode="oidc")
+        self.assertEqual(vibe_login.status(), {"state": "disconnected"})
+        started = vibe_login.manage("login")
+        self.assertIn(started["state"], ("pending", "connected"))
+        if started["state"] == "pending":
+            self.assertEqual(started["url"], "https://console.mistral.ai/sign-in?attempt=att-123")
+            self.assertEqual(started["code"], "MIST-4242")
+        self._wait_connected()
+        bundle_b64 = vibe_login.access()
+        self.assertNotIn("\n", bundle_b64)
+        bundle = json.loads(base64.b64decode(bundle_b64).decode("utf-8"))
+        self.assertIn("oidc_tokens.json", bundle)
+        self.assertIn("auth_mechanism.json", bundle)
+
+        after = vibe_login.manage("logout")
+        self.assertEqual(after, {"state": "disconnected"})
+        self.assertFalse(vibe_login.home().exists())
+        with self.assertRaises(account.LoginRequired):
+            vibe_login.access()
+
+    def test_models_and_prompt_v3_and_v2_and_api_key(self):
+        (self.secrets / "mistral").write_text("sk-mistral-secret\n", encoding="utf-8")
+        self._set_fake_cfg(mode="v3")
+        catalog = vibe_login.models("mistral-api-key")
+        self.assertEqual(
+            catalog,
+            {
+                "devstral-2": ["off", "low", "medium", "high"],
+                "devstral-small": ["off", "low"],
+            },
+        )
+        self._set_fake_cfg(mode="v3", ask_perm=True)
+        raw = vibe_login.prompt("mistral-api-key", "hello", fast=True)
+        parsed = json.loads(raw)
+        self.assertEqual(parsed["model"], "devstral-small")
+        self.assertEqual(parsed["thinking"], "off")
+        self.assertTrue(parsed["envKey"])
+        meta = vibe_login.last_prompt_result()
+        self.assertEqual(meta[1], "devstral-small")
+        self.assertEqual(meta[0]["usage"]["totalTokens"], 160)
+
+        self._set_fake_cfg(mode="v2")
+        v2_catalog = vibe_login.models("mistral-api-key")
+        self.assertEqual(
+            v2_catalog,
+            {
+                "mistral-medium-3.5": ["off", "low", "high"],
+                "devstral-small": ["off", "low", "high"],
+            },
+        )
+
+    def test_limits_v3_acp_and_v2_billing_fallback(self):
+        self._set_fake_cfg(mode="v3")
+        vibe_login.manage("login")
+        self._wait_connected()
+        lim = vibe_login.limits()
+        self.assertEqual(lim["state"], "connected")
+        self.assertEqual(lim["plan"], "Pro")
+        self.assertEqual(lim["description"], "Pay-as-you-go aktiv")
+        self.assertEqual(len(lim["groups"]), 1)
+        wins = lim["groups"][0]["windows"]
+        self.assertEqual([w["label"] for w in wins], ["Wochenfenster", "Monatsfenster"])
+        self.assertEqual(wins[0]["usedPercent"], 18)
+        self.assertEqual(wins[0]["windowMins"], 10080)
+        self.assertEqual(wins[1]["usedPercent"], 42)
+
+        # In v2 (_account/read unsupported), falls back to public billing HTTP endpoints.
+        self._set_fake_cfg(mode="v2")
+        with patch.object(
+            vibe_login,
+            "_fetch_billing_json",
+            side_effect=lambda path, bearer: (
+                {"plan_name": "MAX", "vibe_payg_enabled": False}
+                if "subscription" in path
+                else {
+                    "vibe_budget": {
+                        "included": True,
+                        "usage_percentage": 55.0,
+                        "reset_at": "2027-01-01T00:00:00Z",
+                        "windows": [{"name": "week", "usage_percentage": 25.0, "resets_at": "2026-12-30T00:00:00Z"}],
+                    }
+                }
+            ),
+        ):
+            lim2 = vibe_login.limits()
+        self.assertEqual(lim2["state"], "connected")
+        self.assertEqual(lim2["plan"], "Max")
+        self.assertEqual(lim2["groups"][0]["windows"][0]["usedPercent"], 25)
+        self.assertEqual(lim2["groups"][0]["windows"][1]["usedPercent"], 55)
+
+
+class VibeWorkerTests(unittest.TestCase):
+    def test_connect_builds_per_chat_vibe_home_and_cleanup_for_both_auths(self):
+        with tempfile.TemporaryDirectory() as td:
+            sec = Path(td)
+            (sec / "mistral").write_text("sk-mistral-xyz\n", encoding="utf-8")
+            with patch.object(worker, "SECRETS", sec), patch.object(
+                worker, "ssh", side_effect=lambda p, cmd: [cmd]
+            ), patch.object(worker.subprocess, "run") as run_mock, patch.object(
+                worker.subprocess, "Popen"
+            ) as popen_mock:
+                stdin_writes = []
+                popen_mock.return_value.stdin.write.side_effect = stdin_writes.append
+                bundle = base64.b64encode(json.dumps({".env": "MISTRAL_API_KEY=abc\n"}).encode()).decode()
+
+                worker.connect({"id": "p1", "auth": "mistral", "chats": {}}, access=bundle, chat_id="abc1")
+                cmd = popen_mock.call_args[0][0][0]
+                self.assertIn("/home/runner/.vibe-chats/abc1", cmd)
+                self.assertIn("VIBE_TOKEN_STORE=file", cmd)
+                self.assertIn("/usr/local/bin/vibe-acp", cmd)
+                self.assertIn("rm -f --", cmd)
+                self.assertEqual(stdin_writes[-1], bundle + "\n")
+                self.assertTrue(any("vibe-install.lock" in c[0][0][0] for c in run_mock.call_args_list))
+
+                worker.connect({"id": "p1", "auth": "mistral-api-key", "chats": {}}, access=None, chat_id="main")
+                cmd2 = popen_mock.call_args[0][0][0]
+                self.assertIn("/home/runner/.vibe-chats/main", cmd2)
+                self.assertIn("MISTRAL_API_KEY", cmd2)
+                self.assertIn("VIBE_TOKEN_STORE=memory", cmd2)
+                self.assertEqual(stdin_writes[-1], "sk-mistral-xyz\n")
+
+    def test_prepare_copy_vibe_profile_excludes_credentials_and_copies_db(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "workspace").mkdir()
+            src = root / ".vibe-chats" / "main"
+            (src / "logs" / "session").mkdir(parents=True)
+            (src / ".env").write_text("MISTRAL_API_KEY=secret\n")
+            (src / "oidc_tokens.json").write_text('{"version":1,"entries":{"a":"b"}}')
+            (src / "auth_mechanism.json").write_text('{"mechanism":"oidc"}')
+            (src / "logs" / "session" / "s1.json").write_text('{"id":"s1"}')
+            db = sqlite3.connect(src / "sessions.db")
+            db.execute("CREATE TABLE s(id TEXT)")
+            db.execute("INSERT INTO s VALUES('s1')")
+            db.commit()
+            db.close()
+
+            subprocess.run(
+                [sys.executable, "-I", "-c", worker.PREPARE, "abc1", json.dumps([{}, "worktree", "main", False, True])],
+                cwd=root,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            dst = root / ".vibe-chats" / "abc1"
+            self.assertTrue((dst / "logs" / "session" / "s1.json").is_file())
+            self.assertFalse((dst / ".env").exists())
+            self.assertFalse((dst / "oidc_tokens.json").exists())
+            self.assertFalse((dst / "auth_mechanism.json").exists())
+            conn = sqlite3.connect(dst / "sessions.db")
+            self.assertEqual(conn.execute("SELECT id FROM s").fetchall(), [("s1",)])
+            conn.close()
+
+
+class VibeUsageTests(unittest.TestCase):
+    def test_mistral_pricing_context_window_and_weekly_budget(self):
+        rate = usage.lookup_pricing("devstral-2", auth="mistral")
+        self.assertIsNotNone(rate)
+        self.assertEqual(rate[1], "devstral-2")
+        self.assertFalse(rate[2])
+        self.assertEqual(usage.lookup_context_window("devstral-2"), 262_144)
+        self.assertEqual(usage.lookup_context_window("unknown-mistral-x"), 262_144)
+
+        now = 1_766_500_000.0
+        records = [
+            {
+                "seq": 1,
+                "time": now - 60,
+                "chatId": "main",
+                "event": {"role": "user", "text": "Hi", "auth": "mistral", "agent": "vibe", "model": "devstral-2"},
+            },
+            {
+                "seq": 2,
+                "time": now - 50,
+                "chatId": "main",
+                "event": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 100_000, "outputTokens": 10_000, "totalTokens": 110_000},
+                },
+            },
+        ]
+        report = usage.report(
+            records,
+            now=now,
+            chat_id="main",
+            chat_meta={"main": {"auth": "mistral", "model": "devstral-2"}},
+            limits={
+                "vibe": {
+                    "state": "connected",
+                    "plan": "Pro",
+                    "groups": [{"id": "vibe", "name": "Mistral Vibe", "windows": [{"label": "Wochenfenster", "usedPercent": 20, "windowMins": 10080, "resetsAt": int(now + 3 * 86400)}]}],
+                }
+            },
+        )
+        self.assertGreater(report["cost"]["totalUsd"], 0)
+        self.assertEqual(len(report["weeklyBudget"]["providers"]), 1)
+        self.assertEqual(report["weeklyBudget"]["providers"][0]["provider"], "mistral")
+        self.assertEqual(report["weeklyBudget"]["providers"][0]["label"], "Mistral Vibe")
+
+
+class VibeApiIntegrationTests(unittest.TestCase):
+    setUp = test_api.Lifecycle.setUp
+    tearDown = test_api.Lifecycle.tearDown
+    call = test_api.Lifecycle.call
+
+    def test_mistral_chat_modes_thinking_fork_handoff_and_image_guard(self):
+        secrets_dir = worker.STATE / "creds"
+        secrets_dir.mkdir(mode=0o700, exist_ok=True)
+        (secrets_dir / "hcloud").write_text("hc-test\n", encoding="utf-8")
+        (secrets_dir / "mistral").write_text("sk-mistral-api\n", encoding="utf-8")
+
+        events_seen = []
+
+        class FakeVibeAgent:
+            def __init__(self, *, support_images=True, require_load_before_fork=False):
+                self.support_images = support_images
+                self.require_load_before_fork = require_load_before_fork
+                self.loaded = set()
+                self.mode = "default"
+                self.model = "devstral-2"
+                self.thinking = "high"
+
+            def handle(self, msg):
+                method = msg.get("method")
+                params = msg.get("params") or {}
+                events_seen.append((method, params))
+                if method == "initialize":
+                    return {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": True,
+                            "promptCapabilities": {"image": self.support_images},
+                            "mcpCapabilities": {"http": True},
+                            "sessionCapabilities": {"fork": {}},
+                        },
+                    }
+                if method == "authenticate":
+                    raise AssertionError("vibe-acp must not receive authenticate for mistral-api-key")
+                if method == "session/new":
+                    self.loaded.add("vibe-1")
+                    return {
+                        "sessionId": "vibe-1",
+                        "modes": {
+                            "currentModeId": self.mode,
+                            "availableModes": [
+                                {"id": "default", "name": "Default"},
+                                {"id": "accept-edits", "name": "Accept Edits"},
+                                {"id": "auto-approve", "name": "Auto Approve"},
+                            ],
+                        },
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "currentValue": self.model,
+                                "options": [
+                                    {"value": "devstral-2", "name": "Devstral 2"},
+                                    {"value": "devstral-small", "name": "Devstral Small"},
+                                ],
+                            },
+                            {
+                                "id": "thinking",
+                                "currentValue": self.thinking,
+                                "options": [
+                                    {"value": "off"},
+                                    {"value": "low"},
+                                    {"value": "high"},
+                                ],
+                            },
+                        ],
+                    }
+                if method == "session/load":
+                    self.loaded.add(params["sessionId"])
+                    return {"configOptions": [{"id": "model", "currentValue": self.model, "options": [{"value": "devstral-2"}, {"value": "devstral-small"}]}, {"id": "thinking", "currentValue": self.thinking, "options": [{"value": "off"}, {"value": "low"}, {"value": "high"}]}]}
+                if method == "session/fork":
+                    if self.require_load_before_fork and params["sessionId"] not in self.loaded:
+                        return {"__error__": {"code": -32002, "message": "Session not found"}}
+                    return {"sessionId": "vibe-fork-2", "configOptions": [{"id": "model", "currentValue": self.model, "options": [{"value": "devstral-2"}, {"value": "devstral-small"}]}, {"id": "thinking", "currentValue": self.thinking, "options": [{"value": "off"}, {"value": "low"}, {"value": "high"}]}]}
+                if method == "session/set_mode":
+                    self.mode = params["modeId"]
+                    return {}
+                if method == "session/set_config_option":
+                    if params["configId"] == "model":
+                        self.model = params["value"]
+                    elif params["configId"] == "thinking":
+                        self.thinking = params["value"]
+                    return {"configOptions": [{"id": "model", "currentValue": self.model, "options": [{"value": "devstral-2"}, {"value": "devstral-small"}]}, {"id": "thinking", "currentValue": self.thinking, "options": [{"value": "off"}, {"value": "low"}, {"value": "high"}]}]}
+                if method == "session/prompt":
+                    return {
+                        "__updates__": [
+                            {
+                                "sessionId": params["sessionId"],
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "messageId": "m-vibe-1",
+                                    "content": {"type": "text", "text": "Antwort von Mistral Vibe"},
+                                },
+                            }
+                        ],
+                        "stopReason": "end_turn",
+                        "usage": {"inputTokens": 50, "outputTokens": 20, "totalTokens": 70},
+                    }
+                return {}
+
+        class FakeProc:
+            def __init__(self, handler):
+                import io
+                import queue
+
+                self.handler = handler
+                self._q = queue.SimpleQueue()
+                self._closed = False
+                self.stdin = self
+                self.stdout = self
+
+            def write(self, data):
+                for line in data.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if "id" not in msg:
+                        continue
+                    res = self.handler.handle(msg)
+                    if isinstance(res, dict) and "__error__" in res:
+                        self._q.put(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": res["__error__"]}) + "\n")
+                    else:
+                        if isinstance(res, dict) and "__updates__" in res:
+                            for u in res.pop("__updates__"):
+                                self._q.put(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": u}) + "\n")
+                        self._q.put(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+
+            def flush(self):
+                pass
+
+            def close(self):
+                if not self._closed:
+                    self._closed = True
+                    self._q.put(None)
+
+            def __iter__(self):
+                while True:
+                    item = self._q.get()
+                    if item is None:
+                        return
+                    yield item
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.close()
+
+        agent_impl = FakeVibeAgent(support_images=True, require_load_before_fork=True)
+
+        with patch.object(worker, "SECRETS", secrets_dir), patch.object(
+            worker, "find", return_value=None
+        ), patch.object(
+            worker, "create", return_value={"id": 99, "public_net": {"ipv4": {"ip": "127.0.0.1"}}}
+        ), patch.object(
+            worker, "ready", return_value=None
+        ), patch.object(
+            worker, "connect", side_effect=lambda p, access=None, chat_id="main": FakeProc(agent_impl)
+        ), patch.object(
+            vibe_login, "status", return_value={"state": "connected"}
+        ), patch.object(
+            vibe_login, "manage", side_effect=lambda action: {"state": "disconnected" if action == "logout" else "connected"}
+        ), patch.object(
+            vibe_login, "models", return_value={"devstral-2": ["off", "low", "high"], "devstral-small": ["off", "low"]}
+        ), patch.object(
+            vibe_login, "limits", return_value={"state": "connected", "plan": "Pro", "groups": []}
+        ):
+            # /projects/mistral endpoint works for status and manage actions.
+            self.assertEqual(self.call("/mistral"), {"state": "connected"})
+            self.assertEqual(self.call("/mistral", {"action": "logout"}), {"state": "disconnected"})
+            self.assertEqual(self.call("/mistral", {"action": "login"}), {"state": "connected"})
+
+            # Model discovery and limits endpoints include Vibe.
+            opts = self.call("/model-options?auth=mistral-api-key")
+            self.assertIn("devstral-2", opts)
+            self.assertEqual(self.call("/models?auth=mistral"), ["devstral-2", "devstral-small"])
+            lim = self.call("/limits?refresh=1")
+            self.assertEqual(lim["vibe"]["plan"], "Pro")
+
+            # Create Vibe project & run a turn with bypass -> auto-approve and thinking=low.
+            p = self.call("", {"name": "vibe-proj", "auth": "mistral-api-key"}, 201)
+            self.assertEqual(p["agent"], "vibe")
+            self.assertEqual(p["auth"], "mistral-api-key")
+            res = self.call(
+                "/" + p["id"] + "/chat",
+                {"prompt": "Hallo Vibe", "model": "devstral-small", "effort": "low", "permissionMode": "bypass"},
+            )
+            self.assertEqual(res["stopReason"], "end_turn")
+            self.assertIn(("session/set_mode", {"sessionId": "vibe-1", "modeId": "auto-approve"}), events_seen)
+            self.assertIn(
+                ("session/set_config_option", {"sessionId": "vibe-1", "configId": "thinking", "value": "low"}),
+                events_seen,
+            )
+
+            # Fork chat & verify v2 load-before-fork fallback succeeds.
+            forked = self.call("/" + p["id"] + "/fork", {"chatId": "main"}, 201)
+            agent_impl.loaded.clear()
+            res2 = self.call("/" + p["id"] + "/chat", {"chatId": forked["id"], "prompt": "Fork prompt"})
+            self.assertEqual(res2["stopReason"], "end_turn")
+            fork_calls = [m for m, _ in events_seen if m in ("session/load", "session/fork")]
+            self.assertIn("session/load", fork_calls)
+            self.assertIn("session/fork", fork_calls)
+
+            # When promptCapabilities.image is False (v2.x), image prompt gets a clear 409 error.
+            agent_impl.support_images = False
+            png = base64.b64encode(
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+                b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            ).decode()
+            img = self.call("/" + p["id"] + "/images", {"data": png, "name": "tiny.png"}, 201)
+            err = self.call(
+                "/" + p["id"] + "/chat",
+                {"prompt": "Schau", "images": [img["id"]]},
+                409,
+            )
+            self.assertIn("Mistral Vibe", err["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -77,7 +77,7 @@ def main():
     parser.add_argument(
         "--auth",
         default=None,
-        help="Auth method for a new chat (chatgpt, api-key, google, gemini-api-key).",
+        help="Auth method for a new chat (chatgpt, api-key, google, gemini-api-key, mistral, mistral-api-key).",
     )
     parser.add_argument("--model", default=None, help="Optional model ID.")
     parser.add_argument("--effort", default=None, help="Optional reasoning effort.")

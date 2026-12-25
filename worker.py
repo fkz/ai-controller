@@ -52,6 +52,37 @@ ANTIGRAVITY_SETUP = """    apt-get install -y curl
     mv /usr/local/bin/antigravity /usr/local/bin/agy
     chmod 755 /usr/local/bin/agy
     rm /root/agy.tar.gz"""
+# Loaded under the installation lock before Vibe ACP starts on Ubuntu workers.
+VIBE_SETUP = """set -eu
+if [ ! -x /usr/local/bin/vibe-acp ]; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y python3-venv python3-pip
+    python3 -m venv /opt/mistral-vibe
+    /opt/mistral-vibe/bin/pip install --no-cache-dir mistral-vibe
+    ln -sf /opt/mistral-vibe/bin/vibe-acp /usr/local/bin/vibe-acp
+    ln -sf /opt/mistral-vibe/bin/vibe /usr/local/bin/vibe
+fi
+"""
+VIBE_WRITE_CREDS = """
+import base64, json, os, sys
+from pathlib import Path
+os.umask(0o077)
+vibe_home = Path(sys.argv[1])
+vibe_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+raw = base64.b64decode(os.environ['VIBE_CRED_B64']).decode('utf-8')
+bundle = json.loads(raw)
+if not isinstance(bundle, dict):
+    raise SystemExit(1)
+for name in ('.env', 'oidc_tokens.json', 'auth_mechanism.json'):
+    content = bundle.get(name)
+    if isinstance(content, str) and content:
+        dest = vibe_home / name
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(content)
+        os.chmod(dest, 0o600)
+"""
 # Loaded under the installation lock before ACP starts, including on existing VMs.
 AGY_SETUP = """set -eu
 if [ ! -x /usr/local/bin/agy ]; then
@@ -758,8 +789,8 @@ def backup(p, folder):
     cmd = """set -e
 pkill -KILL -u runner || true
 cd /home/runner
-runuser -u runner -- mkdir -p worktrees .gemini .agy-chats
-runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' --exclude='antigravity-oauth-token*' -czf - workspace worktrees .codex .gemini .agy-chats"""
+runuser -u runner -- mkdir -p worktrees .gemini .agy-chats .vibe-chats
+runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' --exclude='antigravity-oauth-token*' --exclude='.vibe-chats/*/.env*' --exclude='oidc_tokens*' --exclude='mcp_oauth_tokens*' --exclude='auth_mechanism.json' -czf - workspace worktrees .codex .gemini .agy-chats .vibe-chats"""
     with (folder / "state.tgz").open("wb") as f:
         subprocess.run(ssh(p, cmd), stdout=f, check=True, timeout=7200)
 
@@ -936,6 +967,51 @@ def copy_agy_profile(src_cid, dst_cid):
             else:
                 shutil.copy2(src_f, dst_f)
 
+def copy_vibe_profile(src_cid, dst_cid):
+    vibe_src = root / '.vibe-chats' / src_cid
+    if not vibe_src.is_dir():
+        return
+    vibe_dst = root / '.vibe-chats' / dst_cid
+    os.umask(0o077)
+    if vibe_dst.exists():
+        shutil.rmtree(vibe_dst)
+    vibe_dst.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(vibe_dst, 0o700)
+    skip_dirs = {'crash-reports', 'tmp', 'cache'}
+    for dirpath, dirs, files in os.walk(vibe_src):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        rel_dir = Path(dirpath).relative_to(vibe_src)
+        out_dir = vibe_dst / rel_dir
+        out_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        for fname in files:
+            if (
+                fname.startswith(('.env', 'oidc_tokens', 'mcp_oauth_tokens'))
+                or fname == 'auth_mechanism.json'
+                or fname.endswith(('.lock', '.sock', '-wal', '-shm'))
+            ):
+                continue
+            src_f = Path(dirpath) / fname
+            dst_f = out_dir / fname
+            if src_f.is_symlink():
+                os.symlink(os.readlink(src_f), dst_f)
+            elif not src_f.is_file():
+                continue
+            elif fname.endswith(('.db', '.sqlite', '.sqlite3')):
+                try:
+                    src_conn = sqlite3.connect(str(src_f))
+                    dst_conn = sqlite3.connect(str(dst_f))
+                    try:
+                        src_conn.backup(dst_conn)
+                    finally:
+                        dst_conn.close()
+                        src_conn.close()
+                except sqlite3.Error:
+                    if dst_f.exists():
+                        dst_f.unlink()
+                    shutil.copy2(src_f, dst_f)
+            else:
+                shutil.copy2(src_f, dst_f)
+
 if not (source / '.git').exists():
     git(source, 'init', '-q')
 payload = json.loads(sys.argv[2]) if len(sys.argv) > 2 else []
@@ -943,6 +1019,7 @@ repos = payload[0] if len(payload) > 0 else {}
 mode = payload[1] if len(payload) > 1 else 'worktree'
 fork_from = payload[2] if len(payload) > 2 else None
 seed_agy = bool(payload[3]) if len(payload) > 3 else False
+seed_vibe = bool(payload[4]) if len(payload) > 4 else False
 if fork_from is not None and fork_from != 'main' and (
     not isinstance(fork_from, str) or not fork_from or not all(c in '0123456789abcdef' for c in fork_from)
 ):
@@ -979,6 +1056,8 @@ elif cid != 'main':
         marker.touch()
 if seed_agy and fork_from:
     copy_agy_profile(fork_from, cid)
+if seed_vibe and fork_from:
+    copy_vibe_profile(fork_from, cid)
 """
 
 
@@ -995,7 +1074,15 @@ def connect(p, access=None, chat_id="main"):
         and p.get("auth") in ("google", "gemini-api-key")
         and fork_info.get("sourceAgent", "antigravity") == "antigravity"
     )
-    args = shlex.join([PREPARE, chat_id, json.dumps([repos, mode, fork_from, seed_agy])])
+    seed_vibe = bool(
+        fork_from
+        and p.get("auth") in ("mistral", "mistral-api-key")
+        and fork_info.get("sourceAgent", "vibe") == "vibe"
+    )
+    prepare_payload = [repos, mode, fork_from, seed_agy]
+    if seed_vibe:
+        prepare_payload.append(True)
+    args = shlex.join([PREPARE, chat_id, json.dumps(prepare_payload)])
     subprocess.run(ssh(p, command + args),
                    check=True, timeout=300)
 
@@ -1064,6 +1151,43 @@ def connect(p, access=None, chat_id="main"):
             script += "/usr/local/bin/agy acp --dangerously-skip-permissions"
         else:
             script += "/usr/local/bin/agy acp"
+    elif p.get("auth") in ("mistral", "mistral-api-key"):
+        setup = "flock /run/vibe-install.lock sh -c " + shlex.quote(VIBE_SETUP)
+        subprocess.run(ssh(p, setup), check=True, timeout=300)
+        script = (
+            "export VIBE_HOME="
+            + shlex.quote("/home/runner/.vibe-chats/" + chat_id)
+            + """
+        export VIBE_ENABLE_TELEMETRY=false
+        export VIBE_ENABLE_UPDATE_CHECKS=false
+        export VIBE_ENABLE_AUTO_UPDATE=false
+        set -eu
+        umask 077
+        mkdir -p "$VIBE_HOME"
+        trap 'rm -f -- "$VIBE_HOME/.env" "$VIBE_HOME/oidc_tokens.json" "$VIBE_HOME/oidc_tokens.json.lock" "$VIBE_HOME/auth_mechanism.json"' EXIT
+        rm -f -- "$VIBE_HOME/.env" "$VIBE_HOME/oidc_tokens.json" "$VIBE_HOME/oidc_tokens.json.lock" "$VIBE_HOME/auth_mechanism.json"
+        """
+        )
+        if p["auth"] == "mistral":
+            if not access:
+                raise ValueError("Missing Mistral Vibe login")
+            key = access
+            script += (
+                "IFS= read -r credential\n"
+                "VIBE_CRED_B64=\"$credential\" python3 -I -c "
+                + shlex.quote(VIBE_WRITE_CREDS)
+                + " \"$VIBE_HOME\" </dev/null\n"
+                "unset credential\n"
+                "export VIBE_TOKEN_STORE=file\n"
+                "/usr/local/bin/vibe-acp\n"
+            )
+        else:
+            key = secret("mistral")
+            script += (
+                "IFS= read -r MISTRAL_API_KEY && export MISTRAL_API_KEY\n"
+                "export VIBE_TOKEN_STORE=memory\n"
+                "/usr/local/bin/vibe-acp\n"
+            )
     else:
         key = secret("openai")
         script = "IFS= read -r CODEX_API_KEY && export CODEX_API_KEY && exec /usr/local/bin/codex-acp"

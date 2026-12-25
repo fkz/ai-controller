@@ -142,8 +142,19 @@ async function loadModels(){
     if(config===origin){catalog=options;models=list;render();if(typeof renderNewChatSettings==='function'&&$('connection')?.open&&!$('defaultsSettings')?.hidden)renderNewChatSettings()}
   }catch{ /* The next session also returns the worker's model list. */ }
 }
+function agentDisplayName(agent){
+  if(agent==='antigravity')return 'Antigravity'
+  if(agent==='vibe')return 'Mistral Vibe'
+  return 'Codex'
+}
+function isDynamicCatalogAuth(auth){
+  return auth==='google'||auth==='gemini-api-key'||auth==='mistral'||auth==='mistral-api-key'
+}
+function usesPermissionModes(auth){
+  return isDynamicCatalogAuth(auth)
+}
 async function loadAntigravityModels(auth,force=false){
-  if(!config||(auth!=='google'&&auth!=='gemini-api-key'))return
+  if(!config||!isDynamicCatalogAuth(auth))return
   if(!force){
     if(agyModelRequests.has(auth))return
     const existing=agyCatalogs[auth]
@@ -170,9 +181,9 @@ async function loadAntigravityModels(auth,force=false){
 function syncAntigravityModels(list=projects){
   const seen=new Set()
   for(const p of list||[]){
-    if(p?.auth==='google'||p?.auth==='gemini-api-key')seen.add(p.auth)
+    if(isDynamicCatalogAuth(p?.auth))seen.add(p.auth)
     for(const c of p?.chats||[]){
-      if(c?.auth==='google'||c?.auth==='gemini-api-key')seen.add(c.auth)
+      if(isDynamicCatalogAuth(c?.auth))seen.add(c.auth)
     }
   }
   for(const auth of seen)loadAntigravityModels(auth)
@@ -192,12 +203,12 @@ $('effort').onchange=()=>{
   choices.set(draftKey(),{model:$('model').value,effort:$('effort').value})
   if(typeof composingNewChat!=='undefined'&&composingNewChat)quickNewChat.effort=$('effort').value
 }
-const effortNames={none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch',extra:'Extra',max:'Maximal'}
+const effortNames={off:'Aus',none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch',extra:'Extra',max:'Maximal'}
 function renderModels(p,busy){
-  const isAgy=p.agent==='antigravity'
-  const agyCatalog=isAgy?(agyCatalogs[p.auth]||{}):null
-  const available=p.models?.length?p.models:isAgy?Object.keys(agyCatalog):models
-  const loading=isAgy&&!available.length&&agyModelRequests.has(p.auth)
+  const isDyn=p.agent==='antigravity'||p.agent==='vibe'
+  const dynCatalog=isDyn?(agyCatalogs[p.auth]||{}):null
+  const available=p.models?.length?p.models:isDyn?Object.keys(dynCatalog):models
+  const loading=isDyn&&!available.length&&agyModelRequests.has(p.auth)
   const menu=$('model')
   const signature=JSON.stringify([loading,available])
   if(menu.dataset.list!==signature){
@@ -208,7 +219,7 @@ function renderModels(p,busy){
   menu.value=available.includes(value)?value:''
   menu.disabled=busy||!available.length
   const level=$('effort')
-  const fallbackLevels=isAgy?(agyCatalog[menu.value]??[]):(catalog[menu.value]??[])
+  const fallbackLevels=isDyn?(dynCatalog[menu.value]??[]):(catalog[menu.value]??[])
   const levels=p.efforts?.[menu.value]?.length?p.efforts[menu.value]:fallbackLevels
   const active=menu.value===p.model?p.sessionEffort:null
   const label=active?'Denken: Sitzung ('+(effortNames[active]||active)+')':'Denken: Sitzung'
@@ -228,9 +239,11 @@ const AUTH_OPTIONS=[
   {value:'api-key',agent:'codex',label:'Codex · OpenAI-API-Key',title:'Codex',subtitle:'OpenAI-API-Key'},
   {value:'google',agent:'antigravity',label:'Antigravity · Google-Abo',title:'Antigravity',subtitle:'Google-Abo'},
   {value:'gemini-api-key',agent:'antigravity',label:'Antigravity · Gemini-API-Key',title:'Antigravity',subtitle:'Gemini-API-Key'},
+  {value:'mistral',agent:'vibe',label:'Mistral Vibe · Mistral-Abo',title:'Mistral Vibe',subtitle:'Mistral-Abo'},
+  {value:'mistral-api-key',agent:'vibe',label:'Mistral Vibe · Mistral-API-Key',title:'Mistral Vibe',subtitle:'Mistral-API-Key'},
 ]
 const AUTH_BY_VALUE=Object.fromEntries(AUTH_OPTIONS.map(o=>[o.value,o]))
-let availableAuths=['chatgpt','google']
+let availableAuths=['chatgpt','google','mistral']
 const pendingAuthSwitches=new Map()
 let authSwitchSeq=0
 function authLabel(auth){
@@ -255,11 +268,11 @@ function syncProjectAuthOptions(){
 }
 function setAvailableAuths(methods){
   const valid=(Array.isArray(methods)?methods:[]).filter(v=>Boolean(AUTH_BY_VALUE[v]))
-  availableAuths=valid.length?valid:['chatgpt','google']
+  availableAuths=valid.length?valid:['chatgpt','google','mistral']
   syncProjectAuthOptions()
 }
 function resetAvailableAuths(){
-  availableAuths=['chatgpt','google']
+  availableAuths=['chatgpt','google','mistral']
   pendingAuthSwitches.clear()
   syncProjectAuthOptions()
 }
@@ -296,7 +309,7 @@ const slowLimit=1000, runningRequests=new Set()
 const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
 const routeNames={
   history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
-  images:'Bilder',secrets:'Secrets',scripts:'Skripte',cron:'Cron-Jobs','script-runs':'Skript-Läufe',account:'Kontostatus',google:'Google-Konto',
+  images:'Bilder',secrets:'Secrets',scripts:'Skripte',cron:'Cron-Jobs','script-runs':'Skript-Läufe',account:'Kontostatus',google:'Google-Konto',mistral:'Mistral-Konto',
   models:'Modelle','model-options':'Modelloptionen',chats:'Chats',fork:'Chat forken',move:'Chat verschieben',route:'Projektauswahl',settings:'Einstellungen',answer:'Rückfrage beantworten',
   chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
   archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken',
@@ -609,7 +622,7 @@ async function setChatAuth(nextAuth){
   if(cid==='main'){p.auth=nextAuth;p.agent=opt.agent}
   choices.delete(key)
   modeChoices.delete(key)
-  if((nextAuth==='google'||nextAuth==='gemini-api-key')&&typeof loadAntigravityModels==='function'){
+  if((nextAuth==='google'||nextAuth==='gemini-api-key'||nextAuth==='mistral'||nextAuth==='mistral-api-key')&&typeof loadAntigravityModels==='function'){
     loadAntigravityModels(nextAuth)
   }
   render()
@@ -657,7 +670,7 @@ $('chatAuth').onchange=()=>{
     quickNewChat.model=''
     quickNewChat.effort=''
     choices.delete('__new__')
-    if((val==='google'||val==='gemini-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(val)
+    if((val==='google'||val==='gemini-api-key'||val==='mistral'||val==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(val)
     render()
     return
   }
@@ -742,7 +755,7 @@ function renderQuestion(p){
   }
   if(form.hidden||form.dataset.id===q.id)return
   form.dataset.id=q.id
-  const agent=selectedChat()?.agent==='antigravity'?'Antigravity':'Codex'
+  const agent=selectedChat()?.agent==='antigravity'?'Antigravity':selectedChat()?.agent==='vibe'?'Mistral Vibe':'Codex'
   if(q.secretRequest){
     renderSecretQuestion(form,p,q,agent)
     return
@@ -759,10 +772,10 @@ function renderQuestion(p){
   const entries=Object.entries(q.fields)
   const controls=new Map()
   for(const [key,field] of entries){
-    if(field._meta.codex.role==='user_note')continue
+    if(field._meta?.codex?.role==='user_note')continue
     const group=el('fieldset','')
     group.append(el('legend',field.title||key))
-    const note=entries.find(([,f])=>f._meta.codex.questionId===key)
+    const note=entries.find(([,f])=>f._meta?.codex?.questionId===key)
     const input=el('textarea','')
     input.rows=2
     input.maxLength=4096
@@ -962,7 +975,7 @@ function chatButton({p,c,rank,label,attention,draft},match,query){
   const button=el('button','',selected?'active':'')
   if(selected)button.setAttribute('aria-current','true')
   button.append(el('span',byStatus?p.name+' · '+c.name:c.name))
-  const meta=el('span',c.agent==='antigravity'?'Antigravity':'Codex','meta')
+  const meta=el('span',c.agent==='antigravity'?'Antigravity':c.agent==='vibe'?'Mistral Vibe':'Codex','meta')
   if(Number.isFinite(c.lastReplyAt)){
     meta.append(' · ')
     stamp(meta,c.lastReplyAt)
@@ -1347,7 +1360,7 @@ function render(){
   updateTurnActions()
   window.updateSpeechActions?.()
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
-  if(auth==='google'||auth==='gemini-api-key')loadAntigravityModels(auth)
+  if(isDynamicCatalogAuth(auth))loadAntigravityModels(auth)
   renderChatAuth(p,chat,busy)
   renderModels({...p,...(chat||{})},busy)
   if(typeof renderContextUsage==='function')renderContextUsage(chat)
@@ -1360,12 +1373,12 @@ function render(){
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
     'Automatischer Stopp nach '+(p.idle_minutes||30)+' Min. ohne Aktivität.'
   const mode=$('permissionMode')
-  mode.hidden=auth!=='google'&&auth!=='gemini-api-key'
+  mode.hidden=!usesPermissionModes(auth)
   mode.disabled=busy
   if(!mode.hidden){
     mode.value=modeChoices.get(draftKey())||chat?.permissionMode||'auto'
     const applied=chat?.activeMode
-    mode.options[0].text=mode.value==='auto'&&chat?.permissionMode==='auto'&&applied&&applied!=='auto'&&applied!=='bypass'
+    mode.options[0].text=mode.value==='auto'&&chat?.permissionMode==='auto'&&applied&&!['auto','smart-approve','bypass','auto-approve'].includes(applied)
       ?'Auto → '+(applied==='accept-edits'?'Änderungen erlauben':'Nachfragen'):'Auto (mit Prüfung)'
   }
   if(!busy && auth==='chatgpt' && account.state!=='connected'){
@@ -1804,8 +1817,9 @@ function historyNodes(data,feed,opts=null){
     if(e.role==='user'){
       flush()
       if(start!=null)collapseToolRuns(first,nodes.length)
-      if(e.agent==='codex'||e.agent==='antigravity')turnAgent=e.agent
+      if(e.agent==='codex'||e.agent==='antigravity'||e.agent==='vibe')turnAgent=e.agent
       else if(e.auth==='google'||e.auth==='gemini-api-key')turnAgent='antigravity'
+      else if(e.auth==='mistral'||e.auth==='mistral-api-key')turnAgent='vibe'
       else if(e.auth==='chatgpt'||e.auth==='api-key')turnAgent='codex'
       message(e.text,'you',time,e.images)
       start=time
@@ -1856,7 +1870,7 @@ function historyNodes(data,feed,opts=null){
           project:'Für dieses Projekt freigegeben'+(e.permissionGrantLabel?' ('+e.permissionGrantLabel+')':''),
           bypass:'Ohne Rückfrage erlaubt (VM)'+(e.permissionSummary?': '+e.permissionSummary:''),
           auto_review:'Automatisch freigegeben (Prüfung)',
-          allow_always:'Dauerfreigabe an Antigravity gesendet',
+          allow_always:'Dauerfreigabe an '+(turnAgent==='vibe'?'Mistral Vibe':turnAgent==='codex'?'Codex':'Antigravity')+' gesendet',
           cancelled:'Berechtigungsanfrage abgelehnt'
         }
         pushCall(el('div',label[scope]||'Freigabe gesendet','tool'),seq,'permission')
@@ -1923,8 +1937,8 @@ function historyNodes(data,feed,opts=null){
     }else if(e.agentSwitch){
       flush()
       const sw=e.agentSwitch
-      if(sw.toAgent==='codex'||sw.toAgent==='antigravity')turnAgent=sw.toAgent
-      const targetName=sw.toAgent==='antigravity'?'Antigravity':'Codex'
+      if(sw.toAgent==='codex'||sw.toAgent==='antigravity'||sw.toAgent==='vibe')turnAgent=sw.toAgent
+      const targetName=sw.toAgent==='antigravity'?'Antigravity':sw.toAgent==='vibe'?'Mistral Vibe':'Codex'
       const suffix=sw.resumed
         ?(sw.handoff?'Sitzung fortgesetzt · Kontext übergeben':'Sitzung fortgesetzt')
         :(sw.handoff?'Kontext übergeben':'')
@@ -2526,10 +2540,12 @@ function limitsNodes(onRefresh,withHeading=false,now=Date.now()){
     else if(!currentError)section.append(el('p','Noch nicht geladen.','quota-note'))
     return [section]
   }
-  section.append(
+  const cards=[
     providerCard('ChatGPT (Codex)',currentData.chatgpt,now),
     providerCard('Antigravity (Google)',currentData.antigravity,now)
-  )
+  ]
+  if(currentData.vibe)cards.push(providerCard('Mistral Vibe',currentData.vibe,now))
+  section.append(...cards)
   if(Number.isFinite(currentData.fetchedAt)){
     section.append(el('time','Stand: '+new Date(currentData.fetchedAt*1000).toLocaleTimeString('de-DE')))
   }
@@ -2562,7 +2578,7 @@ async function loadLimits(force=false){
     return
   }
   const origin=config, task={}
-  const prevSig=limitsData?JSON.stringify([limitsData.chatgpt,limitsData.antigravity]):''
+  const prevSig=limitsData?JSON.stringify([limitsData.chatgpt,limitsData.antigravity,limitsData.vibe]):''
   limitsRequest=task
   limitsLoading=true
   limitsError=''
@@ -2572,7 +2588,7 @@ async function loadLimits(force=false){
   try{
     const data=await request('/limits'+(force?'?refresh=1':''))
     if(config!==origin||limitsRequest!==task)return
-    const nextSig=JSON.stringify([data?.chatgpt,data?.antigravity])
+    const nextSig=JSON.stringify([data?.chatgpt,data?.antigravity,data?.vibe])
     changed=!prevSig||prevSig!==nextSig
     limitsData=data
     limitsLoadedAt=Date.now()
@@ -2801,7 +2817,7 @@ function usageViewNodes(data,p){
   const cost=data.cost||{}
   const weekly=data.weeklyBudget||{}
   const providers=Array.isArray(weekly.providers)?weekly.providers:[]
-  const apiOnly=!providers.length&&(weekly.apiKeyUsd>0||activeAuth==='api-key'||activeAuth==='gemini-api-key')
+  const apiOnly=!providers.length&&(weekly.apiKeyUsd>0||activeAuth==='api-key'||activeAuth==='gemini-api-key'||activeAuth==='mistral-api-key')
 
   const priceCard=el('div','','usage-card')
   const priceHead=el('div','','usage-card-head')
@@ -4984,6 +5000,10 @@ async function googleAccount(action){
   }catch(e){
     $('googleStatus').textContent=e.message
     googleState='unknown'
+    if(typeof stopMistralPoll==='function')stopMistralPoll()
+    mistralState='unknown'
+    mistralUrl=''
+    mistralCode=''
     $('googleForm').hidden=true
     $('googleAccount').textContent='Erneut prüfen'
   }finally{$('googleAccount').disabled=false}
@@ -4994,7 +5014,60 @@ $('googleAccount').onclick=()=>{
   googleAccount(googleState==='unknown'?null:googleState==='disconnected'?'login':'logout')
 }
 $('googleForm').onsubmit=e=>{e.preventDefault();googleAccount('confirm')}
-$('accountTab').onclick=()=>{selectSettings('accountSettings');googleAccount()}
+let mistralState='unknown',mistralUrl='',mistralCode='',mistralPollTimer=null
+function stopMistralPoll(){
+  if(mistralPollTimer){clearTimeout(mistralPollTimer);mistralPollTimer=null}
+}
+async function mistralAccount(action){
+  const origin=config
+  if(!$('mistralAccount'))return
+  if(action)stopMistralPoll()
+  $('mistralAccount').disabled=true
+  try{
+    const info=await request('/mistral',action?{action}:null)
+    if(action)resetLimitsCache()
+    if(origin!==config)return
+    const prevState=mistralState
+    mistralState=info.state
+    mistralUrl=info.url||''
+    mistralCode=info.code||''
+    if(mistralState==='connected'){
+      stopMistralPoll()
+      loadAntigravityModels('mistral',prevState==='pending')
+    }else if(mistralState==='disconnected'){
+      stopMistralPoll()
+      delete agyCatalogs.mistral;agyModelFetchedAt.delete('mistral');render()
+    }else if(mistralState==='pending'){
+      stopMistralPoll()
+      mistralPollTimer=setTimeout(()=>{
+        mistralPollTimer=null
+        if(config===origin&&mistralState==='pending')mistralAccount()
+      },2000)
+    }else{
+      stopMistralPoll()
+    }
+    if($('mistralPending'))$('mistralPending').hidden=mistralState!=='pending'
+    if($('mistralCode')){
+      $('mistralCode').hidden=!mistralCode
+      $('mistralCode').textContent=mistralCode
+    }
+    $('mistralStatus').textContent={connected:'Angemeldet',pending:'Anmeldung läuft …',disconnected:'Nicht angemeldet',error:'Anmeldung fehlgeschlagen. Bitte erneut versuchen.'}[mistralState]||mistralState
+    $('mistralAccount').textContent={connected:'Mistral abmelden',pending:'Anmeldung abbrechen',disconnected:'Mistral anmelden',error:'Mistral anmelden'}[mistralState]||'Erneut prüfen'
+    if(action==='login'&&mistralUrl)await transport({external:mistralUrl})
+  }catch(e){
+    stopMistralPoll()
+    if($('mistralStatus'))$('mistralStatus').textContent=e.message
+    mistralState='unknown'
+    if($('mistralPending'))$('mistralPending').hidden=true
+    if($('mistralAccount'))$('mistralAccount').textContent='Erneut prüfen'
+  }finally{if($('mistralAccount'))$('mistralAccount').disabled=false}
+}
+if($('mistralOpen'))$('mistralOpen').onclick=()=>transport({external:mistralUrl})
+if($('mistralAccount'))$('mistralAccount').onclick=()=>{
+  if(mistralState==='connected'&&!confirm('Mistral für alle Mistral-Vibe-Chats abmelden?'))return
+  mistralAccount(mistralState==='unknown'?null:(mistralState==='disconnected'||mistralState==='error')?'login':'logout')
+}
+$('accountTab').onclick=()=>{selectSettings('accountSettings');googleAccount();mistralAccount()}
 $('defaultsTab').onclick=()=>{selectSettings('defaultsSettings');if(typeof loadNewChatSettings==='function')loadNewChatSettings()}
 $('secretsSettingsTab').onclick=()=>{selectSettings('secretsSettings');loadServerSecrets()}
 $('scriptsSettingsTab').onclick=()=>{selectSettings('scriptsSettings');loadServerScripts()}
@@ -5045,6 +5118,10 @@ async function connect(credentials){
       }
     }
     googleState='unknown'
+    if(typeof stopMistralPoll==='function')stopMistralPoll()
+    mistralState='unknown'
+    mistralUrl=''
+    mistralCode=''
     account={state:'checking'}
     $('serverVersion').textContent='wird geladen …'
     listRequest=accountRequest=null
@@ -5147,7 +5224,7 @@ function openQuickNewChat({voice=false}={}){
   if(defaultModel)choices.set('__new__',{model:defaultModel,effort:defaultEffort})
   modeChoices.delete('__new__')
   $('prompt').value=drafts.get('__new__')||''
-  if(defaultAuth==='google'||defaultAuth==='gemini-api-key')loadAntigravityModels(defaultAuth)
+  if((defaultAuth==='google'||defaultAuth==='gemini-api-key'||defaultAuth==='mistral'||defaultAuth==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(defaultAuth)
   document.body.classList.remove('drawer')
   if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(null,null,false)
   render()
@@ -5251,7 +5328,7 @@ function renderQuickNewChat(){
     if(ef.dataset.list!=='auto'){ef.dataset.list='auto';ef.replaceChildren(new Option('Automatisch',''))}
     ef.value='';ef.disabled=true
   }else{
-    if(quickNewChat.auth==='google'||quickNewChat.auth==='gemini-api-key')loadAntigravityModels(quickNewChat.auth)
+    if((quickNewChat.auth==='google'||quickNewChat.auth==='gemini-api-key'||quickNewChat.auth==='mistral'||quickNewChat.auth==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(quickNewChat.auth)
     renderModels({
       auth:quickNewChat.auth,
       agent:AUTH_BY_VALUE[quickNewChat.auth]?.agent||'codex',
@@ -5262,7 +5339,7 @@ function renderQuickNewChat(){
     },quickNewChat.routing)
   }
   const mode=$('permissionMode')
-  mode.hidden=quickNewChat.auth!=='google'&&quickNewChat.auth!=='gemini-api-key'
+  mode.hidden=quickNewChat.auth!=='google'&&quickNewChat.auth!=='gemini-api-key'&&quickNewChat.auth!=='mistral'&&quickNewChat.auth!=='mistral-api-key'
   mode.disabled=quickNewChat.routing
   if(!mode.hidden){
     mode.value=quickNewChat.permissionMode||'auto'
@@ -5322,6 +5399,17 @@ async function submitQuickNewChat(prompt,attached){
         return
       }
     }
+    if(chosenAuth==='mistral'){
+      await mistralAccount()
+      if(config!==origin)return
+      if(mistralState!=='connected'){
+        quickNewChat.routing=false
+        render()
+        $('settings').click()
+        $('accountTab').click()
+        return
+      }
+    }
     if(chosenAuth==='chatgpt'&&account.state!=='connected'){
       quickNewChat.routing=false
       render()
@@ -5339,7 +5427,7 @@ async function submitQuickNewChat(prompt,attached){
     if(routeInfo&&quickNewChat.projectId==='auto'){
       recentRouteNotices.set(targetPid+'/'+created.id,routeInfo)
     }
-    const permMode=(chosenAuth==='google'||chosenAuth==='gemini-api-key')?(quickNewChat.permissionMode||'auto'):undefined
+    const permMode=(chosenAuth==='google'||chosenAuth==='gemini-api-key'||chosenAuth==='mistral'||chosenAuth==='mistral-api-key')?(quickNewChat.permissionMode||'auto'):undefined
     if(typeof setDraft==='function')setDraft('__new__','')
     else drafts.delete('__new__')
     if(typeof setDraftImages==='function')setDraftImages('__new__',[])
@@ -5419,7 +5507,7 @@ if($('moveChatForm'))$('moveChatForm').onsubmit=async e=>{
         prompt:res.lastUserPrompt,
         model:movedChat?.model||null,
         effort:movedChat?.effort||null,
-        permissionMode:(auth==='google'||auth==='gemini-api-key')?(movedChat?.permissionMode||'auto'):undefined
+        permissionMode:(auth==='google'||auth==='gemini-api-key'||auth==='mistral'||auth==='mistral-api-key')?(movedChat?.permissionMode||'auto'):undefined
       })
     }else{
       refreshList()
@@ -5435,7 +5523,7 @@ function settingsModelsFor(auth){
   if(!auth||auth==='auto')return {list:[],efforts:{},loading:false}
   const opt=AUTH_BY_VALUE[auth]
   if(!opt)return {list:[],efforts:{},loading:false}
-  if(opt.agent==='antigravity'){
+  if(opt.agent==='antigravity'||opt.agent==='vibe'){
     const map=agyCatalogs[auth]||{}
     const list=Object.keys(map)
     return {list,efforts:map,loading:!list.length&&agyModelRequests.has(auth)}
@@ -5445,6 +5533,12 @@ function settingsModelsFor(auth){
 function pickFastAgyModel(list){
   for(const m of list||[]){
     if(typeof m==='string'&&/hydrogen|flash/i.test(m))return m
+  }
+  return (list||[]).find(m=>typeof m==='string'&&m)||null
+}
+function pickFastVibeModel(list){
+  for(const m of list||[]){
+    if(typeof m==='string'&&/small|mini|nano|flash/i.test(m))return m
   }
   return (list||[]).find(m=>typeof m==='string'&&m)||null
 }
@@ -5459,12 +5553,15 @@ function resolveRouterDisplay(selectedAuth){
   let effModel=(isAutoAuth?info?.auto?.model:null)||byAuth?.model||null
   const opt=AUTH_BY_VALUE[effAuth]
   const isAgy=opt?.agent==='antigravity'
+  const isVibe=opt?.agent==='vibe'
   if(!effModel&&isAgy){
     effModel=pickFastAgyModel(Object.keys(agyCatalogs[effAuth]||{}))
+  }else if(!effModel&&isVibe){
+    effModel=pickFastVibeModel(Object.keys(agyCatalogs[effAuth]||{}))
   }
-  const effEffort=(isAutoAuth?info?.auto?.effort:null)||byAuth?.effort||'low'
-  const loading=Boolean(isAgy&&!effModel&&agyModelRequests.has(effAuth))
-  return {auth:effAuth,model:effModel,effort:effEffort,isAgy,loading,disconnected:false}
+  const effEffort=(isAutoAuth?info?.auto?.effort:null)||byAuth?.effort||(isVibe?'off':'low')
+  const loading=Boolean((isAgy||isVibe)&&!effModel&&agyModelRequests.has(effAuth))
+  return {auth:effAuth,model:effModel,effort:effEffort,isAgy,isVibe,loading,disconnected:false}
 }
 function renderRouterAutoSummary(selectedAuth,selectedModel){
   const box=$('routerAutoSummary')
@@ -5495,6 +5592,8 @@ function renderRouterAutoSummary(selectedAuth,selectedModel){
     box.textContent=prefix+'Modell wird geladen …'
   }else if(eff.isAgy){
     box.textContent=prefix+'schnelles Modell (Hydrogen/Flash, Denken: '+effortLabel+')'
+  }else if(eff.isVibe){
+    box.textContent=prefix+'schnelles Mistral-Vibe-Modell (Denken: '+effortLabel+')'
   }else{
     box.textContent=prefix+'Codex-Standardmodell (Denken: '+effortLabel+')'
   }
@@ -5546,7 +5645,7 @@ function renderNewChatSettings(){
   const effAuto=resolveRouterDisplay(rAuth.value)
   const autoLabel=effAuto?.model
     ?effAuto.model+' (Automatisch)'
-    :(effAuto?.auth&&!effAuto.isAgy?'Codex-Standardmodell (Automatisch)':'Automatisch (schnell)')
+    :(effAuto?.auth&&!effAuto.isAgy&&!effAuto.isVibe?'Codex-Standardmodell (Automatisch)':'Automatisch (schnell)')
   const stdLabel=rmInfo.loading
     ?'Modelle werden geladen …'
     :(effAuto?.model?'Standard / Schnell ('+effAuto.model+')':'Standard / Schnell')
@@ -5567,7 +5666,7 @@ async function loadNewChatSettings(){
   }
   loadModels()
   for(const a of availableAuths){
-    if(a==='google'||a==='gemini-api-key')loadAntigravityModels(a)
+    if((a==='google'||a==='gemini-api-key'||a==='mistral'||a==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(a)
   }
   try{
     const data=await request('/settings')
@@ -5587,7 +5686,7 @@ if($('defaultChatAuth'))$('defaultChatAuth').onchange=()=>{
   if($('defaultChatModel'))$('defaultChatModel').value=''
   if($('defaultChatEffort'))$('defaultChatEffort').value=''
   const v=$('defaultChatAuth').value
-  if(v==='google'||v==='gemini-api-key')loadAntigravityModels(v)
+  if((v==='google'||v==='gemini-api-key'||v==='mistral'||v==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(v)
   renderNewChatSettings()
 }
 if($('defaultChatModel'))$('defaultChatModel').onchange=()=>{
@@ -5597,7 +5696,7 @@ if($('defaultChatModel'))$('defaultChatModel').onchange=()=>{
 if($('routerAuth'))$('routerAuth').onchange=()=>{
   if($('routerModel'))$('routerModel').value=''
   const v=$('routerAuth').value
-  if(v==='google'||v==='gemini-api-key')loadAntigravityModels(v)
+  if((v==='google'||v==='gemini-api-key'||v==='mistral'||v==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(v)
   renderNewChatSettings()
 }
 if($('routerModel'))$('routerModel').onchange=()=>renderNewChatSettings()
@@ -5748,6 +5847,16 @@ $('composer').onsubmit=async e=>{
       if(key!==draftKey()||prompt!==$('prompt').value.trim()||$('send').disabled)return
     }
     if(auth==='google'&&googleState!=='connected'){
+      $('settings').click()
+      $('accountTab').click()
+      return
+    }
+    if(auth==='mistral'){
+      const key=draftKey()
+      await mistralAccount()
+      if(key!==draftKey()||prompt!==$('prompt').value.trim()||$('send').disabled)return
+    }
+    if(auth==='mistral'&&mistralState!=='connected'){
       $('settings').click()
       $('accountTab').click()
       return

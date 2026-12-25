@@ -99,6 +99,14 @@
 <label>Autorisierungscode<input id="googleCode" type="password" autocomplete="off" required></label>
 <button class="primary">Anmeldung abschließen</button>
 </form>
+<h2>Mistral Vibe</h2>
+<p id="mistralStatus" role="status"></p>
+<button id="mistralAccount">Mistral anmelden</button>
+<div id="mistralPending" hidden>
+<p>Öffne Mistral im Browser und schließe dort die Anmeldung ab.</p>
+<code id="mistralCode" hidden></code>
+<button type="button" id="mistralOpen" class="primary">Mistral öffnen ↗</button>
+</div>
 </section>
 <section id="defaultsSettings" hidden>
 <h2>Neue Chats &amp; Projektauswahl</h2>
@@ -205,7 +213,7 @@
 <dialog id="create"><form id="projectForm"><h1>Neues Projekt</h1>
 <label>Projektname<input id="name" required maxlength="128" placeholder="Meine Webseite"></label>
 <label>Beschreibung (optional)<input id="projectDesc" maxlength="500" placeholder="Wofür dieses Projekt gedacht ist (hilft bei der automatischen Zuordnung)"></label>
-<label>Zugang für den Hauptchat<select id="method"><option value="chatgpt">Codex · ChatGPT-Abo</option><option value="google">Antigravity · Google-Abo</option></select></label>
+<label>Zugang für den Hauptchat<select id="method"><option value="chatgpt">Codex · ChatGPT-Abo</option><option value="google">Antigravity · Google-Abo</option><option value="mistral">Mistral Vibe · Mistral-Abo</option></select></label>
 <p>Beim ersten Prompt startet eine kostenpflichtige VM. Jeder weitere Chat kann einen anderen Zugang auf derselben VM nutzen.</p>
 <footer><button id="back" type="button">Abbrechen</button><button class="primary">Anlegen</button></footer></form></dialog>
 <dialog id="moveChatDialog" aria-labelledby="moveChatTitle"><form id="moveChatForm">

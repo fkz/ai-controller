@@ -329,16 +329,17 @@ test('available auth methods filter selectors and empty chat picker switches age
 
   // Default: only subscriptions are shown in project method select and empty chat picker.
   ctx.syncProjectAuthOptions()
-  assert.deepEqual(methodSelect.options.map(o=>o.value),['chatgpt','google'])
+  assert.deepEqual(methodSelect.options.map(o=>o.value),['chatgpt','google','mistral'])
 
   const emptyNode=makeEl('div','','empty')
   ctx.attachEmptyAuthPicker(emptyNode,projects[0])
   const section=emptyNode.querySelector('.chat-auth-section')
   const picker=emptyNode.querySelector('.chat-auth-picker')
   assert.equal(section.hidden,false)
-  assert.deepEqual(picker.children.map(b=>b.children[0].text),['Codex','Antigravity'])
+  assert.deepEqual(picker.children.map(b=>b.children[0].text),['Codex','Antigravity','Mistral Vibe'])
   assert.equal(picker.children[0].attrs['aria-pressed'],'true')
   assert.equal(picker.children[1].attrs['aria-pressed'],'false')
+  assert.equal(picker.children[2].attrs['aria-pressed'],'false')
 
   // Clicking Antigravity switches agent optimistically, clears model/mode choices, loads models, and persists.
   await picker.children[1].onclick()
@@ -364,7 +365,7 @@ test('available auth methods filter selectors and empty chat picker switches age
   }
   fields.chatAuth=chatAuthSelect
   ctx.renderChatAuth(projects[0],projects[0].chats[0],false)
-  assert.deepEqual(chatAuthSelect.options.map(o=>o.text),['Codex','Antigravity'])
+  assert.deepEqual(chatAuthSelect.options.map(o=>o.text),['Codex','Antigravity','Mistral Vibe'])
   assert.equal(chatAuthSelect.value,'google')
   assert.equal(chatAuthSelect.disabled,false)
 

@@ -23,6 +23,7 @@ import shlex
 from datetime import datetime
 import account
 import agy_login
+import vibe_login
 import cron_store
 import push
 import mcp_secrets
@@ -64,6 +65,7 @@ weekly_spend_cache = None
 MODEL_OPTIONS_TTL = 300
 models_lock = threading.Lock()
 antigravity_models_cache = {}
+vibe_models_cache = {}
 
 
 def invalidate_limits_cache():
@@ -77,12 +79,20 @@ def invalidate_limits(clear_persisted=True, provider=None):
     global limits_cache, last_known_limits, weekly_spend_cache
     limits_cache = None
     weekly_spend_cache = None
-    if provider in ("chatgpt", "google"):
-        limits_key = "chatgpt" if provider == "chatgpt" else "antigravity"
+    if provider in ("chatgpt", "google", "mistral"):
+        limits_key = {
+            "chatgpt": "chatgpt",
+            "google": "antigravity",
+            "mistral": "vibe",
+        }[provider]
         if isinstance(last_known_limits, dict):
             updated = dict(last_known_limits)
             updated.pop(limits_key, None)
-            last_known_limits = updated if any(k in updated for k in ("chatgpt", "antigravity")) else None
+            last_known_limits = (
+                updated
+                if any(k in updated for k in ("chatgpt", "antigravity", "vibe"))
+                else None
+            )
         if clear_persisted and db is not None:
             with contextlib.suppress(sqlite3.Error):
                 with db_lock, db:
@@ -107,8 +117,10 @@ def invalidate_models(auth=None):
     with models_lock:
         if auth is None:
             antigravity_models_cache.clear()
+            vibe_models_cache.clear()
         else:
             antigravity_models_cache.pop(auth, None)
+            vibe_models_cache.pop(auth, None)
 
 
 def _merge_effort_maps(base, extra):
@@ -202,6 +214,70 @@ def read_antigravity_models(auth, refresh=False):
     return {m: list(efforts.get(m, [])) for m in models_list}
 
 
+def cached_vibe_catalog(auth, all_projects=None):
+    with models_lock:
+        entry = vibe_models_cache.get(auth)
+        cached_catalog = {k: list(v) for k, v in entry[1].items()} if entry else {}
+    obs_models, obs_efforts = observed_antigravity_models(auth, all_projects)
+    if cached_catalog:
+        models_list = list(cached_catalog.keys())
+        efforts = _merge_effort_maps(obs_efforts, cached_catalog)
+    else:
+        models_list = obs_models
+        efforts = obs_efforts
+    return models_list, efforts
+
+
+def record_vibe_models(auth, choices, discovered):
+    if AGENTS.get(auth) != "vibe":
+        return
+    with models_lock:
+        entry = vibe_models_cache.get(auth)
+        if not entry:
+            return
+        ts, catalog = entry
+        updated = {k: list(v) for k, v in catalog.items()}
+        for model_id in choices or []:
+            updated.setdefault(model_id, [])
+        for model_id, levels in (discovered or {}).items():
+            if isinstance(levels, list):
+                updated[model_id] = list(levels)
+        vibe_models_cache[auth] = (ts, updated)
+
+
+def read_vibe_models(auth, refresh=False):
+    if AGENTS.get(auth) != "vibe":
+        raise ValueError("Invalid Mistral Vibe auth")
+    now = time.monotonic()
+    with models_lock:
+        cached = vibe_models_cache.get(auth)
+        if not refresh and cached and now - cached[0] < MODEL_OPTIONS_TTL:
+            return {k: list(v) for k, v in cached[1].items()}
+    if auth == "mistral" and vibe_login.status()["state"] != "connected":
+        models_list, efforts = observed_antigravity_models(auth)
+        return {m: list(efforts.get(m, [])) for m in models_list}
+    try:
+        live = vibe_login.models(auth)
+    except (account.LoginRequired, FileNotFoundError):
+        models_list, efforts = observed_antigravity_models(auth)
+        return {m: list(efforts.get(m, [])) for m in models_list}
+    except Exception as exc:
+        print("Mistral Vibe models failed", type(exc).__name__, flush=True)
+        models_list, efforts = cached_vibe_catalog(auth)
+        return {m: list(efforts.get(m, [])) for m in models_list}
+    if live:
+        obs_models, obs_efforts = observed_antigravity_models(auth)
+        merged = {
+            m: list(levels) if levels else list(obs_efforts.get(m, []))
+            for m, levels in live.items()
+        }
+        with models_lock:
+            vibe_models_cache[auth] = (time.monotonic(), merged)
+        return {k: list(v) for k, v in merged.items()}
+    models_list, efforts = cached_vibe_catalog(auth)
+    return {m: list(efforts.get(m, [])) for m in models_list}
+
+
 LIMIT_SAMPLES_RETENTION_DAYS = 180
 
 
@@ -259,7 +335,7 @@ def _persist_limits(payload, sampled_at=None):
         return
     merged = dict(last_known_limits or {})
     merged["fetchedAt"] = payload.get("fetchedAt")
-    for key in ("chatgpt", "antigravity"):
+    for key in ("chatgpt", "antigravity", "vibe"):
         info = payload.get(key)
         if isinstance(info, dict) and info.get("state") != "error":
             merged[key] = info
@@ -867,21 +943,25 @@ def read_limits(refresh=False):
         cached = limits_cache
         if not refresh and cached and time.monotonic() - cached[0] < LIMITS_TTL:
             return cached[1]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             chatgpt = pool.submit(account.limits)
             antigravity = pool.submit(agy_login.limits)
+            vibe = pool.submit(vibe_login.limits)
             cg_res = chatgpt.result()
             ag_res = antigravity.result()
+            vb_res = vibe.result()
             sampled_at = time.time()
             payload = dict(
                 fetchedAt=int(sampled_at),
                 chatgpt=cg_res,
                 antigravity=ag_res,
+                vibe=vb_res,
             )
         _persist_limits(payload, sampled_at=sampled_at)
         if (
             payload["chatgpt"].get("state") != "error"
             and payload["antigravity"].get("state") != "error"
+            and payload["vibe"].get("state") != "error"
         ):
             limits_cache = (time.monotonic(), payload)
         else:
@@ -4408,8 +4488,9 @@ def _parse_review_decision(raw):
 
 
 def review_permission_request(pid, cid, auth, user_prompt, info):
-    """Evaluate an Antigravity permission request against the user's prompt & chat context."""
-    if auth not in ("google", "gemini-api-key"):
+    """Evaluate a permission request against the user's prompt & chat context."""
+    agent = AGENTS.get(auth)
+    if agent not in ("antigravity", "vibe"):
         return "ask", None
     p = projects().get(pid)
     recent = []
@@ -4456,7 +4537,10 @@ def review_permission_request(pid, cid, auth, user_prompt, info):
         + json.dumps(payload, ensure_ascii=False)
     )
     try:
-        raw = agy_login.prompt(auth, instruction, timeout_seconds=20, fast=True)
+        if agent == "vibe":
+            raw = vibe_login.prompt(auth, instruction, timeout_seconds=20, fast=True)
+        else:
+            raw = agy_login.prompt(auth, instruction, timeout_seconds=20, fast=True)
     except Exception:
         return "ask", None
     decision, reason = _parse_review_decision(raw)
@@ -4513,7 +4597,7 @@ def request_permission(
 
     # 3. In Auto mode, run prompt-aware AI safety review before interrupting the user.
     review_hint = None
-    if mode == "auto" and auth in ("google", "gemini-api-key") and len(once) == 1:
+    if mode == "auto" and AGENTS.get(auth) in ("antigravity", "vibe") and len(once) == 1:
         if callable(on_review):
             review_detail = info.get("summary") or info.get("displaySummary")
             try:
@@ -4541,7 +4625,8 @@ def request_permission(
             review_hint = {"decision": "ask", "reason": reason}
 
     # 4. Interactive user approval card (structured permissionRequest + backwards-compatible fields).
-    labels = {"allow_once": "Einmal erlauben", "allow_always": "Dauerhaft erlauben (Antigravity)"}
+    agent_label = _agent_display_name(AGENTS.get(auth, "antigravity"))
+    labels = {"allow_once": "Einmal erlauben", "allow_always": f"Dauerhaft erlauben ({agent_label})"}
     ordered_choices = sorted(
         choices.items(),
         key=lambda item: 0 if item[1]["kind"] == "allow_once" else 1,
@@ -4746,9 +4831,9 @@ def suggest_turn_meta(send, incoming, question, answer, *, want_name=False, conf
         None,
     )
     for opt in session.get("configOptions") or []:
-        if opt.get("id") in ("reasoning_effort", "thought_level"):
+        if opt.get("id") in ("reasoning_effort", "thought_level", "thinking"):
             vals = [item.get("value") for item in opt.get("options") or []]
-            target = next((v for v in ("none", "minimal", "low") if v in vals), None)
+            target = next((v for v in ("off", "none", "minimal", "low") if v in vals), None)
             if target and target != opt.get("currentValue"):
                 try:
                     call(
@@ -4860,6 +4945,9 @@ def regenerate_chat_title(p, cid):
         if AGENTS[auth] == "antigravity":
             raw = agy_login.prompt(auth, instruction)
             meta_result = agy_login.last_prompt_result()
+        elif AGENTS[auth] == "vibe":
+            raw = vibe_login.prompt(auth, instruction)
+            meta_result = vibe_login.last_prompt_result()
         else:
             raw = account.prompt(auth, instruction)
     except (account.LoginRequired, FileNotFoundError):
@@ -4895,8 +4983,14 @@ def regenerate_chat_title(p, cid):
     return dict(id=cid, name=title)
 
 
-AGENTS = {"chatgpt": "codex", "api-key": "codex",
-          "google": "antigravity", "gemini-api-key": "antigravity"}
+AGENTS = {
+    "chatgpt": "codex",
+    "api-key": "codex",
+    "google": "antigravity",
+    "gemini-api-key": "antigravity",
+    "mistral": "vibe",
+    "mistral-api-key": "vibe",
+}
 
 
 def _agent_message_fingerprint(text):
@@ -4966,7 +5060,7 @@ def _scan_chat_turns(pid, cid):
             turn_auth = e.get("auth") if isinstance(e.get("auth"), str) and e.get("auth") in AGENTS else None
             turn_agent = (
                 e.get("agent")
-                if e.get("agent") in ("codex", "antigravity")
+                if e.get("agent") in ("codex", "antigravity", "vibe")
                 else (AGENTS[turn_auth] if turn_auth else None)
             )
         elif e.get("stopReason"):
@@ -5123,9 +5217,9 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
             is_at_source_end = is_latest
             source_turns_at_fork = len(completed_turns)
 
-        if AGENTS[auth] == "antigravity" and not target_message_id and not is_at_source_end:
+        if AGENTS[auth] in ("antigravity", "vibe") and not target_message_id and not is_at_source_end:
             raise Conflict(
-                "Dieser ältere Antigravity-Zug enthält keine Nachrichten-ID und kann nur am Chat-Ende geforkt werden."
+                f"Dieser ältere {_agent_display_name(AGENTS[auth])}-Zug enthält keine Nachrichten-ID und kann nur am Chat-Ende geforkt werden."
             )
 
         source_name = (
@@ -5206,6 +5300,9 @@ def available_auths():
     methods.append("google")
     if worker.has_secret("gemini"):
         methods.append("gemini-api-key")
+    methods.append("mistral")
+    if worker.has_secret("mistral"):
+        methods.append("mistral-api-key")
     return methods
 
 
@@ -5255,7 +5352,11 @@ def _clip_handoff_text(text, limit=HANDOFF_MSG_MAX_CHARS):
 
 
 def _agent_display_name(agent):
-    return "Antigravity" if agent == "antigravity" else "Codex"
+    if agent == "antigravity":
+        return "Antigravity"
+    if agent == "vibe":
+        return "Mistral Vibe"
+    return "Codex"
 
 
 def build_handoff_context(pid, cid, after_seq, target_agent, resumed=False, fallback_agent=None):
@@ -5299,7 +5400,7 @@ def build_handoff_context(pid, cid, after_seq, target_agent, resumed=False, fall
             continue
         if e.get("role") == "user":
             flush_agent()
-            if e.get("agent") in ("codex", "antigravity"):
+            if e.get("agent") in ("codex", "antigravity", "vibe"):
                 current_agent = e["agent"]
             elif isinstance(e.get("auth"), str) and e.get("auth") in AGENTS:
                 current_agent = AGENTS[e["auth"]]
@@ -5538,6 +5639,13 @@ def _ready_auths():
         pass
     if worker.has_secret("openai"):
         ready.append("api-key")
+    try:
+        if vibe_login.status().get("state") == "connected":
+            ready.append("mistral")
+    except Exception:
+        pass
+    if worker.has_secret("mistral"):
+        ready.append("mistral-api-key")
     return ready
 
 
@@ -5546,7 +5654,7 @@ def _pick_router_auth(settings):
     if configured in AGENTS:
         return configured
     ready = _ready_auths()
-    for candidate in ("google", "gemini-api-key", "chatgpt", "api-key"):
+    for candidate in ("google", "gemini-api-key", "chatgpt", "api-key", "mistral", "mistral-api-key"):
         if candidate in ready:
             return candidate
     return None
@@ -5556,6 +5664,15 @@ def _pick_fast_antigravity_model(choices):
     for choice in choices or ():
         if isinstance(choice, str) and any(
             tok in choice.lower() for tok in ("hydrogen", "flash")
+        ):
+            return choice
+    return next((c for c in (choices or ()) if isinstance(c, str) and c), None)
+
+
+def _pick_fast_vibe_model(choices):
+    for choice in choices or ():
+        if isinstance(choice, str) and any(
+            tok in choice.lower() for tok in ("small", "mini", "nano", "flash")
         ):
             return choice
     return next((c for c in (choices or ()) if isinstance(c, str) and c), None)
@@ -5572,6 +5689,12 @@ def resolve_auto_router_info(all_projects=None):
             model = _pick_fast_antigravity_model(choices)
             levels = efforts.get(model, []) if model else []
             effort = next((v for v in ("none", "minimal", "low") if v in levels), "low")
+            by_auth[auth] = {"model": model, "effort": effort}
+        elif AGENTS[auth] == "vibe":
+            choices, efforts = cached_vibe_catalog(auth, all_projects)
+            model = _pick_fast_vibe_model(choices)
+            levels = efforts.get(model, []) if model else []
+            effort = next((v for v in ("off", "none", "minimal", "low") if v in levels), "off")
             by_auth[auth] = {"model": model, "effort": effort}
         else:
             by_auth[auth] = {"model": None, "effort": "low"}
@@ -5633,6 +5756,9 @@ def _available_models_for_routing(all_projects, ready_auths):
     for auth in ready_auths:
         if AGENTS[auth] == "antigravity":
             choices, _ = cached_antigravity_catalog(auth, all_projects)
+            out[auth] = list(choices)[:12]
+        elif AGENTS[auth] == "vibe":
+            choices, _ = cached_vibe_catalog(auth, all_projects)
             out[auth] = list(choices)[:12]
         else:
             try:
@@ -5771,6 +5897,17 @@ def route_new_chat(prompt, *, images=None, auth=None, model=None, effort=None):
                 model=router_model,
             )
             meta = agy_login.last_prompt_result()
+            if isinstance(meta, tuple) and meta[1]:
+                used_model = meta[1]
+        elif AGENTS[router_auth] == "vibe":
+            raw = vibe_login.prompt(
+                router_auth,
+                instruction,
+                timeout_seconds=25,
+                fast=not bool(router_model),
+                model=router_model,
+            )
+            meta = vibe_login.last_prompt_result()
             if isinstance(meta, tuple) and meta[1]:
                 used_model = meta[1]
         else:
@@ -5985,15 +6122,25 @@ def move_chat(source_pid, cid, target_pid):
     }
 
 
-def configure_mode(session, session_id, preference, rpc):
-    if preference == "bypass":
+def configure_mode(session, session_id, preference, rpc, *, agent="antigravity"):
+    if preference == "bypass" and agent != "vibe":
         return "bypass"
     modes = session.get("modes") or {}
     config = next((o for o in session.get("configOptions") or [] if o["id"] == "mode"), {})
     current = modes.get("currentModeId") or config.get("currentValue")
     offered = {m["id"] for m in modes.get("availableModes", [])}
     values = {o["value"] for o in config.get("options", []) if "value" in o}
-    candidates = ("auto", "accept-edits", "default") if preference == "auto" else (preference,)
+    if agent == "vibe":
+        if preference == "bypass":
+            candidates = ("auto-approve",)
+        elif preference == "auto":
+            candidates = ("smart-approve", "auto", "accept-edits", "default", "ask")
+        elif preference == "default":
+            candidates = ("default", "ask")
+        else:
+            candidates = (preference,)
+    else:
+        candidates = ("auto", "accept-edits", "default") if preference == "auto" else (preference,)
     target = next((m for m in candidates if m in offered or m in values), None)
     if not target:
         if preference != "auto" and preference != current and (current or offered or values):
@@ -6017,14 +6164,20 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         event(p, body, chat_id)
 
     auth = chat_auth(p, chat_id)
-    subscription = auth in ("chatgpt", "google")
+    subscription = auth in ("chatgpt", "google", "mistral")
     if auth == "google":
         access = agy_login.access()
     elif auth == "chatgpt":
         access = account.access()
+    elif auth == "mistral":
+        access = vibe_login.access()
     else:
         access = None
-        worker.secret("gemini" if auth == "gemini-api-key" else "openai")
+        worker.secret(
+            "gemini" if auth == "gemini-api-key"
+            else "mistral" if auth == "mistral-api-key"
+            else "openai"
+        )
     pid = p["id"]
     with boot_locks.setdefault(pid, threading.Lock()):
         p = projects()[pid]
@@ -6224,7 +6377,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                         params = msg.get("params", {})
                         meta = {}
                         if (
-                            auth in ("google", "gemini-api-key")
+                            AGENTS[auth] in ("antigravity", "vibe")
                             and method == "session/prompt"
                             and params.get("sessionId") == thread["session"]
                             and (forms or mode == "bypass")
@@ -6384,6 +6537,11 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                             "Antigravity verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
                             "Google abmelden und erneut anmelden."
                         )
+                    if code == -32000 and auth == "mistral":
+                        raise account.LoginRequired(
+                            "Mistral Vibe verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
+                            "Mistral abmelden und erneut anmelden."
+                        )
                     number = code if type(code) is int else "?"
                     raise AgentError(f"{AGENTS[auth]} · {method} · ACP-Fehler {number}")
                 return msg["result"]
@@ -6392,9 +6550,11 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     try:
         capabilities = {"elicitation": {"form": {}}} if forms else {}
         init_result = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
-        if not subscription:
+        if auth in ("api-key", "gemini-api-key"):
             rpc(4, "authenticate", {"methodId": auth})
         agent_caps = (init_result or {}).get("agentCapabilities") or {}
+        prompt_caps = agent_caps.get("promptCapabilities") or agent_caps.get("prompt_capabilities") or {}
+        supports_images = prompt_caps.get("image") is not False
         mcp_caps = agent_caps.get("mcpCapabilities") or agent_caps.get("mcp_capabilities") or {}
         mcp_servers = (
             [{
@@ -6451,9 +6611,19 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 raise Conflict(f"{AGENTS[auth]} unterstützt das Forken von Sitzungen nicht.")
             fork_params = dict(params, sessionId=fork_info["sourceSession"])
             air_fork = build_air_fork_meta(p, fork_info, auth)
-            if air_fork is not None:
-                fork_params["_meta"] = {"jetbrains": {"air": {"fork": air_fork}}}
-            session = rpc(2, "session/fork", fork_params)
+            if current_agent == "vibe":
+                if isinstance(fork_info.get("messageId"), str) and fork_info["messageId"].strip():
+                    fork_params["messageId"] = fork_info["messageId"].strip()
+                try:
+                    session = rpc(2, "session/fork", fork_params)
+                except AgentError:
+                    # Mistral Vibe v2.x requires the source session to be loaded before forking.
+                    rpc(11, "session/load", dict(params, sessionId=fork_info["sourceSession"]))
+                    session = rpc(2, "session/fork", fork_params)
+            else:
+                if air_fork is not None:
+                    fork_params["_meta"] = {"jetbrains": {"air": {"fork": air_fork}}}
+                session = rpc(2, "session/fork", fork_params)
             thread["session"] = session["sessionId"]
             thread.pop("fork", None)
         else:
@@ -6499,7 +6669,11 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             ):
                 raise Conflict("Modellwechsel fehlgeschlagen")
         actual_model = selected or option.get("currentValue")
-        effort_id = "thought_level" if AGENTS[auth] == "antigravity" else "reasoning_effort"
+        effort_id = (
+            "thought_level" if AGENTS[auth] == "antigravity"
+            else "thinking" if AGENTS[auth] == "vibe"
+            else "reasoning_effort"
+        )
         level = next((o for o in session.get("configOptions", [])
                       if o["id"] == effort_id), {})
         levels = [item["value"] for item in level.get("options", [])]
@@ -6519,14 +6693,23 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         thread["model"] = actual_model
         thread["effort"] = effort
         thread["sessionEffort"] = effort or level.get("currentValue")
-        if AGENTS[auth] == "antigravity":
-            thread["activeMode"] = configure_mode(initial_session, thread["session"], mode, rpc)
+        if AGENTS[auth] in ("antigravity", "vibe"):
+            thread["activeMode"] = configure_mode(
+                initial_session, thread["session"], mode, rpc, agent=AGENTS[auth]
+            )
             thread["permissionMode"] = mode
-            record_antigravity_models(auth, choices, discovered)
+            if AGENTS[auth] == "antigravity":
+                record_antigravity_models(auth, choices, discovered)
+            else:
+                record_vibe_models(auth, choices, discovered)
         persist()
         turn_id = 3
         text = prompt
         turn_images = list(images or [])
+        if turn_images and not supports_images:
+            raise Conflict(
+                f"Diese Version von {_agent_display_name(current_agent)} unterstützt noch keine Bildanhänge."
+            )
         user_message = True
         turn_purpose = "user"
         last_prompt = prompt or "[Bild]"
@@ -6834,11 +7017,15 @@ def public(p, catalog_cache=None, all_projects=None):
         auth = chat_auth(p, chat_info["id"])
         chat_models = list(thread.get("models", []))
         chat_efforts = {k: list(v) for k, v in (thread.get("efforts") or {}).items()}
-        if AGENTS[auth] == "antigravity":
+        if AGENTS[auth] in ("antigravity", "vibe"):
             chat_info.update(permissionMode=thread.get("permissionMode", "auto"),
                              activeMode=thread.get("activeMode"))
             if auth not in catalog_cache:
-                catalog_cache[auth] = cached_antigravity_catalog(auth, all_projects)
+                catalog_cache[auth] = (
+                    cached_antigravity_catalog(auth, all_projects)
+                    if AGENTS[auth] == "antigravity"
+                    else cached_vibe_catalog(auth, all_projects)
+                )
             fallback_models, fallback_efforts = catalog_cache[auth]
             if not chat_models and fallback_models:
                 chat_models = list(fallback_models)
@@ -6906,7 +7093,7 @@ class Handler(BaseHTTPRequestHandler):
                     else parts[-1] if len(parts) in (2, 3) else "projects"
                 )
                 if action not in {
-                    "projects", "account", "google", "limits", "models", "history", "usage", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
+                    "projects", "account", "google", "mistral", "limits", "models", "history", "usage", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
                     "download", "chat", "start", "stop", "model-options", "chats", "fork", "move", "route", "settings", "answer", "read", "later", "archive", "push", "search", "title",
                 }:
                     action = "unknown"
@@ -7029,6 +7216,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, account.models(details=True))
                 if AGENTS.get(auth) == "antigravity":
                     return self.reply(200, read_antigravity_models(auth, refresh=refresh))
+                if AGENTS.get(auth) == "vibe":
+                    return self.reply(200, read_vibe_models(auth, refresh=refresh))
                 return self.reply(400, {"error": "Invalid auth"})
             if not post and parts == ["projects", "models"]:
                 qs = urllib.parse.parse_qs(url.query)
@@ -7038,6 +7227,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, account.models())
                 if AGENTS.get(auth) == "antigravity":
                     return self.reply(200, list(read_antigravity_models(auth, refresh=refresh).keys()))
+                if AGENTS.get(auth) == "vibe":
+                    return self.reply(200, list(read_vibe_models(auth, refresh=refresh).keys()))
                 return self.reply(400, {"error": "Invalid auth"})
             if parts == ["projects", "push"]:
                 if not post:
@@ -7148,6 +7339,14 @@ class Handler(BaseHTTPRequestHandler):
                 invalidate_limits(provider="google")
                 invalidate_models("google")
                 return self.reply(200, agy_login.manage(body.get("action"), body.get("code")))
+            if parts == ["projects", "mistral"]:
+                if not post:
+                    return self.reply(200, vibe_login.status())
+                if body.get("action") == "logout" and active:
+                    raise Conflict("Bitte laufende Aufträge abwarten.")
+                invalidate_limits(provider="mistral")
+                invalidate_models("mistral")
+                return self.reply(200, vibe_login.manage(body.get("action")))
             if parts == ["projects", "settings"]:
                 if not post:
                     return self.reply(
@@ -7787,6 +7986,8 @@ class Handler(BaseHTTPRequestHandler):
                     fallback_models, fallback_efforts = (
                         cached_antigravity_catalog(auth)
                         if AGENTS[auth] == "antigravity"
+                        else cached_vibe_catalog(auth)
+                        if AGENTS[auth] == "vibe"
                         else ([], {})
                     )
                     chat_models = list(thread.get("models", [])) or fallback_models

@@ -72,7 +72,8 @@ test('loadLimits caches for 60s, refreshes on demand and updates open dialog',as
       return {
         fetchedAt:1766400000,
         chatgpt:{state:'connected',groups:[{name:'Codex',windows:[{label:'5-Stunden-Fenster',usedPercent:20}]}]},
-        antigravity:{state:'connected',groups:[{name:'Gemini',windows:[{label:'Wochenfenster',usedPercent:40}]}]}
+        antigravity:{state:'connected',groups:[{name:'Gemini',windows:[{label:'Wochenfenster',usedPercent:40}]}]},
+        vibe:{state:'connected',plan:'Pro',groups:[{name:'Mistral Vibe',windows:[{label:'Wochenfenster',usedPercent:15}]}]}
       }
     }
   })
@@ -81,6 +82,9 @@ test('loadLimits caches for 60s, refreshes on demand and updates open dialog',as
   assert.equal($('limitsDialog').open,true)
   assert.deepEqual(calls,['/limits'])
   assert.equal($('limitsContent').children.length,1)
+  const cards=$('limitsContent').children[0].children.filter(c=>c.cls==='quota-card')
+  assert.equal(cards.length,3)
+  assert.equal(cards[2].children[0].children[0].text,'Mistral Vibe')
   await ctx.loadLimits(false)
   assert.deepEqual(calls,['/limits'])
   await ctx.loadLimits(true)

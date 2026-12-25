@@ -47,6 +47,7 @@ let
   app = pkgs.runCommand "ai-controller" { } ''
     mkdir -p "$out"
     cp ${./agy_login.py} "$out/agy_login.py"
+    cp ${./vibe_login.py} "$out/vibe_login.py"
     cp ${./account.py} "$out/account.py"
     cp ${./push.py} "$out/push.py"
     cp ${./usage.py} "$out/usage.py"
@@ -372,6 +373,11 @@ in {
       default = null;
       description = "Optional Gemini API key file for Antigravity projects.";
     };
+    mistralKeyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional Mistral API key file for Mistral Vibe projects.";
+    };
     apiKeyFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -501,7 +507,7 @@ in {
     wantedBy = [ "multi-user.target" ];
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ] ++ lib.optional journalCfg.enable "systemd-tmpfiles-setup.service";
-    path = [ pkgs.openssh pkgs.codex agy pkgs.bubblewrap ] ++ cfg.scriptPackages;
+    path = [ pkgs.openssh pkgs.codex agy pkgs.mistral-vibe pkgs.bubblewrap ] ++ cfg.scriptPackages;
     serviceConfig = {
       DynamicUser = true;
       StateDirectory = "ai-controller";
@@ -517,7 +523,8 @@ in {
         "storage-key:${cfg.storageKey}"
         "known-hosts:/var/secrets/ai-known-hosts"
       ] ++ lib.optional (cfg.apiKeyFile != null) "openai:${cfg.apiKeyFile}"
-        ++ lib.optional (cfg.geminiKeyFile != null) "gemini:${cfg.geminiKeyFile}";
+        ++ lib.optional (cfg.geminiKeyFile != null) "gemini:${cfg.geminiKeyFile}"
+        ++ lib.optional (cfg.mistralKeyFile != null) "mistral:${cfg.mistralKeyFile}";
       ExecStart = "${pkgs.python3}/bin/python3 -B -u ${app}/api.py";
       Restart = "on-failure";
       PrivateTmp = true;

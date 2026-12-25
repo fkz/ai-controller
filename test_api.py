@@ -294,15 +294,23 @@ class Lifecycle(unittest.TestCase):
         secrets_dir = worker.STATE / "creds"
         secrets_dir.mkdir(mode=0o700)
         with patch.object(worker, "SECRETS", secrets_dir):
-            self.assertEqual(self.call("/account")["authMethods"], ["chatgpt", "google"])
+            self.assertEqual(self.call("/account")["authMethods"], ["chatgpt", "google", "mistral"])
             (secrets_dir / "openai").write_text("   \n")
-            self.assertEqual(self.call("/account")["authMethods"], ["chatgpt", "google"])
+            self.assertEqual(self.call("/account")["authMethods"], ["chatgpt", "google", "mistral"])
             (secrets_dir / "openai").write_text("sk-test\n")
-            self.assertEqual(self.call("/account")["authMethods"], ["chatgpt", "api-key", "google"])
+            self.assertEqual(
+                self.call("/account")["authMethods"],
+                ["chatgpt", "api-key", "google", "mistral"],
+            )
             (secrets_dir / "gemini").write_text("gem-test\n")
             self.assertEqual(
                 self.call("/account")["authMethods"],
-                ["chatgpt", "api-key", "google", "gemini-api-key"],
+                ["chatgpt", "api-key", "google", "gemini-api-key", "mistral"],
+            )
+            (secrets_dir / "mistral").write_text("mis-test\n")
+            self.assertEqual(
+                self.call("/account")["authMethods"],
+                ["chatgpt", "api-key", "google", "gemini-api-key", "mistral", "mistral-api-key"],
             )
 
     def test_switch_agent_before_and_after_messages_with_handoff_and_resume(self):

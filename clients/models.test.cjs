@@ -122,3 +122,24 @@ test('Codex chats keep using Codex catalog and ignore Antigravity catalog',async
   assert.deepEqual($('model').options.map(o=>o.value),['','gpt-5.4'])
   assert.equal($('model').disabled,false)
 })
+
+test('Mistral Vibe chat loads Vibe model catalog and renders thinking levels including off',async()=>{
+  const calls=[]
+  const vibeChat={id:'c3',auth:'mistral',agent:'vibe',models:[],efforts:{}}
+  const {ctx,$}=loadModelHelpers({
+    project:()=>({id:'p1',auth:'mistral',agent:'vibe'}),
+    selectedChat:()=>vibeChat,
+    request:async path=>{
+      calls.push(path)
+      return {'devstral-2':['off','low','high'],'devstral-small':['off','low']}
+    }
+  })
+  await ctx.loadAntigravityModels('mistral')
+  assert.deepEqual(calls,['/model-options?auth=mistral'])
+  ctx.renderModels(vibeChat,false)
+  assert.deepEqual($('model').options.map(o=>o.value),['','devstral-2','devstral-small'])
+  $('model').value='devstral-2'
+  $('model').onchange()
+  assert.deepEqual($('effort').options.map(o=>o.value),['','off','low','high'])
+  assert.equal($('effort').options[1].text,'Denken: Aus')
+})

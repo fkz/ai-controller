@@ -242,8 +242,10 @@ nav .children .search-snippet mark{background:#fef08a;color:inherit;border-radiu
 nav .children .search-count{color:var(--accent);font-weight:600}
 
 #feed[data-agent="antigravity"] article.agent time::before{content:'Antigravity · '}
+#feed[data-agent="vibe"] article.agent time::before{content:'Mistral Vibe · '}
 #feed article.agent[data-agent="codex"] time::before{content:'Codex · '}
 #feed article.agent[data-agent="antigravity"] time::before{content:'Antigravity · '}
+#feed article.agent[data-agent="vibe"] time::before{content:'Mistral Vibe · '}
 #questionForm legend{white-space:pre-wrap;max-width:100%}
 nav .project-row{display:flex;align-items:stretch}
 nav .project-row .project{flex:1;min-width:0}

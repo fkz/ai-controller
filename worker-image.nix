@@ -33,14 +33,17 @@ let
         };
         users.users.runner.isNormalUser = true;
         environment.systemPackages = with pkgs; [
-          git python3 util-linux procps gnutar gzip nodejs_22 cli agy
+          git python3 util-linux procps gnutar gzip nodejs_22 cli agy mistral-vibe
         ];
         systemd.tmpfiles.rules = [
           "d /home/runner/workspace 0750 runner users -"
           "d /home/runner/.codex 0700 runner users -"
+          "d /home/runner/.vibe 0700 runner users -"
           "d /usr/local/bin 0755 root root -"
           "L+ /usr/local/bin/agy - - - - /run/current-system/sw/bin/agy"
           "L+ /usr/local/bin/codex-acp - - - - /run/current-system/sw/bin/codex-acp"
+          "L+ /usr/local/bin/vibe - - - - /run/current-system/sw/bin/vibe"
+          "L+ /usr/local/bin/vibe-acp - - - - /run/current-system/sw/bin/vibe-acp"
           "f /var/lib/ai-ready 0644 root root -"
         ];
         system.stateVersion = "26.05";
