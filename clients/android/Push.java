@@ -92,7 +92,7 @@ final class Push {
     static void setActiveChat(Context context, String projectId, String chatId) {
         activeProject = projectId;
         activeChat = chatId;
-        if (projectId != null && chatId != null) {
+        if (foreground && projectId != null && chatId != null) {
             String key = projectId + "/" + chatId;
             NotificationManager nm = (NotificationManager) context.getApplicationContext()
                 .getSystemService(Context.NOTIFICATION_SERVICE);
@@ -250,6 +250,7 @@ final class Push {
                 .putString("registeredUrl", "")
                 .putString("error", "")
                 .remove("notified")
+                .remove("fallbackActive")
                 .apply();
         }
         if (!distributor.isEmpty() && !token.isEmpty()) sendUnregister(app, distributor, token);
@@ -438,7 +439,11 @@ final class Push {
         } else {
             body = "Ein Chat braucht Aufmerksamkeit";
         }
-        postNotification(app, FALLBACK_ID, channel, "AI Controller", body, null, null, null, null);
+        synchronized (Push.class) {
+            if (!p.getBoolean("enabled", false) || !token.equals(p.getString("token", ""))) return;
+            p.edit().putBoolean("fallbackActive", true).apply();
+            postNotification(app, FALLBACK_ID, channel, "AI Controller", body, null, null, null, null);
+        }
     }
 
     private static void prefetchAttentionChats(Context app, JSONObject creds, JSONArray projects, Set<String> priorityKeys) {
@@ -783,7 +788,9 @@ final class Push {
         Context app = context.getApplicationContext();
         ensureChannels(app);
         NotificationManager nm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm != null) nm.cancel(FALLBACK_ID);
+        SharedPreferences p = prefs(app);
+        boolean fallbackActive = p.getBoolean("fallbackActive", false);
+        boolean effectiveAlert = alertNew || (!foreground && fallbackActive && p.getBoolean("enabled", false));
 
         Map<String, JSONObject> currentAttention = new HashMap<String, JSONObject>();
         Map<String, List<NotifyAction>> currentActions = new HashMap<String, List<NotifyAction>>();
@@ -844,7 +851,6 @@ final class Push {
             }
         }
 
-        SharedPreferences p = prefs(app);
         JSONObject notified;
         try {
             notified = new JSONObject(p.getString("notified", "{}"));
@@ -874,17 +880,23 @@ final class Push {
             if (viewing && nm != null) {
                 nm.cancel(notificationId(key));
             }
-            if (alertNew && !attentionKey.equals(previous) && !viewing && hasNotificationPermission(app)) {
+            if (effectiveAlert && !attentionKey.equals(previous) && !viewing && hasNotificationPermission(app)) {
                 alerted.add(key);
                 postNotification(app, notificationId(key), item.optString("channel", CHANNEL_COMPLETED),
                     item.optString("title", "AI Controller"), item.optString("body", ""),
                     item.optString("projectId"), item.optString("chatId"),
                     attentionKey, currentActions.get(key));
             }
-            try { next.put(key, attentionKey); } catch (Exception ignored) {}
+            if (effectiveAlert || foreground) {
+                try { next.put(key, attentionKey); } catch (Exception ignored) {}
+            }
         }
 
-        p.edit().putString("notified", next.toString()).apply();
+        boolean clearFallback = alertNew || foreground || !alerted.isEmpty();
+        if (clearFallback && nm != null) nm.cancel(FALLBACK_ID);
+        SharedPreferences.Editor editor = p.edit().putString("notified", next.toString());
+        if (clearFallback && fallbackActive) editor.putBoolean("fallbackActive", false);
+        editor.apply();
         return alerted;
     }
 

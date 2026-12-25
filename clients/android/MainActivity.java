@@ -36,6 +36,8 @@ public class MainActivity extends Activity {
     private ImageStore imageStore;
     private final List<String> pendingShared = new ArrayList<>();
     private volatile boolean pageLoaded;
+    private boolean resumed;
+    private boolean pendingRefresh;
 
     private static final class RawJson {
         final String raw;
@@ -126,6 +128,10 @@ public class MainActivity extends Activity {
             @Override public void onPageFinished(WebView w, String url) {
                 pageLoaded = true;
                 notifySharedImages();
+                if (pendingRefresh && resumed && !isDestroyed()) {
+                    pendingRefresh = false;
+                    ui.evaluateJavascript("window.refreshNow && window.refreshNow()", null);
+                }
             }
         });
         ui.setWebChromeClient(new WebChromeClient() {
@@ -151,9 +157,12 @@ public class MainActivity extends Activity {
             }
         }));
         Push.setRefreshListener(() -> runOnUiThread(() -> {
-            if (!isDestroyed() && ui != null) {
-                ui.evaluateJavascript("window.refreshNow && window.refreshNow()", null);
+            if (isDestroyed() || ui == null) return;
+            if (!resumed) {
+                pendingRefresh = true;
+                return;
             }
+            ui.evaluateJavascript("window.refreshNow && window.refreshNow()", null);
         }));
         ui.loadUrl("file:///android_asset/index.html");
         handleShareIntent(getIntent());
@@ -228,10 +237,16 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
         Push.setForeground(true);
+        if (pageLoaded && ui != null && !isDestroyed()) {
+            pendingRefresh = false;
+            ui.evaluateJavascript("window.refreshNow && window.refreshNow()", null);
+        }
     }
 
     @Override protected void onPause() {
+        resumed = false;
         Push.setForeground(false);
         super.onPause();
     }
@@ -640,6 +655,8 @@ public class MainActivity extends Activity {
         });
     }
     @Override protected void onDestroy() {
+        resumed = false;
+        pendingRefresh = false;
         Push.setUiListener(null);
         Push.setRefreshListener(null);
         Push.setForeground(false);
