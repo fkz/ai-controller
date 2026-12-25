@@ -383,6 +383,121 @@ test('renderSecretQuestion defaults to chat scope and toggles between chat and p
   }])
 })
 
+test('renderScriptQuestion supports once, chat, and project approval scopes and renderProjectScriptsView toggles chat approval',async()=>{
+  const makeEl=(tag,text='',cls='')=>{
+    const node={
+      tag,
+      textContent:text,
+      className:cls,
+      children:[],
+      attrs:{},
+      hidden:false,
+      disabled:false,
+      append(...xs){for(const x of xs)this.children.push(typeof x==='string'?{textContent:x,children:[]}:x)},
+      replaceChildren(...xs){this.children=[];this.append(...xs)},
+      setAttribute(k,v){this.attrs[k]=v},
+      get lastChild(){return this.children[this.children.length-1]},
+    }
+    return node
+  }
+  const collectText=node=>!node?'':[node.textContent||'',...(node.children||[]).map(collectText)].filter(Boolean).join(' ')
+  const findButtons=(node,out=[])=>{
+    if(!node)return out
+    if(node.tag==='button')out.push(node)
+    for(const c of node.children||[])findButtons(c,out)
+    return out
+  }
+  const sent=[]
+  const ctx=vm.createContext({
+    el:makeEl,
+    Option:class{constructor(t,v){this.textContent=t;this.value=v}},
+    request:async(path,body)=>{sent.push({path,body});return {}},
+    refresh(){},
+    refreshList(){},
+    openSettings(){},
+    loadServerScripts(){},
+    loadServerCron(){},
+    chatId:()=>'c1',
+    lastView:'',
+  })
+  vm.runInContext(part('function scriptSecretEnvName','function renderPermissionQuestion'),ctx)
+  vm.runInContext(part('function renderScriptQuestion','let serverSecrets='),ctx)
+
+  // 1) Interactive script question defaults to once and supports chat scope
+  const form=makeEl('form')
+  ctx.renderScriptQuestion(
+    form,
+    {id:'p1'},
+    {
+      id:'sq1',
+      chatId:'c1',
+      scriptRequest:{name:'deploy-site',description:'Deploy',reason:'Push build',target:'controller',secrets:[]},
+    },
+    'Antigravity'
+  )
+  const qBtns=findButtons(form)
+  const onceBtn=qBtns.find(b=>b.textContent==='Einmalig')
+  const chatBtn=qBtns.find(b=>b.textContent==='Für diesen Chat')
+  const projBtn=qBtns.find(b=>b.textContent==='Ganzes Projekt')
+  const submitBtn=qBtns.find(b=>b.className==='primary')
+  assert.equal(onceBtn.attrs['aria-pressed'],'true')
+  assert.equal(submitBtn.textContent,'Ausführen')
+
+  chatBtn.onclick()
+  assert.equal(chatBtn.attrs['aria-pressed'],'true')
+  assert.equal(projBtn.attrs['aria-pressed'],'false')
+  assert.equal(submitBtn.textContent,'Ausführen & für Chat erlauben')
+
+  await form.onsubmit({preventDefault(){}})
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{
+    path:'/p1/answer',
+    body:{
+      id:'sq1',
+      chatId:'c1',
+      action:'accept',
+      content:{autoApprove:true,scope:'chat'},
+    },
+  }])
+
+  // 2) Scripts tab renders per-chat badges, other-chat overrides, and triggers chat_approval
+  sent.length=0
+  const feed=makeEl('div')
+  ctx.renderProjectScriptsView({
+    chatId:'c1',
+    vmRunning:false,
+    chats:[{id:'main',name:'Hauptchat'},{id:'c1',name:'Release'},{id:'c2',name:'Analyse'}],
+    enabled:[
+      {name:'deploy-site',autoApprove:false,chatAutoApprove:null,effectiveAutoApprove:false},
+      {name:'check-logs',autoApprove:true,chatAutoApprove:false,effectiveAutoApprove:false},
+    ],
+    chatOverrides:{c2:{'deploy-site':true},c1:{'check-logs':false}},
+    available:[
+      {name:'deploy-site',description:'Deploy',target:'controller',timeout:60,secrets:[],sandbox:true,network:true},
+      {name:'check-logs',description:'Logs',target:'controller',timeout:30,secrets:[],sandbox:true,network:true},
+    ],
+    cronJobs:[],
+    runs:[],
+  },{id:'p1',name:'Werkstatt'},feed)
+
+  const viewText=collectText(feed)
+  assert.match(viewText,/Mit Rückfrage \(Projekt\)/)
+  assert.match(viewText,/Mit Rückfrage \(nur dieser Chat\)/)
+  assert.match(viewText,/Chat-Ausnahmen: Analyse \(ohne Rückfrage\)/)
+
+  const vBtns=findButtons(feed)
+  const allowChatBtn=vBtns.find(b=>b.textContent==='Für Chat ohne Rückfrage')
+  const resetChatBtn=vBtns.find(b=>b.textContent==='Projekt-Standard nutzen')
+  assert.ok(allowChatBtn)
+  assert.ok(resetChatBtn)
+
+  await allowChatBtn.onclick()
+  await resetChatBtn.onclick()
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[
+    {path:'/p1/scripts',body:{action:'chat_approval',chatId:'c1',name:'deploy-site',autoApprove:true}},
+    {path:'/p1/scripts',body:{action:'chat_approval',chatId:'c1',name:'check-logs',autoApprove:null}},
+  ])
+})
+
 test('formatScriptPolicyParts summarizes sandbox mode, opt-ins, and cgroup resource limits',()=>{
   const ctx=vm.createContext({})
   vm.runInContext(part('function scriptSecretEnvName','function renderScriptCodePreview'),ctx)

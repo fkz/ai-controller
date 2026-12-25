@@ -2194,7 +2194,7 @@ function show(data,p) {
 }
 const tabName=()=>usage?'usage':files?'files':secretsTab?'secrets':scriptsTab?'scripts':'history'
 const filesScope=()=>fileBrowser.scope||chatId()
-const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):tabName()==='secrets'?'?chatId='+encodeURIComponent(chatId()):tabName()==='usage'&&usageScope==='chat'?'?chatId='+encodeURIComponent(chatId()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
+const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):(tabName()==='secrets'||tabName()==='scripts')?'?chatId='+encodeURIComponent(chatId()):tabName()==='usage'&&usageScope==='chat'?'?chatId='+encodeURIComponent(chatId()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
 function resetView(){
   lastView=''
   loadedView=''
@@ -4270,12 +4270,16 @@ function renderProjectScriptsView(data,p,feed){
   const available=data.available||[]
   const byName=new Map(available.map(item=>[item.name,item]))
   const chats=data.chats||[{id:'main',name:'Hauptchat'}]
+  const chatNameById=new Map(chats.map(c=>[c.id,c.name||(c.id==='main'?'Hauptchat':c.id)]))
+  const activeChatId=data.chatId||(typeof chatId==='function'?chatId():'main')
+  const activeChatName=chatNameById.get(activeChatId)||(activeChatId==='main'?'Hauptchat':activeChatId)
+  const chatOverrides=data.chatOverrides||{}
   const cronJobs=data.cronJobs||[]
   const runs=data.runs||[]
 
   const banner=el('div','','secrets-banner')
   const info=el('p','')
-  info.append('Skripte werden deklarativ über Nix (',el('code','services.ai-controller.scripts'),') definiert. Aktivierte Skripte können vom Agenten, per Cron-Job oder hier manuell ausgeführt werden. Gebundene Secrets landen isoliert nur im Skriptlauf (',el('code','$AI_SECRETS_DIR/<name>'),' / ',el('code','$AI_SECRET_*'),'); über ',el('code','ai-chat'),' kann ein Controller-Skript bei Bedarf einen KI-Chat anstoßen.')
+  info.append('Skripte werden deklarativ über Nix (',el('code','services.ai-controller.scripts'),') definiert. Aktivierte Skripte können vom Agenten, per Cron-Job oder hier manuell ausgeführt werden; ob eine Rückfrage nötig ist, lässt sich pro Chat („',activeChatName,'“) oder projektweit festlegen. Gebundene Secrets landen isoliert nur im Skriptlauf (',el('code','$AI_SECRETS_DIR/<name>'),' / ',el('code','$AI_SECRET_*'),'); über ',el('code','ai-chat'),' kann ein Controller-Skript bei Bedarf einen KI-Chat anstoßen.')
   const pill=el('span',data.vmRunning?'VM aktiv · Controller & Worker-VM verfügbar':'VM aus · Controller-Skripte verfügbar','source-badge'+(data.vmRunning?' live':''))
   banner.append(info,pill)
   wrap.append(banner)
@@ -4287,13 +4291,18 @@ function renderProjectScriptsView(data,p,feed){
   }else{
     for(const entry of enabledList){
       const item=byName.get(entry.name)
+      const hasChatOverride=typeof entry.chatAutoApprove==='boolean'
       const row=el('div','','secret-row')
       const col=el('div','','secret-info')
       const title=el('div','','secret-title')
       title.append(el('strong',entry.name))
       if(item){
         title.append(el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'))
-        title.append(el('span',entry.autoApprove?'Ohne Rückfrage':'Mit Rückfrage','secret-pill'+(entry.autoApprove?' auto':' granted')))
+        if(hasChatOverride){
+          title.append(el('span',entry.chatAutoApprove?'Ohne Rückfrage (nur dieser Chat)':'Mit Rückfrage (nur dieser Chat)','secret-pill chat-scope'))
+        }else{
+          title.append(el('span',entry.autoApprove?'Ohne Rückfrage (Projekt)':'Mit Rückfrage (Projekt)','secret-pill'+(entry.autoApprove?' auto':' granted')))
+        }
         title.append(el('span','Nix','secret-pill'))
       }
       col.append(title)
@@ -4308,6 +4317,13 @@ function renderProjectScriptsView(data,p,feed){
         }else{
           meta.append(el('span','Keine gebundenen Secrets'))
         }
+        const otherOverrides=[]
+        for(const [ocid,omap] of Object.entries(chatOverrides)){
+          if(ocid===activeChatId||!omap||typeof omap[entry.name]!=='boolean')continue
+          const oname=chatNameById.get(ocid)||(ocid==='main'?'Hauptchat':ocid)
+          otherOverrides.push(oname+' ('+(omap[entry.name]?'ohne Rückfrage':'mit Rückfrage')+')')
+        }
+        if(otherOverrides.length)meta.append(el('span','Chat-Ausnahmen: '+otherOverrides.join(', ')))
       }else{
         meta.append(el('span','In der Nix-Konfiguration nicht mehr vorhanden'))
       }
@@ -4323,7 +4339,28 @@ function renderProjectScriptsView(data,p,feed){
         runToggle.onclick=()=>{runPanel.hidden=!runPanel.hidden}
         acts.append(runToggle)
 
-        const autoBtn=el('button',entry.autoApprove?'Rückfrage aktivieren':'Ohne Rückfrage')
+        const chatAutoLabel=hasChatOverride
+          ?(entry.chatAutoApprove?'Chat-Freigabe entfernen':'Projekt-Standard nutzen')
+          :(entry.autoApprove?'In diesem Chat nachfragen':'Für Chat ohne Rückfrage')
+        const nextChatAuto=hasChatOverride?null:!entry.autoApprove
+        const chatAutoBtn=el('button',chatAutoLabel)
+        chatAutoBtn.type='button'
+        chatAutoBtn.onclick=async()=>{
+          chatAutoBtn.disabled=true
+          try{
+            await request('/'+p.id+'/scripts',{
+              action:'chat_approval',
+              chatId:activeChatId,
+              name:entry.name,
+              autoApprove:nextChatAuto
+            })
+            lastView=''
+            refresh()
+          }catch{chatAutoBtn.disabled=false}
+        }
+        acts.append(chatAutoBtn)
+
+        const autoBtn=el('button',entry.autoApprove?'Projekt: Mit Rückfrage':'Projekt: Ohne Rückfrage')
         autoBtn.type='button'
         autoBtn.onclick=async()=>{
           autoBtn.disabled=true
@@ -4628,11 +4665,14 @@ function renderScriptQuestion(form,p,q,agent){
   card.append(el('small','Die gebundenen Secrets sind nur innerhalb dieses Skriptlaufs verfügbar und nie für den Agenten lesbar. Ausgaben werden vor der Rückgabe redigiert.'))
   form.append(card)
 
-  const autoWrap=el('label','','script-auto-check')
-  const autoCb=el('input','')
-  autoCb.type='checkbox'
-  autoWrap.append(autoCb,el('span','Künftig für dieses Projekt ohne Rückfrage erlauben'))
-  form.append(autoWrap)
+  let scope='once'
+  const scopeSwitch=el('div','','mode-switch')
+  const onceBtn=el('button','Einmalig')
+  const chatBtn=el('button','Für diesen Chat')
+  const projBtn=el('button','Ganzes Projekt')
+  onceBtn.type=chatBtn.type=projBtn.type='button'
+  scopeSwitch.append(onceBtn,chatBtn,projBtn)
+  form.append(scopeSwitch)
 
   const cancel=el('button','Ablehnen')
   cancel.type='button'
@@ -4640,6 +4680,21 @@ function renderScriptQuestion(form,p,q,agent){
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
   form.append(warning,cancel,submit)
+
+  function syncScope(){
+    onceBtn.setAttribute('aria-pressed',String(scope==='once'))
+    chatBtn.setAttribute('aria-pressed',String(scope==='chat'))
+    projBtn.setAttribute('aria-pressed',String(scope==='project'))
+    submit.textContent=scope==='chat'
+      ?'Ausführen & für Chat erlauben'
+      :scope==='project'
+        ?'Ausführen & für Projekt erlauben'
+        :'Ausführen'
+  }
+  onceBtn.onclick=()=>{scope='once';syncScope()}
+  chatBtn.onclick=()=>{scope='chat';syncScope()}
+  projBtn.onclick=()=>{scope='project';syncScope()}
+  syncScope()
 
   async function respond(action){
     if(submit.disabled)return
@@ -4650,7 +4705,7 @@ function renderScriptQuestion(form,p,q,agent){
         id:q.id,
         chatId:q.chatId,
         action,
-        content:action==='accept'?{autoApprove:autoCb.checked}:{}
+        content:action==='accept'?{autoApprove:scope!=='once',scope}:{}
       })
       refresh()
     }catch(e){

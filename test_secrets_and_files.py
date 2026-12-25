@@ -2046,6 +2046,192 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
                 self.assertFalse(compact_runs[0]["truncated"])
                 self.assertIsInstance(compact_runs[0]["runId"], int)
 
+    def test_per_chat_script_auto_approve_overrides_mcp_and_lifecycle(self):
+        p = self.call("", {"name": "chat-scripts-proj"}, 201)
+        pid = p["id"]
+        p2 = self.call("", {"name": "other-proj"}, 201)
+        pid2 = p2["id"]
+        chat_a = self.call(f"/{pid}/chats", {"name": "Chat A"}, 201)["id"]
+        chat_b = self.call(f"/{pid}/chats", {"name": "Chat B"}, 201)["id"]
+        proj = api.projects()[pid]
+        proj["ip"] = "127.0.0.1"
+        proj["instance"] = "inst-cs1"
+        api.save(proj, "running")
+
+        scripts_file = self.tmp / "chat-scripts.json"
+        scripts_file.write_text(
+            json.dumps(
+                {
+                    "deploy-site": {
+                        "description": "Deploy site",
+                        "target": "controller",
+                        "secrets": [],
+                        "timeout": 30,
+                        "sandbox": False,
+                        "content": '#!/bin/sh\necho "ran:$1"\n',
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"AI_SCRIPTS": str(scripts_file)}):
+            self.call(
+                f"/{pid}/scripts",
+                {"action": "enable", "name": "deploy-site", "autoApprove": False},
+            )
+
+            # 1) Enable autoApprove only for chat_a via chat_approval API
+            upd = self.call(
+                f"/{pid}/scripts",
+                {
+                    "action": "chat_approval",
+                    "chatId": chat_a,
+                    "name": "deploy-site",
+                    "autoApprove": True,
+                },
+            )
+            self.assertEqual(
+                upd["enabled"],
+                [
+                    {
+                        "name": "deploy-site",
+                        "autoApprove": False,
+                        "chatAutoApprove": True,
+                        "effectiveAutoApprove": True,
+                    }
+                ],
+            )
+            self.assertEqual(upd["chatOverrides"], {chat_a: {"deploy-site": True}})
+
+            # chat_b still requires approval; chat_a does not
+            view_b = self.call(f"/{pid}/scripts?chatId={chat_b}")
+            self.assertEqual(
+                view_b["enabled"][0],
+                {
+                    "name": "deploy-site",
+                    "autoApprove": False,
+                    "chatAutoApprove": None,
+                    "effectiveAutoApprove": False,
+                },
+            )
+            self.assertEqual(view_b["chatOverrides"], {chat_a: {"deploy-site": True}})
+            self.assertFalse(api.mcp_list_scripts(pid, chat_a)["scripts"][0]["requiresApproval"])
+            self.assertTrue(api.mcp_list_scripts(pid, chat_b)["scripts"][0]["requiresApproval"])
+
+            # 2) Reverse direction: project default True, chat_b overrides to False ("ask in this chat")
+            self.call(
+                f"/{pid}/scripts",
+                {"action": "enable", "name": "deploy-site", "autoApprove": True},
+            )
+            # Redundant True override on chat_a is automatically cleaned up
+            self.assertEqual(self.call(f"/{pid}/scripts")["chatOverrides"], {})
+            self.call(
+                f"/{pid}/scripts",
+                {
+                    "action": "chat_approval",
+                    "chatId": chat_b,
+                    "name": "deploy-site",
+                    "autoApprove": False,
+                },
+            )
+            self.assertTrue(api.mcp_list_scripts(pid, chat_b)["scripts"][0]["requiresApproval"])
+            self.assertFalse(api.mcp_list_scripts(pid, chat_a)["scripts"][0]["requiresApproval"])
+
+            # Reset chat_b override back to project default via autoApprove=None
+            self.call(
+                f"/{pid}/scripts",
+                {
+                    "action": "chat_approval",
+                    "chatId": chat_b,
+                    "name": "deploy-site",
+                    "autoApprove": None,
+                },
+            )
+            self.assertFalse(api.mcp_list_scripts(pid, chat_b)["scripts"][0]["requiresApproval"])
+
+            # 3) Interactive approval with scope="chat" only approves for that chat, NOT the whole project
+            self.call(
+                f"/{pid}/scripts",
+                {"action": "enable", "name": "deploy-site", "autoApprove": False},
+            )
+            with api.operation(pid, "chat", chat_a), ThreadPoolExecutor(max_workers=2) as pool:
+                run_fut = pool.submit(
+                    api.mcp_run_script,
+                    pid,
+                    chat_a,
+                    True,
+                    "deploy-site",
+                    "Check release",
+                    ["v1"],
+                )
+                q = None
+                for _ in range(100):
+                    with api.question_lock:
+                        pending = api.questions.get((pid, chat_a))
+                        if pending and pending[0].get("scriptRequest"):
+                            q = pending[0]
+                            break
+                    time.sleep(0.02)
+                self.assertIsNotNone(q)
+                self.call(
+                    f"/{pid}/answer",
+                    {
+                        "id": q["id"],
+                        "chatId": chat_a,
+                        "action": "accept",
+                        "content": {"autoApprove": True, "scope": "chat"},
+                    },
+                )
+                res = run_fut.result(timeout=5)
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(res["stdout"], "ran:v1\n")
+
+            # chat_a is now auto-approved, while project default & chat_b still require approval
+            self.assertFalse(api.mcp_list_scripts(pid, chat_a)["scripts"][0]["requiresApproval"])
+            self.assertTrue(api.mcp_list_scripts(pid, chat_b)["scripts"][0]["requiresApproval"])
+            self.assertFalse(self.call(f"/{pid}/scripts?chatId={chat_a}")["enabled"][0]["autoApprove"])
+
+            # Second call in chat_a runs without prompting
+            res2 = api.mcp_run_script(pid, chat_a, False, "deploy-site", "Second run", ["v2"])
+            self.assertEqual(res2["status"], "completed")
+            self.assertEqual(res2["stdout"], "ran:v2\n")
+
+            # Call in chat_b with forms=False is still denied because it still requires approval
+            denied_b = api.mcp_run_script(pid, chat_b, False, "deploy-site", "From B", ["v3"])
+            self.assertEqual(denied_b["status"], "denied")
+
+            # 4) Forking chat_a does NOT inherit chat_a's auto-approval override
+            proj = api.projects()[pid]
+            proj["chats"][chat_a]["session"] = "sess-a"
+            api.save(proj, "running")
+            api.event(proj, {"user": "hi"}, chat_a)
+            api.event(proj, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}, chat_a)
+            api.event(proj, {"stopReason": "end_turn"}, chat_a)
+            forked = self.call(f"/{pid}/fork", {"chatId": chat_a}, 201)
+            self.assertTrue(api.mcp_list_scripts(pid, forked["id"])["scripts"][0]["requiresApproval"])
+
+            # 5) Moving chat_a drops its chat_a script override cleanly
+            self.call(f"/{pid}/move", {"chatId": chat_a, "targetProjectId": pid2})
+            self.assertEqual(self.call(f"/{pid}/scripts")["chatOverrides"], {})
+
+            # 6) Disabling script cleans up any remaining chat overrides
+            self.call(
+                f"/{pid}/scripts",
+                {"action": "chat_approval", "chatId": chat_b, "name": "deploy-site", "autoApprove": True},
+            )
+            self.assertEqual(self.call(f"/{pid}/scripts")["chatOverrides"], {chat_b: {"deploy-site": True}})
+            self.call(f"/{pid}/scripts", {"action": "disable", "name": "deploy-site"})
+            self.assertEqual(self.call(f"/{pid}/scripts")["chatOverrides"], {})
+
+            # 7) Validation errors
+            self.call(f"/{pid}/scripts?chatId=deadbeef0000", code=404)
+            self.call(f"/{pid}/scripts?chatId=../bad", code=400)
+            self.call(
+                f"/{pid}/scripts",
+                {"action": "chat_approval", "chatId": chat_b, "name": "deploy-site", "autoApprove": True},
+                code=400,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

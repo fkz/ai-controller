@@ -1971,7 +1971,7 @@ def start(p):
         # Creating chats stays responsive during a slow VM boot or restore.
         with writer(p["id"]):
             current = projects()[p["id"]]
-            for field in ("chats", "main_name", "last_activity", "secrets", "chatSecrets", "scripts", "suggestion"):
+            for field in ("chats", "main_name", "last_activity", "secrets", "chatSecrets", "scripts", "chatScripts", "suggestion"):
                 if field in current:
                     p[field] = current[field]
             save(p, status)
@@ -2152,9 +2152,19 @@ def answer_question(pid, body):
                 raise ValueError
             if values is not None and not isinstance(values, dict):
                 raise ValueError
+            vals = values or {}
+            raw_scope = vals.get("scope")
+            if raw_scope is not None:
+                if raw_scope not in ("once", "chat", "project"):
+                    raise ValueError("Ungültige Freigabe-Reichweite.")
+                auto_approve = raw_scope in ("chat", "project")
+                auto_scope = raw_scope
+            else:
+                auto_approve = bool(vals.get("autoApprove"))
+                auto_scope = "project" if auto_approve else "once"
             result.update(
                 action="accept",
-                content={"autoApprove": bool((values or {}).get("autoApprove"))},
+                content={"autoApprove": auto_approve, "scope": auto_scope},
             )
         else:
             values = body.get("content")
@@ -2569,20 +2579,97 @@ def mcp_request_secret(pid, cid, forms, name, reason):
         }
 
 
+def _chat_scripts_map(p):
+    raw = p.get("chatScripts")
+    if not isinstance(raw, dict):
+        return {}
+    enabled = p.get("scripts") or {}
+    valid_chats = {"main", *(p.get("chats") or {}).keys()}
+    result = {}
+    for cid, entries in raw.items():
+        if cid not in valid_chats or not isinstance(entries, dict):
+            continue
+        cleaned = {}
+        for sname, val in entries.items():
+            if sname not in enabled or not isinstance(val, bool):
+                continue
+            proj_default = bool((enabled.get(sname) or {}).get("autoApprove", False))
+            if val != proj_default:
+                cleaned[sname] = val
+        if cleaned:
+            result[cid] = dict(sorted(cleaned.items()))
+    return result
+
+
+def script_auto_approve_info(p, cid, name):
+    enabled = p.get("scripts") or {}
+    proj_default = bool((enabled.get(name) or {}).get("autoApprove", False))
+    override = _chat_scripts_map(p).get(cid, {}).get(name)
+    effective = proj_default if override is None else bool(override)
+    return effective, override, proj_default
+
+
+def _enabled_scripts_list(p, cid=None):
+    enabled = p.get("scripts") or {}
+    chat_overrides = _chat_scripts_map(p).get(cid, {}) if cid is not None else {}
+    out = []
+    for k, v in sorted(enabled.items()):
+        proj_default = bool((v or {}).get("autoApprove"))
+        entry = {"name": k, "autoApprove": proj_default}
+        if cid is not None:
+            override = chat_overrides.get(k)
+            entry["chatAutoApprove"] = override
+            entry["effectiveAutoApprove"] = proj_default if override is None else override
+        out.append(entry)
+    return out
+
+
+def set_chat_script_auto_approve(pid, cid, name, auto_approve):
+    name = scripts_store.validate_name(name)
+    if auto_approve is not None and not isinstance(auto_approve, bool):
+        raise ValueError("Ungültiger Freigabe-Wert.")
+    with writer(pid):
+        p = projects()[pid]
+        cid = _validate_project_chat_id(p, cid)
+        enabled = p.get("scripts") or {}
+        if name not in enabled:
+            raise ValueError(f"Skript „{name}“ ist für dieses Projekt nicht aktiviert.")
+        proj_default = bool((enabled.get(name) or {}).get("autoApprove", False))
+        chat_map = dict(p.get("chatScripts") or {})
+        entries = dict(chat_map.get(cid) or {})
+        if auto_approve is None or auto_approve == proj_default:
+            entries.pop(name, None)
+        else:
+            entries[name] = auto_approve
+        if entries:
+            chat_map[cid] = dict(sorted(entries.items()))
+        else:
+            chat_map.pop(cid, None)
+        if chat_map:
+            p["chatScripts"] = chat_map
+        else:
+            p.pop("chatScripts", None)
+        save(p, p["status"])
+        return _enabled_scripts_list(p, cid), _chat_scripts_map(p)
+
+
 def enable_project_script(pid, name, auto_approve=False):
     name = scripts_store.validate_name(name)
     if not scripts_store.exists(name):
         raise KeyError(name)
+    flag = bool(auto_approve)
     with writer(pid):
         p = projects()[pid]
         enabled = dict(p.get("scripts") or {})
-        enabled[name] = {"autoApprove": bool(auto_approve)}
+        enabled[name] = {"autoApprove": flag}
         p["scripts"] = enabled
+        chat_map = _chat_scripts_map(p)
+        if chat_map:
+            p["chatScripts"] = chat_map
+        else:
+            p.pop("chatScripts", None)
         save(p, p["status"])
-    return [
-        {"name": k, "autoApprove": bool(v.get("autoApprove"))}
-        for k, v in sorted(p["scripts"].items())
-    ]
+    return _enabled_scripts_list(p)
 
 
 def disable_project_script(pid, name):
@@ -2592,11 +2679,13 @@ def disable_project_script(pid, name):
         enabled = dict(p.get("scripts") or {})
         enabled.pop(name, None)
         p["scripts"] = enabled
+        chat_map = _chat_scripts_map(p)
+        if chat_map:
+            p["chatScripts"] = chat_map
+        else:
+            p.pop("chatScripts", None)
         save(p, p["status"])
-    return [
-        {"name": k, "autoApprove": bool(v.get("autoApprove"))}
-        for k, v in sorted(p["scripts"].items())
-    ]
+    return _enabled_scripts_list(p)
 
 
 def _format_script_run_row(row, project_names=None):
@@ -3458,20 +3547,20 @@ def cron_monitor():
         time.sleep(15)
 
 
-def mcp_list_scripts(pid):
+def mcp_list_scripts(pid, cid="main"):
     p = projects()[pid]
     enabled = p.get("scripts") or {}
     items = []
     for meta in scripts_store.list_metadata(include_content=False):
         if meta["name"] not in enabled:
             continue
-        cfg = enabled.get(meta["name"]) or {}
+        effective, _, _ = script_auto_approve_info(p, cid, meta["name"])
         items.append(
             {
                 "name": meta["name"],
                 "description": meta["description"],
                 "target": meta["target"],
-                "requiresApproval": not bool(cfg.get("autoApprove")),
+                "requiresApproval": not effective,
                 "timeout": meta["timeout"],
             }
         )
@@ -3496,7 +3585,7 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
             raise ValueError(
                 f"Skript „{name}“ existiert nicht mehr auf dem Controller."
             )
-        auto_approve = bool((enabled.get(name) or {}).get("autoApprove"))
+        auto_approve, _, _ = script_auto_approve_info(p, cid, name)
         if not auto_approve:
             if not forms:
                 event(p, {"scriptDecision": "denied", "scriptName": name}, cid)
@@ -3524,8 +3613,12 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
             if reply.get("action") != "accept":
                 event(p, {"scriptDecision": "denied", "scriptName": name}, cid)
                 return {"status": "denied", "name": name}
-            if (reply.get("content") or {}).get("autoApprove"):
-                enable_project_script(pid, name, auto_approve=True)
+            reply_content = reply.get("content") or {}
+            if reply_content.get("autoApprove"):
+                if reply_content.get("scope") == "chat":
+                    set_chat_script_auto_approve(pid, cid, name, True)
+                else:
+                    enable_project_script(pid, name, auto_approve=True)
         stop_beat = threading.Event()
         if touch:
             def _beat():
@@ -5667,6 +5760,14 @@ def move_chat(source_pid, cid, target_pid):
                     src["chatSecrets"] = src_chat_secrets
                 else:
                     src.pop("chatSecrets", None)
+            src_chat_scripts = src.get("chatScripts")
+            if isinstance(src_chat_scripts, dict) and cid in src_chat_scripts:
+                src_chat_scripts = dict(src_chat_scripts)
+                src_chat_scripts.pop(cid, None)
+                if src_chat_scripts:
+                    src["chatScripts"] = src_chat_scripts
+                else:
+                    src.pop("chatScripts", None)
             for field in ("session", "sessions", "fork"):
                 thread.pop(field, None)
             thread["setup"] = worker.specs.get(target_pid, {}).get("newChat", "worktree")
@@ -5821,7 +5922,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         on_list=lambda: mcp_list_secrets(pid, chat_id),
         on_request=lambda name, reason: mcp_request_secret(pid, chat_id, forms, name, reason),
         touch=touch_progress,
-        on_list_scripts=lambda: mcp_list_scripts(pid),
+        on_list_scripts=lambda: mcp_list_scripts(pid, chat_id),
         on_run_script=lambda name, reason, args: mcp_run_script(
             pid, chat_id, forms, name, reason, args, touch=touch_progress
         ),
@@ -6615,7 +6716,7 @@ def public(p, catalog_cache=None, all_projects=None):
         ):
             preview = latest_reply_preview(p, chat_info["id"])
         chat_info["lastReplyPreview"] = preview or None
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "chatSecrets", "session", "sessions", "lastAgent", "lastAuth", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "chatSecrets", "chatScripts", "session", "sessions", "lastAgent", "lastAuth", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
         "description": p.get("description") or "",
         "chats": chats,
         "models": chats[0]["models"],
@@ -7095,10 +7196,15 @@ class Handler(BaseHTTPRequestHandler):
                         },
                     )
                 if action == "scripts":
-                    enabled = [
-                        {"name": k, "autoApprove": bool((v or {}).get("autoApprove"))}
-                        for k, v in sorted((p.get("scripts") or {}).items())
-                    ]
+                    qs = urllib.parse.parse_qs(url.query)
+                    raw_cid = qs.get("chatId", ["main"])[0]
+                    try:
+                        req_cid = _validate_project_chat_id(p, raw_cid)
+                    except ValueError as exc:
+                        return self.reply(400, {"error": str(exc)})
+                    except KeyError:
+                        return self.reply(404, {"error": "Unknown chat"})
+                    enabled = _enabled_scripts_list(p, req_cid)
                     chats_list = [{"id": "main", "name": p.get("main_name", "Hauptchat")}] + [
                         {"id": cid, "name": item["name"]}
                         for cid, item in (p.get("chats") or {}).items()
@@ -7107,6 +7213,8 @@ class Handler(BaseHTTPRequestHandler):
                         200,
                         {
                             "enabled": enabled,
+                            "chatId": req_cid,
+                            "chatOverrides": _chat_scripts_map(p),
                             "available": scripts_store.list_metadata(include_content=True),
                             "vmRunning": p["status"] == "running",
                             "chats": chats_list,
@@ -7251,7 +7359,39 @@ class Handler(BaseHTTPRequestHandler):
             if action == "scripts":
                 act = body.get("action")
                 try:
+                    if act == "chat_approval":
+                        target_cid = _validate_project_chat_id(p, body.get("chatId"))
+                        auto_val = body.get("autoApprove")
+                        if auto_val is not None and not isinstance(auto_val, bool):
+                            raise ValueError("Ungültiger Freigabe-Wert.")
+                        enabled, overrides = set_chat_script_auto_approve(
+                            pid, target_cid, body.get("name"), auto_val
+                        )
+                        return self.reply(
+                            200,
+                            {
+                                "enabled": enabled,
+                                "chatId": target_cid,
+                                "chatOverrides": overrides,
+                            },
+                        )
                     if act == "enable":
+                        if body.get("scope") == "chat":
+                            target_cid = _validate_project_chat_id(p, body.get("chatId"))
+                            auto_val = body.get("autoApprove")
+                            if auto_val is not None and not isinstance(auto_val, bool):
+                                raise ValueError("Ungültiger Freigabe-Wert.")
+                            enabled, overrides = set_chat_script_auto_approve(
+                                pid, target_cid, body.get("name"), auto_val
+                            )
+                            return self.reply(
+                                200,
+                                {
+                                    "enabled": enabled,
+                                    "chatId": target_cid,
+                                    "chatOverrides": overrides,
+                                },
+                            )
                         enabled = enable_project_script(
                             pid, body.get("name"), auto_approve=bool(body.get("autoApprove"))
                         )
@@ -7279,6 +7419,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": "Unknown action"})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
+                except KeyError:
+                    return self.reply(404, {"error": "Unknown script or chat"})
             if action == "answer":
                 try:
                     answer_question(pid, body)

@@ -76,7 +76,15 @@ function describeQuestionNotification(question) {
         type: 'answer',
         questionId: qid,
         action: 'accept',
-        content: { autoApprove: false }
+        content: { autoApprove: false, scope: 'once' }
+      })
+      actions.push({
+        id: 'run_chat',
+        label: 'Für Chat',
+        type: 'answer',
+        questionId: qid,
+        action: 'accept',
+        content: { autoApprove: true, scope: 'chat' }
       })
       actions.push({
         id: 'cancel',

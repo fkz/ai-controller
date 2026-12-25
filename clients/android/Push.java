@@ -599,10 +599,16 @@ final class Push {
                 : "Skript-Freigabe erforderlich";
             if (!qid.isEmpty()) {
                 try {
-                    JSONObject content = new JSONObject();
-                    content.put("autoApprove", false);
+                    JSONObject onceContent = new JSONObject();
+                    onceContent.put("autoApprove", false);
+                    onceContent.put("scope", "once");
                     actionsOut.add(new NotifyAction("Ausführen", "answer",
-                        buildAnswerPayload(qid, cid, "accept", content)));
+                        buildAnswerPayload(qid, cid, "accept", onceContent)));
+                    JSONObject chatContent = new JSONObject();
+                    chatContent.put("autoApprove", true);
+                    chatContent.put("scope", "chat");
+                    actionsOut.add(new NotifyAction("Für Chat", "answer",
+                        buildAnswerPayload(qid, cid, "accept", chatContent)));
                     actionsOut.add(new NotifyAction("Ablehnen", "answer",
                         buildAnswerPayload(qid, cid, "cancel", new JSONObject())));
                 } catch (Exception ignored) {}

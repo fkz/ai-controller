@@ -300,7 +300,8 @@ test('rich notifications include unread previews, question choices, permission a
   const scr=map.get('p1/scr')
   assert.equal(scr.reason,'Skript „deploy-prod“ ausführen: Version 2.0 ausrollen')
   assert.deepEqual(plain(scr.actions).map(a=>[a.label,a.action,a.content]),[
-    ['Ausführen','accept',{autoApprove:false}],
+    ['Ausführen','accept',{autoApprove:false,scope:'once'}],
+    ['Für Chat','accept',{autoApprove:true,scope:'chat'}],
     ['Ablehnen','cancel',{}]
   ])
 
