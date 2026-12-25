@@ -288,7 +288,7 @@ function renderChatAuth(p,chat,busy){
   menu.disabled=Boolean(busy)||!canEditChatAuth(p,chat)
 }
 let seq = 0, config, projects = [], current, files = false, usage=false, usageScope='chat', secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
-let managedProjects=false, newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null}
+let managedProjects=false, newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null}, resolvedRouter=null
 let composingNewChat=false, quickNewChat={projectId:'auto',auth:null,model:'',effort:'',permissionMode:'auto',routing:false,problem:''}
 const recentRouteNotices=new Map()
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
@@ -4791,6 +4791,7 @@ async function connect(credentials){
     if(typeof composingNewChat!=='undefined')composingNewChat=false
     if(typeof managedProjects!=='undefined')managedProjects=false
     if(typeof newChatSettings!=='undefined')newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null}
+    if(typeof resolvedRouter!=='undefined')resolvedRouter=null
     if(typeof recentRouteNotices!=='undefined')recentRouteNotices.clear()
     drafts.clear()
     if(typeof draftUpdatedAt!=='undefined')draftUpdatedAt.clear()
@@ -5174,6 +5175,63 @@ function settingsModelsFor(auth){
   }
   return {list:models,efforts:catalog,loading:false}
 }
+function pickFastAgyModel(list){
+  for(const m of list||[]){
+    if(typeof m==='string'&&/hydrogen|flash/i.test(m))return m
+  }
+  return (list||[]).find(m=>typeof m==='string'&&m)||null
+}
+function resolveRouterDisplay(selectedAuth){
+  const info=typeof resolvedRouter!=='undefined'?resolvedRouter:null
+  const isAutoAuth=!selectedAuth
+  const effAuth=isAutoAuth?(info?.auto?.auth||null):selectedAuth
+  if(!effAuth){
+    return info?{auth:null,model:null,effort:null,disconnected:true}:null
+  }
+  const byAuth=info?.byAuth?.[effAuth]
+  let effModel=(isAutoAuth?info?.auto?.model:null)||byAuth?.model||null
+  const opt=AUTH_BY_VALUE[effAuth]
+  const isAgy=opt?.agent==='antigravity'
+  if(!effModel&&isAgy){
+    effModel=pickFastAgyModel(Object.keys(agyCatalogs[effAuth]||{}))
+  }
+  const effEffort=(isAutoAuth?info?.auto?.effort:null)||byAuth?.effort||'low'
+  const loading=Boolean(isAgy&&!effModel&&agyModelRequests.has(effAuth))
+  return {auth:effAuth,model:effModel,effort:effEffort,isAgy,loading,disconnected:false}
+}
+function renderRouterAutoSummary(selectedAuth,selectedModel){
+  const box=$('routerAutoSummary')
+  if(!box)return
+  if(selectedAuth&&selectedModel){
+    box.hidden=true
+    box.textContent=''
+    return
+  }
+  const eff=resolveRouterDisplay(selectedAuth)
+  if(!eff){
+    box.hidden=true
+    box.textContent=''
+    return
+  }
+  box.hidden=false
+  if(eff.disconnected){
+    box.textContent='Aktuell bei „Automatisch“: kein Konto verbunden (Fallback auf zuletzt aktives Projekt).'
+    return
+  }
+  const effortLabel=effortNames[eff.effort]||eff.effort||'Niedrig'
+  const prefix=!selectedAuth
+    ?'Aktuell bei „Automatisch“: '+authLabel(eff.auth)+' · '
+    :'Aktuell bei „Standard / Schnell“: '
+  if(eff.model){
+    box.textContent=prefix+eff.model+' (Denken: '+effortLabel+')'
+  }else if(eff.loading){
+    box.textContent=prefix+'Modell wird geladen …'
+  }else if(eff.isAgy){
+    box.textContent=prefix+'schnelles Modell (Hydrogen/Flash, Denken: '+effortLabel+')'
+  }else{
+    box.textContent=prefix+'Codex-Standardmodell (Denken: '+effortLabel+')'
+  }
+}
 function renderNewChatSettings(){
   const dAuth=$('defaultChatAuth'), dModel=$('defaultChatModel'), dEffort=$('defaultChatEffort')
   const rAuth=$('routerAuth'), rModel=$('routerModel')
@@ -5218,12 +5276,20 @@ function renderNewChatSettings(){
 
   const rmInfo=settingsModelsFor(rAuth.value)
   const rmDisabled=!rAuth.value
-  const rmItems=[['',rmDisabled?'Automatisch (schnell)':(rmInfo.loading?'Modelle werden geladen …':'Standard / Schnell')],...rmInfo.list.map(m=>[m,m])]
+  const effAuto=resolveRouterDisplay(rAuth.value)
+  const autoLabel=effAuto?.model
+    ?effAuto.model+' (Automatisch)'
+    :(effAuto?.auth&&!effAuto.isAgy?'Codex-Standardmodell (Automatisch)':'Automatisch (schnell)')
+  const stdLabel=rmInfo.loading
+    ?'Modelle werden geladen …'
+    :(effAuto?.model?'Standard / Schnell ('+effAuto.model+')':'Standard / Schnell')
+  const rmItems=[['',rmDisabled?autoLabel:stdLabel],...rmInfo.list.map(m=>[m,m])]
   if(!rmDisabled&&prevRModel&&!rmItems.some(([v])=>v===prevRModel))rmItems.push([prevRModel,prevRModel])
   rModel.replaceChildren(...rmItems.map(([v,l])=>new Option(l,v)))
   rModel.value=rmDisabled?'':prevRModel
   rModel.disabled=rmDisabled
   rModel.dataset.loaded='1'
+  renderRouterAutoSummary(rAuth.value,rModel.disabled?'':rModel.value)
 }
 async function loadNewChatSettings(){
   const origin=config
@@ -5241,6 +5307,7 @@ async function loadNewChatSettings(){
     if(config!==origin)return
     if(data?.newChat&&typeof data.newChat==='object')newChatSettings=data.newChat
     if(typeof data?.managedProjects==='boolean')managedProjects=data.managedProjects
+    if(data?.resolvedRouter&&typeof data.resolvedRouter==='object')resolvedRouter=data.resolvedRouter
     renderNewChatSettings()
   }catch(e){
     if(config===origin&&$('defaultsSettingsError')){
@@ -5266,6 +5333,7 @@ if($('routerAuth'))$('routerAuth').onchange=()=>{
   if(v==='google'||v==='gemini-api-key')loadAntigravityModels(v)
   renderNewChatSettings()
 }
+if($('routerModel'))$('routerModel').onchange=()=>renderNewChatSettings()
 if($('newChatSettingsForm'))$('newChatSettingsForm').onsubmit=async e=>{
   e.preventDefault()
   const origin=config
@@ -5285,6 +5353,7 @@ if($('newChatSettingsForm'))$('newChatSettingsForm').onsubmit=async e=>{
     const res=await request('/settings',payload)
     if(config!==origin)return
     if(res?.newChat)newChatSettings=res.newChat
+    if(res?.resolvedRouter&&typeof res.resolvedRouter==='object')resolvedRouter=res.resolvedRouter
     for(const id of ['defaultChatAuth','defaultChatModel','defaultChatEffort','routerAuth','routerModel']){
       if($(id)?.dataset)delete $(id).dataset.loaded
     }

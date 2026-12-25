@@ -4266,6 +4266,31 @@ class ChatForkTests(unittest.TestCase):
             },
         )
         self.assertFalse(initial["managedProjects"])
+        self.assertIn("resolvedRouter", initial)
+        self.assertIn("auto", initial["resolvedRouter"])
+        self.assertIn("byAuth", initial["resolvedRouter"])
+
+        # When Google is connected with a cached Antigravity catalog, resolvedRouter names the fast model.
+        import time as _time
+
+        with api.models_lock:
+            api.antigravity_models_cache["google"] = (
+                _time.monotonic(),
+                {
+                    "gemini-4-neon": ["low", "high"],
+                    "gemini-4-hydrogen": ["minimal", "low", "high"],
+                },
+            )
+        try:
+            with patch.object(agy_login, "status", return_value={"state": "connected"}):
+                resolved = self.call("/settings")["resolvedRouter"]
+        finally:
+            api.invalidate_models("google")
+        self.assertEqual(resolved["auto"]["auth"], "google")
+        self.assertEqual(resolved["auto"]["model"], "gemini-4-hydrogen")
+        self.assertEqual(resolved["auto"]["effort"], "minimal")
+        self.assertEqual(resolved["byAuth"]["google"]["model"], "gemini-4-hydrogen")
+
         acc = self.call("/account")
         self.assertFalse(acc["managedProjects"])
         self.assertEqual(acc["newChatSettings"], initial["newChat"])

@@ -582,6 +582,7 @@ article.you .message-images:first-child{margin-top:0}
 #newVoiceChat:hover{background:#d4eae2}
 #defaultsSettings h3{font-size:15px;margin:18px 0 6px}
 #defaultsSettingsStatus{color:var(--accent);min-height:1.2em}
+.router-auto-summary{margin:8px 0 0;padding:8px 11px;border-radius:9px;background:#edf7f3;border:1px solid #b5ddd0;color:#182026;font-size:13px;line-height:1.4}
 .route-notice{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:9px 12px;border-radius:10px;background:#edf7f3;border:1px solid #b5ddd0;font-size:13px;color:#182026;margin:0 0 4px}
 .route-notice span{flex:1 1 200px;min-width:0}
 .route-notice button{padding:5px 10px;font-size:12px;background:var(--bg);border-color:#8ccbb7;color:var(--accent)}

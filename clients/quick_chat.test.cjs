@@ -59,6 +59,7 @@ test('markup includes voice new-chat button, moveChat button, move dialog and de
   assert.ok(html.includes('id="defaultChatModel"'))
   assert.ok(html.includes('id="routerAuth"'))
   assert.ok(html.includes('id="routerModel"'))
+  assert.ok(html.includes('id="routerAutoSummary"'))
   assert.ok(html.includes('id="projectDesc"'))
 })
 
@@ -122,6 +123,7 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
     managedProjects:true,
     files:false,usage:false,secretsTab:false,scriptsTab:false,
     newChatSettings:{defaultAuth:'chatgpt',defaultModel:'gpt-5.4',defaultEffort:'high',routerAuth:'google',routerModel:'gemini-4-hydrogen'},
+    resolvedRouter:null,
     quickNewChat:{projectId:'auto',auth:null,model:'',effort:'',permissionMode:'auto',routing:false,problem:''},
     availableAuths:['chatgpt','google'],
     AUTH_BY_VALUE:{
@@ -175,7 +177,14 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
       if(path==='/route')return {projectId:'p2',projectName:'Infra',auth:'chatgpt',model:'gpt-5.4',effort:'high',reason:'NixOS passt'}
       if(path==='/p2/chats')return {id:'c-new',name:'Neuer Chat',auth:body.auth,model:body.model,effort:body.effort,createdAt:10,lastSeq:0}
       if(path==='/p2/move')return {ok:true,projectId:'p1',chatId:'c-new',chat:{id:'c-new',name:'Neuer Chat',auth:'chatgpt',lastSeq:2},lastUserPrompt:'Deploy aktualisieren'}
-      if(path==='/settings')return {newChat:body?.newChat||context.newChatSettings,managedProjects:true}
+      if(path==='/settings')return {
+        newChat:body?.newChat||context.newChatSettings,
+        managedProjects:true,
+        resolvedRouter:{
+          auto:{auth:'google',model:'gemini-4-hydrogen',effort:'low'},
+          byAuth:{google:{model:'gemini-4-hydrogen',effort:'low'},chatgpt:{model:null,effort:'low'}}
+        }
+      }
       return {}
     }
   })
@@ -215,12 +224,27 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
   assert.equal(sentActions.length,2)
   assert.equal(sentActions[1].body.prompt,'Deploy aktualisieren')
 
-  // Settings form loads and saves both default chat model and router model.
+  // Settings form loads and saves both default chat model and router model, and shows concrete auto model.
   await context.loadNewChatSettings()
   assert.equal($('defaultChatAuth').value,'chatgpt')
   assert.equal($('defaultChatModel').value,'gpt-5.4')
   assert.equal($('routerAuth').value,'google')
   assert.equal($('routerModel').value,'gemini-4-hydrogen')
+  assert.equal($('routerAutoSummary').hidden,true)
+  $('routerAuth').value=''
+  $('routerAuth').onchange()
+  assert.equal($('routerModel').disabled,true)
+  assert.equal($('routerModel').options[0].text,'gemini-4-hydrogen (Automatisch)')
+  assert.equal($('routerAutoSummary').hidden,false)
+  assert.ok($('routerAutoSummary').textContent.includes('gemini-4-hydrogen'))
+  assert.ok($('routerAutoSummary').textContent.includes('Niedrig'))
+  $('routerAuth').value='google'
+  $('routerAuth').onchange()
+  assert.equal($('routerAutoSummary').hidden,false)
+  assert.ok($('routerAutoSummary').textContent.includes('gemini-4-hydrogen'))
+  $('routerModel').value='gemini-4-hydrogen'
+  $('routerModel').onchange()
+  assert.equal($('routerAutoSummary').hidden,true)
   $('defaultChatAuth').value='auto'
   $('defaultChatAuth').onchange()
   assert.equal($('defaultChatModel').disabled,true)

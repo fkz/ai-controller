@@ -5080,6 +5080,44 @@ def _pick_router_auth(settings):
     return None
 
 
+def _pick_fast_antigravity_model(choices):
+    for choice in choices or ():
+        if isinstance(choice, str) and any(
+            tok in choice.lower() for tok in ("hydrogen", "flash")
+        ):
+            return choice
+    return next((c for c in (choices or ()) if isinstance(c, str) and c), None)
+
+
+def resolve_auto_router_info(all_projects=None):
+    if all_projects is None:
+        all_projects = projects()
+    auto_auth = _pick_router_auth({"routerAuth": None})
+    by_auth = {}
+    for auth in available_auths():
+        if AGENTS[auth] == "antigravity":
+            choices, efforts = cached_antigravity_catalog(auth, all_projects)
+            model = _pick_fast_antigravity_model(choices)
+            levels = efforts.get(model, []) if model else []
+            effort = next((v for v in ("none", "minimal", "low") if v in levels), "low")
+            by_auth[auth] = {"model": model, "effort": effort}
+        else:
+            by_auth[auth] = {"model": None, "effort": "low"}
+    auto_entry = (
+        by_auth.get(auto_auth, {"model": None, "effort": "low"})
+        if auto_auth
+        else {"model": None, "effort": None}
+    )
+    return {
+        "auto": {
+            "auth": auto_auth,
+            "model": auto_entry.get("model"),
+            "effort": auto_entry.get("effort"),
+        },
+        "byAuth": by_auth,
+    }
+
+
 def _project_routing_profile(p):
     pid = p["id"]
     spec = worker.specs.get(pid, {})
@@ -6618,6 +6656,7 @@ class Handler(BaseHTTPRequestHandler):
                         {
                             "newChat": get_new_chat_settings(),
                             "managedProjects": managed is not None,
+                            "resolvedRouter": resolve_auto_router_info(),
                         },
                     )
                 try:
@@ -6629,6 +6668,7 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "newChat": updated,
                         "managedProjects": managed is not None,
+                        "resolvedRouter": resolve_auto_router_info(),
                     },
                 )
             if post and parts == ["projects", "route"]:
