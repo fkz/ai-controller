@@ -673,12 +673,14 @@ def _build_bwrap_command(
                 "--dir", "/etc",
                 "--dir", "/bin",
                 "--dir", "/usr/bin",
-                "--dir", "/nix/store",
             ]
         )
         if nix_daemon:
             argv.extend(
                 [
+                    # Dedicated tmpfs for /nix so --remount-ro /nix later makes /nix and
+                    # /nix/var/nix read-only without exposing host /nix/var/nix/{db,profiles,gcroots}.
+                    "--tmpfs", "/nix",
                     "--ro-bind", "/nix/store", "/nix/store",
                     "--bind-try", "/nix/var/nix/daemon-socket", "/nix/var/nix/daemon-socket",
                     "--ro-bind-try", "/etc/nix", "/etc/nix",
@@ -690,6 +692,7 @@ def _build_bwrap_command(
             )
             mounted_roots.extend(["/nix/store", "/nix/var/nix/daemon-socket", "/etc/nix", "/etc/static/nix"])
         else:
+            argv.extend(["--dir", "/nix/store"])
             for sp in store_paths:
                 argv.extend(["--ro-bind", sp, sp])
             # Ensure prebuilt bin dir outside closure (e.g. local test) is readable if needed.
@@ -754,6 +757,11 @@ def _build_bwrap_command(
     for sens in _sensitive_host_paths():
         if any(_is_same_or_subpath(sens, root) for root in mounted_roots):
             argv.extend(["--tmpfs", sens])
+
+    if additive_root and nix_daemon:
+        # Remount only the /nix tmpfs read-only (child mounts like daemon-socket stay active)
+        # so Nix never mistakes tmpfs /nix/var/nix for a writable local store.
+        argv.extend(["--remount-ro", "/nix"])
 
     argv.extend(["--bind", str(tmp_root), str(tmp_root)])
     if trigger_socket:
@@ -1161,6 +1169,8 @@ def run_on_controller(
         )
         if job_name:
             env["AI_CRON_JOB"] = str(job_name)
+        if script.get("nixDaemon"):
+            env["NIX_REMOTE"] = "daemon"
 
         bin_dir = None
         if trigger_token and (trigger_url or trigger_socket):

@@ -1098,6 +1098,22 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
         # NixOS: /etc/nix/nix.conf is a symlink into /etc/static/nix, so it must be mounted too.
         self.assertIn("/etc/static/nix", argv_nix)
         self.assertNotIn("/etc/static/nix", argv)
+        # /nix uses a dedicated tmpfs remounted read-only after child mounts so /nix/var/nix
+        # is never mistaken for a writable local store while daemon-socket stays usable.
+        nix_tmpfs_idx = next(
+            i for i in range(len(argv_nix) - 1) if argv_nix[i] == "--tmpfs" and argv_nix[i + 1] == "/nix"
+        )
+        nix_store_idx = next(
+            i for i in range(len(argv_nix) - 1) if argv_nix[i] == "--ro-bind" and argv_nix[i + 1] == "/nix/store"
+        )
+        sock_idx = argv_nix.index("/nix/var/nix/daemon-socket")
+        remount_idx = next(
+            i for i in range(len(argv_nix) - 1) if argv_nix[i] == "--remount-ro" and argv_nix[i + 1] == "/nix"
+        )
+        self.assertLess(nix_tmpfs_idx, nix_store_idx)
+        self.assertLess(nix_store_idx, sock_idx)
+        self.assertLess(sock_idx, remount_idx)
+        self.assertNotIn("--remount-ro", argv)
         self.assertIn("/etc/resolv.conf", argv_nix)
         self.assertIn("/etc/ssl/certs/ca-certificates.crt", argv_nix)
 
@@ -1128,7 +1144,7 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
             res = scripts_store.run_on_controller(
                 {
                     "name": "offline-bwrap-test",
-                    "content": "#!/bin/sh\necho \"SOCK=$AI_TRIGGER_SOCKET URL=${AI_TRIGGER_URL:-UNSET}\"\n",
+                    "content": "#!/bin/sh\necho \"SOCK=$AI_TRIGGER_SOCKET URL=${AI_TRIGGER_URL:-UNSET} NIX=${NIX_REMOTE:-UNSET}\"\n",
                     "sandbox": True,
                     "network": False,
                     "storePaths": store_paths,
@@ -1139,10 +1155,27 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
                 trigger_token="tok-secret-1234",
                 trigger_socket="/tmp/fake.sock",
             )
+            res_nix = scripts_store.run_on_controller(
+                {
+                    "name": "nix-daemon-bwrap-test",
+                    "content": "#!/bin/sh\necho \"NIX=${NIX_REMOTE:-UNSET}\"\n",
+                    "sandbox": True,
+                    "network": True,
+                    "nixDaemon": True,
+                    "storePaths": [],
+                    "shell": "/bin/sh",
+                },
+                {},
+            )
         self.assertEqual(res["exitCode"], 0, res["stderr"])
         self.assertIn("--unshare-net", res["stdout"])
         self.assertIn("URL=UNSET", res["stdout"])
+        self.assertIn("NIX=UNSET", res["stdout"])
         self.assertIn("trigger.sock", res["stdout"])
+        self.assertEqual(res_nix["exitCode"], 0, res_nix["stderr"])
+        self.assertIn("NIX=daemon", res_nix["stdout"])
+        self.assertIn("--tmpfs /nix", res_nix["stdout"])
+        self.assertIn("--remount-ro /nix", res_nix["stdout"])
 
     def test_script_cgroup_v2_limits_oom_and_cleanup(self):
         fake_cg_root = self.tmp / "cgroup"
