@@ -11,11 +11,23 @@ import time
 import worker
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+CHAT_ID_RE = re.compile(r"^(?:main|[0-9a-f]{1,64})$")
 MAX_SECRET_SIZE = 512 * 1024
 MAX_DESCRIPTION = 256
 VM_SECRETS_DIR = "/home/runner/.secrets"
+VM_CHAT_SECRETS_DIR = "/home/runner/.chat-secrets"
 
 lock = threading.Lock()
+
+
+def validate_chat_id(chat_id):
+    if not isinstance(chat_id, str) or not CHAT_ID_RE.fullmatch(chat_id):
+        raise ValueError("Ungültige Chat-ID.")
+    return chat_id
+
+
+def chat_secrets_dir(chat_id):
+    return f"{VM_CHAT_SECRETS_DIR}/{validate_chat_id(chat_id)}"
 
 
 def validate_name(name):

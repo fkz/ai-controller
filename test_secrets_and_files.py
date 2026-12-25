@@ -338,14 +338,20 @@ class SecretsAndFilesTests(unittest.TestCase):
             return proc
 
         synced_maps = []
+        synced_chat_maps = []
 
         def fake_sync(project, mapping):
             synced_maps.append(dict(mapping))
+
+        def fake_chat_sync(project, cid, mapping):
+            synced_chat_maps.append((cid, dict(mapping)))
 
         with patch.object(api, "start"), patch.object(
             account, "access", return_value="tok"
         ), patch.object(worker, "connect", side_effect=fake_connect), patch.object(
             worker, "sync_secrets", side_effect=fake_sync
+        ), patch.object(
+            worker, "sync_chat_secrets", side_effect=fake_chat_sync
         ), ThreadPoolExecutor(max_workers=3) as pool:
             chat_future = pool.submit(
                 self.call,
@@ -402,7 +408,7 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.assertEqual(list_payload["available"][0]["name"], "existing-token")
             self.assertNotIn("SUPER_EXISTING_SECRET", json.dumps(list_res))
 
-            # 2) request_secret for an existing server secret -> approve
+            # 2) request_secret for an existing server secret -> approve for this chat only (default scope)
             req1 = pool.submit(
                 self.mcp_call,
                 local_port,
@@ -429,6 +435,15 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.assertIsNotNone(q)
             self.assertTrue(q["secretRequest"]["exists"])
             self.assertEqual(q["secretRequest"]["name"], "existing-token")
+            self.assertEqual(q["secretRequest"]["defaultScope"], "chat")
+            self.assertEqual(
+                q["secretRequest"]["chatTargetPath"],
+                "/home/runner/.chat-secrets/main/existing-token",
+            )
+            self.assertEqual(
+                q["secretRequest"]["projectTargetPath"],
+                "/home/runner/.secrets/existing-token",
+            )
             self.call(
                 f"/{pid}/answer",
                 {
@@ -445,13 +460,18 @@ class SecretsAndFilesTests(unittest.TestCase):
                 {
                     "status": "granted",
                     "name": "existing-token",
-                    "path": "/home/runner/.secrets/existing-token",
+                    "scope": "chat",
+                    "path": "/home/runner/.chat-secrets/main/existing-token",
                 },
             )
             self.assertNotIn("SUPER_EXISTING_SECRET", json.dumps(res1))
-            self.assertEqual(synced_maps[-1], {"existing-token": b"SUPER_EXISTING_SECRET"})
+            self.assertEqual(
+                synced_chat_maps[-1],
+                ("main", {"existing-token": b"SUPER_EXISTING_SECRET"}),
+            )
+            self.assertEqual(synced_maps, [])
 
-            # 3) request_secret for a brand-new secret -> create inline & grant
+            # 3) request_secret for a brand-new secret -> create inline & grant for whole project
             req2 = pool.submit(
                 self.mcp_call,
                 local_port,
@@ -490,6 +510,7 @@ class SecretsAndFilesTests(unittest.TestCase):
                         "description": "Created inline",
                         "content": "INLINE_SECRET_VALUE_999",
                         "encoding": "utf8",
+                        "scope": "project",
                     },
                 },
             )
@@ -500,12 +521,16 @@ class SecretsAndFilesTests(unittest.TestCase):
                 {
                     "status": "granted",
                     "name": "brand-new-secret",
+                    "scope": "project",
                     "path": "/home/runner/.secrets/brand-new-secret",
                 },
             )
             self.assertNotIn("INLINE_SECRET_VALUE_999", json.dumps(res2))
             self.assertEqual(
                 secrets_store.get_bytes("brand-new-secret"), b"INLINE_SECRET_VALUE_999"
+            )
+            self.assertEqual(
+                synced_maps[-1], {"brand-new-secret": b"INLINE_SECRET_VALUE_999"}
             )
 
             # 4) request_secret denied by user
@@ -542,6 +567,9 @@ class SecretsAndFilesTests(unittest.TestCase):
             finish_turn.set()
             chat_future.result(timeout=5)
 
+            # After turn finishes, chat-scoped secrets are cleaned up from VM
+            self.assertEqual(synced_chat_maps[-1], ("main", {}))
+
             # After turn finishes, MCP token is invalidated
             self.mcp_call(
                 local_port,
@@ -561,11 +589,277 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.assertEqual(
                 decisions,
                 [
-                    {"secretDecision": "granted", "secretName": "existing-token"},
-                    {"secretDecision": "granted", "secretName": "brand-new-secret"},
+                    {
+                        "secretDecision": "granted",
+                        "secretName": "existing-token",
+                        "secretScope": "chat",
+                        "secretPath": "/home/runner/.chat-secrets/main/existing-token",
+                    },
+                    {
+                        "secretDecision": "granted",
+                        "secretName": "brand-new-secret",
+                        "secretScope": "project",
+                        "secretPath": "/home/runner/.secrets/brand-new-secret",
+                    },
                     {"secretDecision": "denied", "secretName": "denied-one"},
                 ],
             )
+
+    def test_chat_scoped_secrets_lifecycle_isolation_and_cleanup(self):
+        p = self.call("", {"name": "alpha"}, 201)
+        pid = p["id"]
+        p2 = self.call("", {"name": "beta"}, 201)
+        pid2 = p2["id"]
+        chat_a = self.call(f"/{pid}/chats", {"name": "Chat A"}, 201)["id"]
+        chat_b = self.call(f"/{pid}/chats", {"name": "Chat B"}, 201)["id"]
+
+        self.call(
+            "/secrets",
+            {"action": "set", "name": "proj-sec", "content": "PROJECT_VAL"},
+        )
+        self.call(
+            "/secrets",
+            {"action": "set", "name": "chat-only-sec", "content": "CHAT_A_VAL"},
+        )
+        self.call(
+            "/secrets",
+            {"action": "set", "name": "other-sec", "content": "OTHER_VAL"},
+        )
+
+        # Grant proj-sec to whole project, chat-only-sec only to chat_a
+        with patch.object(worker, "sync_secrets") as sync_proj, patch.object(
+            worker, "sync_chat_secrets"
+        ) as sync_chat:
+            self.call(f"/{pid}/secrets", {"action": "grant", "scope": "project", "name": "proj-sec"})
+            res = self.call(
+                f"/{pid}/secrets",
+                {"action": "grant", "scope": "chat", "chatId": chat_a, "name": "chat-only-sec"},
+            )
+            self.assertEqual(res["granted"], ["proj-sec"])
+            self.assertEqual(res["chatGranted"], ["chat-only-sec"])
+            self.assertEqual(res["chatGrants"], {chat_a: ["chat-only-sec"]})
+            sync_proj.assert_not_called()
+            sync_chat.assert_not_called()
+
+        # Project view for chat_a vs chat_b isolates chatGranted properly
+        view_a = self.call(f"/{pid}/secrets?chatId={chat_a}")
+        self.assertEqual(view_a["granted"], ["proj-sec"])
+        self.assertEqual(view_a["chatGranted"], ["chat-only-sec"])
+        self.assertEqual(view_a["chatDirectory"], f"/home/runner/.chat-secrets/{chat_a}")
+
+        view_b = self.call(f"/{pid}/secrets?chatId={chat_b}")
+        self.assertEqual(view_b["granted"], ["proj-sec"])
+        self.assertEqual(view_b["chatGranted"], [])
+        self.assertEqual(view_b["chatGrants"], {chat_a: ["chat-only-sec"]})
+
+        # MCP list_secrets shows chat-only-sec as granted ONLY to chat_a, not chat_b
+        mcp_a = api.mcp_list_secrets(pid, chat_a)
+        self.assertEqual(
+            [(g["name"], g["scope"], g["path"]) for g in mcp_a["granted"]],
+            [
+                ("chat-only-sec", "chat", f"/home/runner/.chat-secrets/{chat_a}/chat-only-sec"),
+                ("proj-sec", "project", "/home/runner/.secrets/proj-sec"),
+            ],
+        )
+        self.assertEqual([a["name"] for a in mcp_a["available"]], ["other-sec"])
+
+        mcp_b = api.mcp_list_secrets(pid, chat_b)
+        self.assertEqual(
+            [(g["name"], g["scope"], g["path"]) for g in mcp_b["granted"]],
+            [("proj-sec", "project", "/home/runner/.secrets/proj-sec")],
+        )
+        self.assertEqual(
+            [a["name"] for a in mcp_b["available"]], ["chat-only-sec", "other-sec"]
+        )
+
+        # Global server secrets listing shows chat usage alongside project usage
+        all_sec = {item["name"]: item for item in self.call("/secrets")}
+        self.assertEqual(all_sec["proj-sec"]["projects"], [{"id": pid, "name": "alpha"}])
+        self.assertEqual(all_sec["proj-sec"]["chats"], [])
+        self.assertEqual(all_sec["chat-only-sec"]["projects"], [])
+        self.assertEqual(
+            all_sec["chat-only-sec"]["chats"],
+            [{"projectId": pid, "projectName": "alpha", "chatId": chat_a, "chatName": "Chat A"}],
+        )
+
+        # Public project listing includes per-chat secrets array
+        pub = next(item for item in self.call() if item["id"] == pid)
+        self.assertEqual(pub["secrets"], ["proj-sec"])
+        pub_chats = {c["id"]: c for c in pub["chats"]}
+        self.assertEqual(pub_chats[chat_a]["secrets"], ["chat-only-sec"])
+        self.assertEqual(pub_chats[chat_b]["secrets"], [])
+
+        # Starting VM syncs ONLY project-wide secrets, NOT chat-only secrets
+        with patch.object(worker, "secret", return_value="tok"), patch.object(
+            worker,
+            "create",
+            return_value={"id": 11, "public_net": {"ipv4": {"ip": "127.0.0.1"}}},
+        ), patch.object(worker, "ready"), patch.object(
+            worker, "sync_secrets"
+        ) as sync_proj, patch.object(
+            worker, "sync_chat_secrets"
+        ) as sync_chat:
+            self.call(f"/{pid}/start", {})
+            sync_proj.assert_called_once()
+            self.assertEqual(sync_proj.call_args.args[1], {"proj-sec": b"PROJECT_VAL"})
+            sync_chat.assert_not_called()
+
+        # Helper minimal fake ACP process for a quick turn
+        def make_quick_proc():
+            class QuickProc:
+                def __init__(self):
+                    self.stdin = io.StringIO()
+                    self._q = []
+                    self._cond = threading.Condition()
+                    self._closed = False
+                    self._orig = self.stdin.write
+                    self.stdin.write = self._on_write
+                    self.stdin.flush = lambda: None
+                    self.stdin.close = self._close
+                    self.stdout = self
+
+                def _close(self):
+                    with self._cond:
+                        self._closed = True
+                        self._cond.notify_all()
+
+                def _push(self, obj):
+                    with self._cond:
+                        self._q.append(json.dumps(obj) + "\n")
+                        self._cond.notify_all()
+
+                def _on_write(self, data):
+                    self._orig(data)
+                    for line in data.splitlines():
+                        if not line.strip():
+                            continue
+                        msg = json.loads(line)
+                        m = msg.get("method")
+                        if m == "initialize":
+                            self._push({"id": msg["id"], "result": {"protocolVersion": 1}})
+                        elif m == "session/new":
+                            self._push({"id": msg["id"], "result": {"sessionId": "s-chat"}})
+                        elif m == "session/prompt":
+                            self._push({"id": msg["id"], "result": {"stopReason": "end_turn"}})
+                            self._close()
+                    return len(data)
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    with self._cond:
+                        while not self._q and not self._closed:
+                            self._cond.wait(0.2)
+                        if self._q:
+                            return self._q.pop(0)
+                        raise StopIteration
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    self._close()
+
+                def close(self):
+                    self._close()
+
+            return QuickProc()
+
+        # Running a turn in Chat A syncs chat-only-sec before connect, and clears it on exit
+        chat_sync_calls = []
+        with patch.object(api, "start"), patch.object(
+            account, "access", return_value="tok"
+        ), patch.object(worker, "connect", side_effect=lambda *a, **kw: make_quick_proc()), patch.object(
+            worker,
+            "sync_chat_secrets",
+            side_effect=lambda proj, cid, mapping: chat_sync_calls.append((cid, dict(mapping))),
+        ):
+            self.call(f"/{pid}/chat", {"prompt": "Hello A", "chatId": chat_a})
+        self.assertEqual(
+            chat_sync_calls,
+            [
+                (chat_a, {"chat-only-sec": b"CHAT_A_VAL"}),
+                (chat_a, {}),
+            ],
+        )
+
+        # Running a turn in Chat B does NOT sync chat_a's secret at all
+        chat_sync_calls.clear()
+        with patch.object(api, "start"), patch.object(
+            account, "access", return_value="tok"
+        ), patch.object(worker, "connect", side_effect=lambda *a, **kw: make_quick_proc()), patch.object(
+            worker,
+            "sync_chat_secrets",
+            side_effect=lambda proj, cid, mapping: chat_sync_calls.append((cid, dict(mapping))),
+        ):
+            self.call(f"/{pid}/chat", {"prompt": "Hello B", "chatId": chat_b})
+        self.assertEqual(chat_sync_calls, [])
+
+        # Forking Chat A does NOT inherit chat-only-sec
+        forked = self.call(f"/{pid}/fork", {"chatId": chat_a}, 201)
+        self.assertEqual(
+            self.call(f"/{pid}/secrets?chatId={forked['id']}")["chatGranted"], []
+        )
+
+        # Creating a secret scoped to chat_b via create_and_grant works
+        created_chat_sec = self.call(
+            f"/{pid}/secrets",
+            {
+                "action": "create_and_grant",
+                "scope": "chat",
+                "chatId": chat_b,
+                "name": "chat-b-temp",
+                "content": "TEMP_B",
+                "encoding": "utf8",
+            },
+            code=201,
+        )
+        self.assertEqual(created_chat_sec["scope"], "chat")
+        self.assertEqual(created_chat_sec["chatGranted"], ["chat-b-temp"])
+        self.assertNotIn("chat-b-temp", created_chat_sec["granted"])
+
+        # Promoting chat-b-temp to project scope clears redundant chat-only entry
+        with patch.object(worker, "sync_secrets") as sync_proj:
+            promoted = self.call(
+                f"/{pid}/secrets",
+                {"action": "grant", "scope": "project", "name": "chat-b-temp"},
+            )
+            self.assertIn("chat-b-temp", promoted["granted"])
+            self.assertNotIn(chat_b, promoted["chatGrants"])
+            sync_proj.assert_called_once()
+
+        # Moving Chat A to another project drops its chat-only secrets (least privilege)
+        moved = self.call(f"/{pid}/move", {"chatId": chat_a, "targetProjectId": pid2})
+        self.assertEqual(
+            self.call(f"/{pid2}/secrets?chatId={moved['chatId']}")["chatGranted"], []
+        )
+        self.assertNotIn(chat_a, self.call(f"/{pid}/secrets")["chatGrants"])
+
+        # Global delete removes secret from chatSecrets as well
+        self.call(
+            f"/{pid}/secrets",
+            {"action": "grant", "scope": "chat", "chatId": "main", "name": "other-sec"},
+        )
+        self.assertEqual(
+            self.call(f"/{pid}/secrets?chatId=main")["chatGranted"], ["other-sec"]
+        )
+        self.call("/secrets", {"action": "delete", "name": "other-sec"})
+        self.assertEqual(self.call(f"/{pid}/secrets?chatId=main")["chatGranted"], [])
+
+        # Unknown chatId or invalid scope rejected cleanly
+        self.call(f"/{pid}/secrets?chatId=deadbeef0000", code=404)
+        self.call(f"/{pid}/secrets?chatId=nonexistent", code=400)
+        self.call(
+            f"/{pid}/secrets",
+            {"action": "grant", "scope": "invalid", "name": "proj-sec"},
+            code=400,
+        )
+        self.call(
+            f"/{pid}/secrets",
+            {"action": "grant", "scope": "chat", "chatId": "../etc", "name": "proj-sec"},
+            code=400,
+        )
 
     def test_files_live_and_preview_kinds(self):
         p = self.call("", {"name": "files-proj"}, 201)

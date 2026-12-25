@@ -108,11 +108,15 @@ test('historyNodes renders secret grant and denial audit events safely',()=>{
   vm.runInContext(part('function messageTime','function show(data'),ctx)
   const nodes=ctx.historyNodes([
     {seq:1,time:100,event:{secretDecision:'granted',secretName:'github-token'}},
-    {seq:2,time:101,event:{secretDecision:'denied',secretName:'prod-key'}},
+    {seq:2,time:101,event:{secretDecision:'granted',secretName:'chat-key',secretScope:'chat',secretPath:'/home/runner/.chat-secrets/abc123/chat-key'}},
+    {seq:3,time:102,event:{secretDecision:'granted',secretName:'proj-key',secretScope:'project',secretPath:'/home/runner/.secrets/proj-key'}},
+    {seq:4,time:103,event:{secretDecision:'denied',secretName:'prod-key'}},
   ],{querySelectorAll:()=>[]})
-  assert.equal(nodes.length,2)
+  assert.equal(nodes.length,4)
   assert.equal(nodes[0].text,'Secret „github-token“ freigegeben (/home/runner/.secrets/github-token)')
-  assert.equal(nodes[1].text,'Secret-Anfrage für „prod-key“ abgelehnt')
+  assert.equal(nodes[1].text,'Secret „chat-key“ für diesen Chat freigegeben (/home/runner/.chat-secrets/abc123/chat-key)')
+  assert.equal(nodes[2].text,'Secret „proj-key“ für dieses Projekt freigegeben (/home/runner/.secrets/proj-key)')
+  assert.equal(nodes[3].text,'Secret-Anfrage für „prod-key“ abgelehnt')
 })
 
 test('historyNodes renders script run and denial audit events cleanly',()=>{
@@ -244,12 +248,12 @@ test('formatServerSecretMeta and secret views display associated projects and sc
     '10 B · Projekte: Blog'
   )
   assert.equal(
-    ctx.formatServerSecretMeta({size:12,projects:[],scripts:[{name:'nightly',target:'worker'}]}),
-    '12 B · Skripte: nightly'
+    ctx.formatServerSecretMeta({size:12,projects:[],chats:[{projectName:'Werkstatt',chatName:'Bugfix'}],scripts:[{name:'nightly',target:'worker'}]}),
+    '12 B · Chats: Werkstatt / Bugfix · Skripte: nightly'
   )
   assert.equal(
-    ctx.formatServerSecretMeta({size:5,projects:[],scripts:[]}),
-    '5 B · Noch keinem Projekt oder Skript zugeordnet'
+    ctx.formatServerSecretMeta({size:5,projects:[],chats:[],scripts:[]}),
+    '5 B · Noch keinem Projekt, Chat oder Skript zugeordnet'
   )
 
   ctx._seedSecrets=[
@@ -267,20 +271,116 @@ test('formatServerSecretMeta and secret views display associated projects and sc
   assert.equal(confirmed.length,1)
   assert.match(confirmed[0],/Skripten: deploy-prod/)
 
-  // Project secrets view shows associated scripts for both granted and ungranted server secrets
+  // Project secrets view shows chat-scoped, project-scoped, other-chat, and ungranted secrets
   const feed=makeEl('div')
   ctx.renderProjectSecretsView({
     directory:'/home/runner/.secrets',
+    chatId:'c1',
+    chatDirectory:'/home/runner/.chat-secrets/c1',
     vmRunning:false,
     granted:['deploy-token'],
+    chatGranted:['chat-temp'],
+    chatGrants:{c1:['chat-temp'],c2:['other-chat-sec']},
+    chats:[{id:'main',name:'Hauptchat'},{id:'c1',name:'Release'},{id:'c2',name:'Analyse'}],
     available:[
       {name:'deploy-token',size:42,readonly:false,scripts:[{name:'deploy-prod',target:'controller'}]},
+      {name:'chat-temp',size:20,readonly:false,scripts:[]},
+      {name:'other-chat-sec',size:14,readonly:false,scripts:[]},
       {name:'script-only',size:16,readonly:false,scripts:[{name:'nightly',target:'worker'}]},
     ],
   },{id:'p1',name:'Werkstatt'},feed)
   const projText=collectText(feed)
+  assert.match(projText,/Nur für diesen Chat \(„Release“\) \(1\)/)
+  assert.match(projText,/\/home\/runner\/\.chat-secrets\/c1\/chat-temp/)
+  assert.match(projText,/Für das ganze Projekt freigegeben \(1\)/)
+  assert.match(projText,/In anderen Chats freigegeben \(1\)/)
+  assert.match(projText,/Chat: Analyse/)
+  assert.match(projText,/Für diesen Chat/)
+  assert.match(projText,/Ganzes Projekt/)
   assert.match(projText,/Skripte: deploy-prod/)
   assert.match(projText,/Skripte: nightly/)
+})
+
+test('renderSecretQuestion defaults to chat scope and toggles between chat and project scope',async()=>{
+  const makeEl=(tag,text='',cls='')=>{
+    const node={
+      tag,
+      textContent:text,
+      className:cls,
+      children:[],
+      attrs:{},
+      hidden:false,
+      disabled:false,
+      append(...xs){for(const x of xs)this.children.push(typeof x==='string'?{textContent:x,children:[]}:x)},
+      replaceChildren(...xs){this.children=[];this.append(...xs)},
+      setAttribute(k,v){this.attrs[k]=v},
+      get lastChild(){return this.children[this.children.length-1]},
+    }
+    return node
+  }
+  const collectText=node=>!node?'':[node.textContent||'',...(node.children||[]).map(collectText)].filter(Boolean).join(' ')
+  const findButtons=(node,out=[])=>{
+    if(!node)return out
+    if(node.tag==='button')out.push(node)
+    for(const c of node.children||[])findButtons(c,out)
+    return out
+  }
+  const sent=[]
+  const ctx=vm.createContext({
+    el:makeEl,
+    Option:class{constructor(t,v){this.textContent=t;this.value=v}},
+    request:async(path,body)=>{sent.push({path,body});return {}},
+    refresh(){},
+  })
+  vm.runInContext(part('function renderSecretQuestion','function scriptSecretEnvName'),ctx)
+
+  const form=makeEl('form')
+  ctx.renderSecretQuestion(
+    form,
+    {id:'p1'},
+    {
+      id:'q1',
+      chatId:'c9',
+      secretRequest:{
+        name:'api-key',
+        reason:'API-Abfrage',
+        exists:true,
+        description:'Test key',
+        defaultScope:'chat',
+        chatTargetPath:'/home/runner/.chat-secrets/c9/api-key',
+        projectTargetPath:'/home/runner/.secrets/api-key',
+      },
+    },
+    'Codex'
+  )
+
+  // Default scope is chat
+  assert.match(collectText(form),/\/home\/runner\/\.chat-secrets\/c9\/api-key/)
+  const buttons=findButtons(form)
+  const chatBtn=buttons.find(b=>b.textContent==='Nur für diesen Chat')
+  const projBtn=buttons.find(b=>b.textContent==='Ganzes Projekt')
+  const submitBtn=buttons.find(b=>b.className==='primary')
+  assert.equal(chatBtn.attrs['aria-pressed'],'true')
+  assert.equal(projBtn.attrs['aria-pressed'],'false')
+  assert.equal(submitBtn.textContent,'Für diesen Chat freigeben')
+
+  // Switching to project updates target path & submit label
+  projBtn.onclick()
+  assert.equal(projBtn.attrs['aria-pressed'],'true')
+  assert.equal(submitBtn.textContent,'Für dieses Projekt freigeben')
+  assert.match(collectText(form),/\/home\/runner\/\.secrets\/api-key/)
+
+  // Submitting sends chosen scope
+  await form.onsubmit({preventDefault(){}})
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{
+    path:'/p1/answer',
+    body:{
+      id:'q1',
+      chatId:'c9',
+      action:'accept',
+      content:{mode:'grant_existing',name:'api-key',scope:'project'},
+    },
+  }])
 })
 
 test('formatScriptPolicyParts summarizes sandbox mode, opt-ins, and cgroup resource limits',()=>{

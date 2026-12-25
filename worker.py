@@ -1285,6 +1285,84 @@ def sync_secrets(p, secret_map):
     )
 
 
+SYNC_CHAT_SECRETS = """
+import base64, json, os, shutil, sys
+from pathlib import Path
+os.umask(0o077)
+cid = sys.argv[1]
+if cid != 'main' and (not cid or len(cid) > 64 or not all(c in '0123456789abcdef' for c in cid)):
+    raise ValueError('Invalid chat ID')
+base = Path('/home/runner/.chat-secrets')
+if base.is_symlink():
+    raise ValueError('Invalid chat secrets base')
+root = base / cid
+items = json.load(sys.stdin)
+if not items:
+    if root.is_symlink() or root.is_file():
+        root.unlink(missing_ok=True)
+    elif root.is_dir():
+        shutil.rmtree(root)
+    sys.exit(0)
+base.mkdir(mode=0o700, exist_ok=True)
+os.chmod(base, 0o700)
+if root.is_symlink() or root.is_file():
+    root.unlink(missing_ok=True)
+root.mkdir(mode=0o700, exist_ok=True)
+os.chmod(root, 0o700)
+keep = set()
+for name, encoded in items.items():
+    if '/' in name or '\\\\' in name or name in ('', '.', '..') or '..' in name:
+        raise ValueError('Invalid secret name')
+    data = base64.b64decode(encoded)
+    tmp = root / ('.tmp-' + name + '-' + str(os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, root / name)
+    os.chmod(root / name, 0o600)
+    keep.add(name)
+for child in root.iterdir():
+    if child.name not in keep:
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+"""
+
+
+def sync_chat_secrets(p, chat_id, secret_map):
+    """Push or remove chat-scoped secrets in /home/runner/.chat-secrets/<chat_id> (0600) over SSH stdin."""
+    if chat_id != "main" and (
+        not isinstance(chat_id, str)
+        or not chat_id
+        or len(chat_id) > 64
+        or not all(c in "0123456789abcdef" for c in chat_id)
+    ):
+        raise ValueError("Invalid chat ID")
+    payload = json.dumps(
+        {name: base64.b64encode(data).decode("ascii") for name, data in (secret_map or {}).items()}
+    )
+    cmd = (
+        "runuser -u runner -- python3 -I -c "
+        + shlex.quote(SYNC_CHAT_SECRETS)
+        + " "
+        + shlex.quote(chat_id)
+    )
+    subprocess.run(
+        ssh(p, cmd),
+        input=payload,
+        text=True,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        timeout=60,
+    )
+
+
 RUN_ISOLATED_SCRIPT = """
 import base64, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from pathlib import Path

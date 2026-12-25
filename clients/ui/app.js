@@ -1864,9 +1864,20 @@ function historyNodes(data,feed,opts=null){
     }else if(e.secretDecision){
       flush()
       const name=e.secretName||''
-      const label=e.secretDecision==='granted'
-        ?'Secret „'+name+'“ freigegeben (/home/runner/.secrets/'+name+')'
-        :'Secret-Anfrage für „'+name+'“ abgelehnt'
+      let label
+      if(e.secretDecision==='granted'){
+        if(e.secretScope==='chat'){
+          const sp=e.secretPath||'/home/runner/.chat-secrets/'+name
+          label='Secret „'+name+'“ für diesen Chat freigegeben ('+sp+')'
+        }else if(e.secretScope==='project'){
+          const sp=e.secretPath||'/home/runner/.secrets/'+name
+          label='Secret „'+name+'“ für dieses Projekt freigegeben ('+sp+')'
+        }else{
+          label='Secret „'+name+'“ freigegeben (/home/runner/.secrets/'+name+')'
+        }
+      }else{
+        label='Secret-Anfrage für „'+name+'“ abgelehnt'
+      }
       pushCall(el('div',label,'tool'),seq,'permission')
     }else if(e.scriptDecision){
       flush()
@@ -2183,7 +2194,7 @@ function show(data,p) {
 }
 const tabName=()=>usage?'usage':files?'files':secretsTab?'secrets':scriptsTab?'scripts':'history'
 const filesScope=()=>fileBrowser.scope||chatId()
-const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):tabName()==='usage'&&usageScope==='chat'?'?chatId='+encodeURIComponent(chatId()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
+const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):tabName()==='secrets'?'?chatId='+encodeURIComponent(chatId()):tabName()==='usage'&&usageScope==='chat'?'?chatId='+encodeURIComponent(chatId()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
 function resetView(){
   lastView=''
   loadedView=''
@@ -3526,28 +3537,100 @@ function paintFilesView(p,feed){
 function renderProjectSecretsView(data,p,feed){
   const wrap=el('div','','secrets-view')
   const dir=data.directory||'/home/runner/.secrets'
+  const activeChatId=data.chatId||(typeof chatId==='function'?chatId():'main')
+  const chatDir=data.chatDirectory||'/home/runner/.chat-secrets/'+activeChatId
+  const chatMetaList=Array.isArray(data.chats)&&data.chats.length?data.chats:(p?.chats||[])
+  const chatNameById=new Map(chatMetaList.map(c=>[c.id,c.name||(c.id==='main'?'Hauptchat':c.id)]))
+  const activeChatName=chatNameById.get(activeChatId)||(activeChatId==='main'?'Hauptchat':activeChatId)
   const grantedSet=new Set(data.granted||[])
+  const chatGranted=Array.isArray(data.chatGranted)?data.chatGranted:[]
+  const chatGrantedSet=new Set(chatGranted)
   const available=data.available||[]
   const byName=new Map(available.map(item=>[item.name,item]))
 
   const banner=el('div','','secrets-banner')
   const info=el('p','')
-  info.append('Freigegebene Secrets liegen auf der VM unter ',el('code',dir+'/<name>'),' (0600) – nie im Chatverlauf und nie in der Storage Box.')
+  info.append(
+    'Chat-Secrets liegen nur während aktiver Aufträge dieses Chats unter ',
+    el('code',chatDir+'/<name>'),
+    ' (0600) und werden danach wieder von der VM entfernt. Projekt-Secrets liegen unter ',
+    el('code',dir+'/<name>'),
+    ' – nie im Chatverlauf und nie in der Storage Box.'
+  )
   const pill=el('span',data.vmRunning?'VM aktiv · Sofort synchronisiert':'VM aus · Übertragung beim Start','source-badge'+(data.vmRunning?' live':''))
   banner.append(info,pill)
   wrap.append(banner)
 
+  const chatSec=el('section','','secrets-section')
+  chatSec.append(el('h3','Nur für diesen Chat („'+activeChatName+'“) ('+chatGrantedSet.size+')'))
+  if(!chatGrantedSet.size){
+    chatSec.append(el('p','Noch keine eigenen Secrets speziell für diesen Chat freigegeben.','muted-note'))
+  }else{
+    for(const name of chatGranted){
+      const item=byName.get(name)
+      const row=el('div','','secret-row')
+      const col=el('div','','secret-info')
+      const title=el('div','','secret-title')
+      title.append(el('strong',name),el('span','Nur dieser Chat','secret-pill chat-scope'))
+      if(item?.readonly)title.append(el('span','Server','secret-pill'))
+      col.append(title)
+      if(item?.description)col.append(el('div',item.description,'secret-desc'))
+      const meta=el('div','','secret-meta')
+      meta.append(el('code',chatDir+'/'+name))
+      if(item){
+        meta.append(el('span',formatBytes(item.size)))
+        const usedScripts=secretScriptNames(item)
+        if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
+      }else meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
+      col.append(meta)
+      const acts=el('div','','secret-actions')
+      if(navigator.clipboard?.writeText){
+        const cp=el('button','Pfad kopieren')
+        cp.type='button'
+        cp.onclick=async()=>{
+          try{await navigator.clipboard.writeText(chatDir+'/'+name);cp.textContent='Kopiert ✓';setTimeout(()=>{cp.textContent='Pfad kopieren'},1400)}
+          catch{}
+        }
+        acts.append(cp)
+      }
+      const promote=el('button','Projektweit')
+      promote.type='button'
+      promote.onclick=async()=>{
+        promote.disabled=true
+        try{
+          await request('/'+p.id+'/secrets',{action:'grant',scope:'project',name})
+          lastView=''
+          refresh()
+        }catch{promote.disabled=false}
+      }
+      const revoke=el('button','Entziehen','danger-btn')
+      revoke.type='button'
+      revoke.onclick=async()=>{
+        revoke.disabled=true
+        try{
+          await request('/'+p.id+'/secrets',{action:'revoke',scope:'chat',chatId:activeChatId,name})
+          lastView=''
+          refresh()
+        }catch{revoke.disabled=false}
+      }
+      acts.append(promote,revoke)
+      row.append(col,acts)
+      chatSec.append(row)
+    }
+  }
+  wrap.append(chatSec)
+
   const grantedSec=el('section','','secrets-section')
-  grantedSec.append(el('h3','Für dieses Projekt freigegeben ('+grantedSet.size+')'))
+  grantedSec.append(el('h3','Für das ganze Projekt freigegeben ('+grantedSet.size+')'))
   if(!grantedSet.size){
-    grantedSec.append(el('p','Noch keine Secrets für dieses Projekt freigegeben.','muted-note'))
+    grantedSec.append(el('p','Noch keine Secrets projektweit freigegeben.','muted-note'))
   }else{
     for(const name of data.granted){
       const item=byName.get(name)
       const row=el('div','','secret-row')
       const col=el('div','','secret-info')
       const title=el('div','','secret-title')
-      title.append(el('strong',name),el('span','Freigegeben','secret-pill granted'))
+      title.append(el('strong',name),el('span','Ganzes Projekt','secret-pill granted'))
       if(item?.readonly)title.append(el('span','Server','secret-pill'))
       col.append(title)
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
@@ -3574,7 +3657,7 @@ function renderProjectSecretsView(data,p,feed){
       revoke.onclick=async()=>{
         revoke.disabled=true
         try{
-          await request('/'+p.id+'/secrets',{action:'revoke',name})
+          await request('/'+p.id+'/secrets',{action:'revoke',scope:'project',name})
           lastView=''
           refresh()
         }catch{revoke.disabled=false}
@@ -3586,11 +3669,48 @@ function renderProjectSecretsView(data,p,feed){
   }
   wrap.append(grantedSec)
 
-  const ungranted=available.filter(item=>!grantedSet.has(item.name))
+  const otherChatEntries=[]
+  for(const [cid,names] of Object.entries(data.chatGrants||{})){
+    if(cid===activeChatId||!Array.isArray(names)||!names.length)continue
+    const cname=chatNameById.get(cid)||(cid==='main'?'Hauptchat':cid)
+    for(const name of names){
+      otherChatEntries.push({cid,cname,name})
+    }
+  }
+  if(otherChatEntries.length){
+    const otherSec=el('section','','secrets-section')
+    otherSec.append(el('h3','In anderen Chats freigegeben ('+otherChatEntries.length+')'))
+    for(const entry of otherChatEntries){
+      const item=byName.get(entry.name)
+      const row=el('div','','secret-row')
+      const col=el('div','','secret-info')
+      const title=el('div','','secret-title')
+      title.append(el('strong',entry.name),el('span','Chat: '+entry.cname,'secret-pill chat-scope'))
+      col.append(title)
+      if(item?.description)col.append(el('div',item.description,'secret-desc'))
+      const acts=el('div','','secret-actions')
+      const revoke=el('button','Entziehen','danger-btn')
+      revoke.type='button'
+      revoke.onclick=async()=>{
+        revoke.disabled=true
+        try{
+          await request('/'+p.id+'/secrets',{action:'revoke',scope:'chat',chatId:entry.cid,name:entry.name})
+          lastView=''
+          refresh()
+        }catch{revoke.disabled=false}
+      }
+      acts.append(revoke)
+      row.append(col,acts)
+      otherSec.append(row)
+    }
+    wrap.append(otherSec)
+  }
+
+  const ungranted=available.filter(item=>!grantedSet.has(item.name)&&!chatGrantedSet.has(item.name))
   const availSec=el('section','','secrets-section')
   availSec.append(el('h3','Weitere Server-Secrets ('+ungranted.length+')'))
   if(!ungranted.length){
-    const note=el('p',available.length?'Alle Server-Secrets sind bereits für dieses Projekt freigegeben.':'Noch keine zentralen Server-Secrets hinterlegt.','muted-note')
+    const note=el('p',available.length?'Alle Server-Secrets sind bereits für diesen Chat oder das Projekt freigegeben.':'Noch keine zentralen Server-Secrets hinterlegt.','muted-note')
     availSec.append(note)
   }else{
     for(const item of ungranted){
@@ -3606,18 +3726,28 @@ function renderProjectSecretsView(data,p,feed){
       const usedScripts=secretScriptNames(item)
       if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
       col.append(meta)
-      const grant=el('button','Freigeben','primary')
-      grant.type='button'
-      grant.onclick=async()=>{
-        grant.disabled=true
+      const grantChat=el('button','Für diesen Chat','primary')
+      grantChat.type='button'
+      grantChat.onclick=async()=>{
+        grantChat.disabled=true
         try{
-          await request('/'+p.id+'/secrets',{action:'grant',name:item.name})
+          await request('/'+p.id+'/secrets',{action:'grant',scope:'chat',chatId:activeChatId,name:item.name})
           lastView=''
           refresh()
-        }catch{grant.disabled=false}
+        }catch{grantChat.disabled=false}
+      }
+      const grantProj=el('button','Ganzes Projekt')
+      grantProj.type='button'
+      grantProj.onclick=async()=>{
+        grantProj.disabled=true
+        try{
+          await request('/'+p.id+'/secrets',{action:'grant',scope:'project',name:item.name})
+          lastView=''
+          refresh()
+        }catch{grantProj.disabled=false}
       }
       row.append(col,el('div','','secret-actions'))
-      row.lastChild.append(grant)
+      row.lastChild.append(grantChat,grantProj)
       availSec.append(row)
     }
   }
@@ -3628,10 +3758,20 @@ function renderProjectSecretsView(data,p,feed){
   wrap.append(availSec)
 
   const form=el('form','','secret-form')
-  form.append(el('h3','Neues Secret hinzufügen & für dieses Projekt freigeben'))
+  form.append(el('h3','Neues Secret hinzufügen & freigeben'))
   const errBox=el('div','','inline-error')
   errBox.setAttribute('role','alert')
   errBox.hidden=true
+
+  let createScope='chat'
+  const scopeSwitch=el('div','','mode-switch')
+  const scopeChatBtn=el('button','Nur für diesen Chat ('+activeChatName+')')
+  const scopeProjBtn=el('button','Ganzes Projekt')
+  scopeChatBtn.type=scopeProjBtn.type='button'
+  scopeChatBtn.setAttribute('aria-pressed','true')
+  scopeProjBtn.setAttribute('aria-pressed','false')
+  scopeSwitch.append(scopeChatBtn,scopeProjBtn)
+
   const nameLabel=el('label','Name')
   const nameInput=el('input','')
   nameInput.required=true
@@ -3694,10 +3834,23 @@ function renderProjectSecretsView(data,p,feed){
   fileBtn.onclick=()=>{fileMode=true;textBtn.setAttribute('aria-pressed','false');fileBtn.setAttribute('aria-pressed','true');textWrap.hidden=true;fileWrap.hidden=false}
 
   const actionsDiv=el('div','','secret-form-actions')
-  const submit=el('button','Speichern & freigeben','primary')
+  const submit=el('button','Speichern & für Chat freigeben','primary')
   actionsDiv.append(submit)
 
-  form.append(errBox,nameLabel,descLabel,switcher,textWrap,fileWrap,actionsDiv)
+  scopeChatBtn.onclick=()=>{
+    createScope='chat'
+    scopeChatBtn.setAttribute('aria-pressed','true')
+    scopeProjBtn.setAttribute('aria-pressed','false')
+    submit.textContent='Speichern & für Chat freigeben'
+  }
+  scopeProjBtn.onclick=()=>{
+    createScope='project'
+    scopeChatBtn.setAttribute('aria-pressed','false')
+    scopeProjBtn.setAttribute('aria-pressed','true')
+    submit.textContent='Speichern & für Projekt freigeben'
+  }
+
+  form.append(errBox,scopeSwitch,nameLabel,descLabel,switcher,textWrap,fileWrap,actionsDiv)
   form.onsubmit=async e=>{
     e.preventDefault()
     errBox.hidden=true
@@ -3713,7 +3866,9 @@ function renderProjectSecretsView(data,p,feed){
         content=valArea.value
         if(!content)throw Error('Bitte einen Wert eingeben.')
       }
-      await request('/'+p.id+'/secrets',{action:'create_and_grant',name,description,content,encoding})
+      const payload={action:'create_and_grant',scope:createScope,name,description,content,encoding}
+      if(createScope==='chat')payload.chatId=activeChatId
+      await request('/'+p.id+'/secrets',payload)
       valArea.value=''
       fInput.value=''
       lastView=''
@@ -3730,22 +3885,60 @@ function renderProjectSecretsView(data,p,feed){
 
 function renderSecretQuestion(form,p,q,agent){
   const req=q.secretRequest
+  let scope=req.defaultScope==='project'?'project':'chat'
+  const chatBase=(req.chatTargetPath||req.targetPath||('/home/runner/.chat-secrets/'+(q.chatId||'main')+'/'+req.name)).replace(/\/[^/]+$/,'')
+  const projBase=(req.projectTargetPath||('/home/runner/.secrets/'+req.name)).replace(/\/[^/]+$/,'')
+
   form.replaceChildren(el('strong',agent+' fragt ein Secret an'))
   const card=el('div','','secret-request-card')
   const row1=el('p','')
   row1.append('Angefragtes Secret: ',el('code',req.name))
   const row2=el('p','Begründung: '+req.reason)
+  const targetCode=el('code',scope==='chat'?chatBase+'/'+req.name:projBase+'/'+req.name)
   const row3=el('p','')
-  row3.append('Ziel auf der VM: ',el('code',req.targetPath),' (0600)')
+  row3.append('Ziel auf der VM: ',targetCode,' (0600)')
+  const scopeNote=el('small','')
   const note=el('small','Der Wert wird nicht im Chatverlauf gespeichert. Der Agent erhält nur den Dateipfad.')
   card.append(row1,row2)
   if(req.exists&&req.description)card.append(el('p','Server-Beschreibung: '+req.description))
-  card.append(row3,note)
+  card.append(row3,scopeNote,note)
   form.append(card)
+
+  const scopeSwitch=el('div','','mode-switch')
+  const scopeChatBtn=el('button','Nur für diesen Chat')
+  const scopeProjBtn=el('button','Ganzes Projekt')
+  scopeChatBtn.type=scopeProjBtn.type='button'
+  scopeSwitch.append(scopeChatBtn,scopeProjBtn)
+  form.append(scopeSwitch)
 
   const fieldsWrap=el('div','','secret-form-fields')
   let mode=req.exists?'grant_existing':'create_and_grant'
   let existingSelect=null, nameInput=null, descInput=null, valArea=null, fInput=null, fileMode=false
+
+  const cancel=el('button','Ablehnen')
+  cancel.type='button'
+  const submit=el('button','','primary')
+
+  function currentTargetName(){
+    if(mode==='grant_existing')return (existingSelect?.value||req.name).trim()||req.name
+    return (nameInput?.value||req.name).trim()||req.name
+  }
+  function syncScopeUI(){
+    scopeChatBtn.setAttribute('aria-pressed',String(scope==='chat'))
+    scopeProjBtn.setAttribute('aria-pressed',String(scope==='project'))
+    const chosen=currentTargetName()
+    targetCode.textContent=(scope==='chat'?chatBase:projBase)+'/'+chosen
+    scopeNote.textContent=scope==='chat'
+      ?'Wird nur während aktiver Aufträge dieses Chats auf der VM bereitgestellt und danach automatisch entfernt.'
+      :'Steht allen Chats dieses Projekts auf der VM dauerhaft zur Verfügung.'
+    if(mode==='grant_existing'){
+      submit.textContent=scope==='chat'?'Für diesen Chat freigeben':'Für dieses Projekt freigeben'
+    }else{
+      submit.textContent=scope==='chat'?'Speichern & für Chat freigeben':'Speichern & für Projekt freigeben'
+    }
+  }
+  scopeChatBtn.onclick=()=>{scope='chat';syncScopeUI()}
+  scopeProjBtn.onclick=()=>{scope='project';syncScopeUI()}
 
   if(!req.exists){
     fieldsWrap.append(el('p','„'+req.name+'“ ist noch nicht auf dem Controller hinterlegt. Du kannst es hier direkt sicher anlegen oder ein vorhandenes Secret zuordnen.'))
@@ -3767,10 +3960,11 @@ function renderSecretQuestion(form,p,q,agent){
       for(const s of req.available){
         existingSelect.append(new Option(s.description?s.name+' – '+s.description:s.name,s.name))
       }
+      existingSelect.onchange=syncScopeUI
       selLabel.append(existingSelect)
       existingWrap.append(selLabel)
-      createBtn.onclick=()=>{mode='create_and_grant';createBtn.setAttribute('aria-pressed','true');pickBtn.setAttribute('aria-pressed','false');createWrap.hidden=false;existingWrap.hidden=true;submit.textContent='Speichern & freigeben'}
-      pickBtn.onclick=()=>{mode='grant_existing';createBtn.setAttribute('aria-pressed','false');pickBtn.setAttribute('aria-pressed','true');createWrap.hidden=true;existingWrap.hidden=false;submit.textContent='Freigeben'}
+      createBtn.onclick=()=>{mode='create_and_grant';createBtn.setAttribute('aria-pressed','true');pickBtn.setAttribute('aria-pressed','false');createWrap.hidden=false;existingWrap.hidden=true;syncScopeUI()}
+      pickBtn.onclick=()=>{mode='grant_existing';createBtn.setAttribute('aria-pressed','false');pickBtn.setAttribute('aria-pressed','true');createWrap.hidden=true;existingWrap.hidden=false;syncScopeUI()}
     }
     const nLabel=el('label','Secret-Name')
     nameInput=el('input','')
@@ -3778,6 +3972,7 @@ function renderSecretQuestion(form,p,q,agent){
     nameInput.value=req.name
     nameInput.maxLength=128
     nameInput.pattern='[A-Za-z0-9][A-Za-z0-9._-]*'
+    nameInput.oninput=syncScopeUI
     nLabel.append(nameInput)
 
     const dLabel=el('label','Beschreibung (optional)')
@@ -3804,7 +3999,7 @@ function renderSecretQuestion(form,p,q,agent){
     valArea.rows=3
     valArea.autocomplete='off'
     valArea.spellcheck=false
-    valArea.placeholder='Wert eingeben (landet nur im Controller-Speicher & /home/runner/.secrets)'
+    valArea.placeholder='Wert eingeben (landet nur im Controller-Speicher & auf der VM unter dem Zielpfad)'
     revBtn.onclick=()=>{
       const masked=valArea.classList.toggle('secret-masked')
       revBtn.textContent=masked?'Anzeigen':'Verbergen'
@@ -3829,9 +4024,7 @@ function renderSecretQuestion(form,p,q,agent){
     form.append(fieldsWrap)
   }
 
-  const cancel=el('button','Ablehnen')
-  cancel.type='button'
-  const submit=el('button',req.exists?'Für dieses Projekt freigeben':'Speichern & freigeben','primary')
+  syncScopeUI()
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
   form.append(warning,cancel,submit)
@@ -3843,7 +4036,7 @@ function renderSecretQuestion(form,p,q,agent){
     if(action==='accept'){
       try{
         if(mode==='grant_existing'){
-          content={mode:'grant_existing',name:existingSelect?existingSelect.value:req.name}
+          content={mode:'grant_existing',name:existingSelect?existingSelect.value:req.name,scope}
         }else{
           const name=nameInput.value.trim()
           if(!name)throw Error('Bitte einen Secret-Namen angeben.')
@@ -3856,7 +4049,7 @@ function renderSecretQuestion(form,p,q,agent){
             value=valArea.value
             if(!value)throw Error('Bitte einen Secret-Wert eingeben.')
           }
-          content={mode:'create_and_grant',name,description,content:value,encoding}
+          content={mode:'create_and_grant',name,description,content:value,encoding,scope}
         }
       }catch(e){
         warning.textContent=e.message
@@ -4489,10 +4682,12 @@ function secretScriptNames(item){
 function formatServerSecretMeta(item){
   const parts=[formatBytes(item.size)]
   const usedProjects=(item.projects||[]).map(pr=>pr.name).filter(Boolean)
+  const usedChats=(item.chats||[]).map(ch=>ch.projectName&&ch.chatName?ch.projectName+' / '+ch.chatName:(ch.chatName||ch.chatId)).filter(Boolean)
   const usedScripts=secretScriptNames(item)
   if(usedProjects.length)parts.push('Projekte: '+usedProjects.join(', '))
+  if(usedChats.length)parts.push('Chats: '+usedChats.join(', '))
   if(usedScripts.length)parts.push('Skripte: '+usedScripts.join(', '))
-  if(!usedProjects.length&&!usedScripts.length)parts.push('Noch keinem Projekt oder Skript zugeordnet')
+  if(!usedProjects.length&&!usedChats.length&&!usedScripts.length)parts.push('Noch keinem Projekt, Chat oder Skript zugeordnet')
   return parts.join(' · ')
 }
 function renderServerSecrets(){
@@ -4534,8 +4729,8 @@ function renderServerSecrets(){
       del.onclick=async()=>{
         const scriptNames=secretScriptNames(item)
         const confirmMsg=scriptNames.length
-          ?'Secret „'+item.name+'“ wirklich vom Controller löschen? Es wird allen Projekten entzogen und fehlt anschließend den Skripten: '+scriptNames.join(', ')+'.'
-          :'Secret „'+item.name+'“ wirklich vom Controller löschen und allen Projekten entziehen?'
+          ?'Secret „'+item.name+'“ wirklich vom Controller löschen? Es wird allen Projekten und Chats entzogen und fehlt anschließend den Skripten: '+scriptNames.join(', ')+'.'
+          :'Secret „'+item.name+'“ wirklich vom Controller löschen und allen Projekten und Chats entziehen?'
         if(!confirm(confirmMsg))return
         del.disabled=true
         $('secretsSettingsError').hidden=true

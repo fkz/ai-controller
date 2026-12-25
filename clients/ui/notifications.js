@@ -43,11 +43,11 @@ function describeQuestionNotification(question) {
       if (req.exists && name) {
         actions.push({
           id: 'grant',
-          label: 'Freigeben',
+          label: 'Für Chat freigeben',
           type: 'answer',
           questionId: qid,
           action: 'accept',
-          content: { mode: 'grant_existing', name }
+          content: { mode: 'grant_existing', name, scope: 'chat' }
         })
       }
       actions.push({

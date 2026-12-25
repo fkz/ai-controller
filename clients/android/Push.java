@@ -579,7 +579,8 @@ final class Push {
                         JSONObject content = new JSONObject();
                         content.put("mode", "grant_existing");
                         content.put("name", name);
-                        actionsOut.add(new NotifyAction("Freigeben", "answer",
+                        content.put("scope", "chat");
+                        actionsOut.add(new NotifyAction("Für Chat freigeben", "answer",
                             buildAnswerPayload(qid, cid, "accept", content)));
                     }
                     actionsOut.add(new NotifyAction("Ablehnen", "answer",

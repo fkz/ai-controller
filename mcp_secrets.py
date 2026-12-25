@@ -11,7 +11,9 @@ TOOLS = [
         "name": "list_secrets",
         "description": (
             "List secret names and descriptions available on the controller and show which ones "
-            "are currently granted to this project under /home/runner/.secrets/<name>. "
+            "are currently granted to this chat or project (with scope 'chat' under "
+            "/home/runner/.chat-secrets/<chatId>/<name> or 'project' under "
+            "/home/runner/.secrets/<name>). Always use the exact returned path. "
             "Never returns secret values."
         ),
         "inputSchema": {
@@ -24,8 +26,11 @@ TOOLS = [
         "name": "request_secret",
         "description": (
             "Request access to a secret from the controller. The user must interactively approve "
-            "the request. If approved, the secret is written to /home/runner/.secrets/<name> "
-            "(mode 0600) and only the file path is returned (never the secret value)."
+            "the request and chooses whether to grant it only for this chat or for the whole "
+            "project. If approved, the secret is written with mode 0600 (either under "
+            "/home/runner/.chat-secrets/<chatId>/<name> for chat-only grants or "
+            "/home/runner/.secrets/<name> for project-wide grants) and only the file path and "
+            "scope are returned (never the secret value)."
         ),
         "inputSchema": {
             "type": "object",

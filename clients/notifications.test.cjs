@@ -293,7 +293,7 @@ test('rich notifications include unread previews, question choices, permission a
   const sec=map.get('p1/sec')
   assert.equal(sec.reason,'Secret „gh-token“ angefragt: Für Release-Upload')
   assert.deepEqual(plain(sec.actions).map(a=>[a.label,a.action,a.content]),[
-    ['Freigeben','accept',{mode:'grant_existing',name:'gh-token'}],
+    ['Für Chat freigeben','accept',{mode:'grant_existing',name:'gh-token',scope:'chat'}],
     ['Ablehnen','cancel',{}]
   ])
 

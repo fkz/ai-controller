@@ -445,6 +445,7 @@ nav{min-height:110px}
 .secret-title strong{font:600 14px/1.4 monospace;overflow-wrap:anywhere}
 .secret-pill{font-size:11px;padding:2px 7px;border-radius:999px;background:#e7ecf0;color:var(--mute);font-weight:600}
 .secret-pill.granted{background:#e4f4ee;color:var(--accent)}
+.secret-pill.chat-scope{background:#e8eefc;color:#1d4ed8}
 .secret-desc{font-size:13px;color:var(--mute);overflow-wrap:anywhere}
 .secret-meta{font-size:12px;color:var(--mute);display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center}
 .secret-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
