@@ -2085,6 +2085,31 @@ class Conflict(Exception):
     pass
 
 
+def _log_vm_start(p, server, *, fresh, from_snapshot):
+    spec = worker.specs.get(p["id"]) or {}
+    st_raw = server.get("server_type") if isinstance(server, dict) else None
+    server_type = (
+        st_raw.get("name")
+        if isinstance(st_raw, dict)
+        else (st_raw if isinstance(st_raw, str) else None)
+    ) or spec.get("serverType") or os.getenv("SERVER_TYPE", "cx23")
+    dc = server.get("datacenter") if isinstance(server, dict) else None
+    loc_raw = dc.get("location") if isinstance(dc, dict) else None
+    location = (
+        loc_raw.get("name")
+        if isinstance(loc_raw, dict)
+        else (loc_raw if isinstance(loc_raw, str) else None)
+    ) or (
+        dc.get("name") if isinstance(dc, dict) and isinstance(dc.get("name"), str) else None
+    ) or spec.get("location") or os.getenv("LOCATION", "hel1")
+    mode = "snapshot" if from_snapshot else ("fresh" if fresh else "recovered")
+    print(
+        f"Worker {p['id']}: VM {p.get('vm')} ip={p.get('ip')} "
+        f"type={server_type} location={location} mode={mode}",
+        flush=True,
+    )
+
+
 def start(p):
     if p["status"] == "running":
         return
@@ -2142,6 +2167,7 @@ def start(p):
         try:
             p["ip"] = worker.address(p, server)
             checkpoint("starting")
+            _log_vm_start(p, server, fresh=fresh, from_snapshot=from_snapshot)
             need_install = nixos and fresh and not from_snapshot
             phase(p, "bootstrap" if need_install else ("boot" if nixos else "setup"))
             with worker.track_progress(lambda step: phase(p, step)):

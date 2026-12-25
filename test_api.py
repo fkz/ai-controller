@@ -163,6 +163,31 @@ class Lifecycle(unittest.TestCase):
             self.assertIn("No VM found", res3["error"])
             find.assert_called_once()
 
+    def test_start_logs_vm_ip_type_location_and_mode(self):
+        pid = self.call("", {"name": "server"}, 201)["id"]
+        fake_server = {
+            "id": 182909299,
+            "server_type": {"name": "cpx22"},
+            "datacenter": {"name": "hel1-dc2", "location": {"name": "hel1"}},
+        }
+        buf = io.StringIO()
+
+        def fake_create(proj):
+            proj["from_snapshot"] = True
+            return fake_server
+
+        with patch.object(worker, "secret", return_value="key"), patch.object(
+            worker, "create", side_effect=fake_create
+        ), patch.object(worker, "address", return_value="5.222.66.11"), patch.object(
+            worker, "ready"
+        ), patch("sys.stdout", buf):
+            self.call(f"/{pid}/start", {}, 200)
+
+        self.assertIn(
+            f"Worker {pid}: VM 182909299 ip=5.222.66.11 type=cpx22 location=hel1 mode=snapshot",
+            buf.getvalue(),
+        )
+
     def test_chat_name(self):
         pid = self.call("", {"name": "demo"}, 201)["id"]
         path = "/" + pid
