@@ -185,6 +185,229 @@ DEFAULT_WEEKLY_BUDGET = {
     "google": (90.0, "Google AI Pro"),
 }
 
+# Fallback context window sizes (in tokens) when ACP usage_update omits `size`.
+MODEL_CONTEXT_WINDOWS = (
+    ("gpt-6", 1_050_000),
+    ("gpt-5.6-cyber", 400_000),
+    ("gpt-5.6", 1_050_000),
+    ("gpt-5.5", 1_050_000),
+    ("gpt-5.4-nano", 400_000),
+    ("gpt-5.4-mini", 400_000),
+    ("gpt-5.4", 1_050_000),
+    ("gpt-5", 400_000),
+    ("gpt-4.1", 1_047_576),
+    ("gpt-4o", 128_000),
+    ("codex-mini", 200_000),
+    ("o4-mini", 200_000),
+    ("o3", 200_000),
+    ("o1", 200_000),
+    ("gemini-", 1_000_000),
+    ("claude-", 200_000),
+)
+
+PURPOSE_LABELS = {
+    "user": "Antwort auf Nutzereingabe",
+    "steer": "Umleitung (Steer)",
+    "queue": "Warteschlange",
+    "followup": "Antwort auf Rückfrage",
+    "suggestion": "Vorschlag nächste Chateingabe",
+    "title_and_suggestion": "Titel & Vorschlag nächste Eingabe",
+    "title": "Chat-Titel generieren",
+    "compaction": "Compaction",
+}
+
+
+def lookup_context_window(model, auth=None):
+    """Return fallback context window size in tokens for a model or auth default."""
+    norm = _normalize_model(model)
+    if norm:
+        for prefix, size in MODEL_CONTEXT_WINDOWS:
+            if norm == prefix or norm.startswith(prefix) or (prefix.endswith("-") and prefix in norm):
+                return size
+        if "gemini" in norm:
+            return 1_000_000
+        if "claude" in norm:
+            return 200_000
+        if "codex" in norm:
+            return 400_000
+    if auth in DEFAULT_AUTH_MODEL:
+        return lookup_context_window(DEFAULT_AUTH_MODEL[auth], auth=None)
+    return None
+
+
+def build_context_usage(used, size=None, model=None, auth=None, *, estimated=False):
+    """Build a normalized context-window occupancy snapshot."""
+    if type(used) is not int or used < 0:
+        return None
+    size_estimated = False
+    if type(size) is not int or size <= 0:
+        size = lookup_context_window(model, auth=auth)
+        size_estimated = size is not None
+    percent = round((used / size) * 100.0, 1) if size and size > 0 else None
+    return dict(
+        used=used,
+        size=size,
+        percent=percent,
+        estimated=bool(estimated),
+        sizeEstimated=size_estimated,
+    )
+
+
+PURPOSE_CATEGORY_LABELS = {
+    **PURPOSE_LABELS,
+    "user_tools": "Nutzereingabe mit Tool-Aufrufen",
+}
+
+
+def _purpose_category(item):
+    purpose = item.get("purpose") or "user"
+    if purpose == "user" and (item.get("toolCalls") or 0) > 0:
+        return "user_tools"
+    return purpose if purpose in PURPOSE_CATEGORY_LABELS else "user"
+
+
+def _add_bucket_stats(bucket, item, cost, weekly_pct):
+    bucket["prompts"] += 1
+    if item["usage"] is not None:
+        bucket["measured"] += 1
+        for field in FIELDS:
+            val = item["usage"].get(field)
+            if type(val) is int and val >= 0 and field in bucket:
+                bucket[field] = (bucket[field] or 0) + val
+    if cost is not None:
+        bucket["costUsd"] = round((bucket["costUsd"] or 0.0) + cost["usd"], 6)
+    if weekly_pct is not None:
+        bucket["weeklyBudgetPercent"] = round(
+            (bucket["weeklyBudgetPercent"] or 0.0) + weekly_pct, 2
+        )
+
+
+def format_reason(purpose, tool_calls=0, compacted=False):
+    """Return a concise German label describing why an LLM call occurred."""
+    base = PURPOSE_LABELS.get(purpose) or PURPOSE_LABELS["user"]
+    parts = []
+    if purpose in ("user", "steer", "queue", "followup") and tool_calls > 0:
+        lead = {
+            "user": "Nutzereingabe",
+            "steer": "Umleitung (Steer)",
+            "queue": "Warteschlange",
+            "followup": "Antwort auf Rückfrage",
+        }[purpose]
+        noun = "Tool-Aufruf" if tool_calls == 1 else "Tool-Aufrufe"
+        parts.append(f"{lead} · inkl. {tool_calls} {noun}")
+    else:
+        parts.append(base)
+    if compacted and purpose != "compaction":
+        parts.append("inkl. Compaction")
+    return " · ".join(parts)
+
+
+def _extract_usage_counts(e):
+    counts = e.get("usage")
+    quota = (e.get("_meta") or {}).get("quota") or {}
+    models = quota.get("model_usage") or []
+    quota_model = models[0].get("model") if models and isinstance(models[0], dict) else None
+    if not counts and quota.get("token_count"):
+        counts = dict(quota["token_count"])
+        for src, dst in [
+            ("cachedInputTokens", "cachedReadTokens"),
+            ("cacheWriteInputTokens", "cachedWriteTokens"),
+            ("reasoningOutputTokens", "thoughtTokens"),
+        ]:
+            if src in counts:
+                counts[dst] = counts[src]
+    if (
+        not isinstance(counts, dict)
+        or type(counts.get("totalTokens")) != int
+        or counts["totalTokens"] < 0
+    ):
+        return None, quota_model
+    cleaned = {}
+    for field in FIELDS:
+        value = counts.get(field)
+        if type(value) == int and value >= 0:
+            cleaned[field] = value
+    return cleaned, quota_model
+
+
+def _infer_user_purpose(e):
+    explicit = e.get("purpose")
+    if isinstance(explicit, str) and explicit in PURPOSE_LABELS:
+        return explicit
+    raw_text = e.get("text")
+    if isinstance(raw_text, str) and raw_text.strip().lower().startswith("/compact"):
+        return "compaction"
+    return "user"
+
+
+def context_usage(events, model=None, auth=None):
+    """Determine latest context-window usage for a single chat's ordered events."""
+    last_model = model
+    latest_update = None
+    latest_update_seq = -1
+    latest_single_turn = None
+    latest_single_turn_seq = -1
+    in_turn = False
+    turn_tools = set()
+    turn_had_update = False
+
+    for idx, row in enumerate(events):
+        e = row.get("event") if isinstance(row, dict) else None
+        if not isinstance(e, dict) or e.get("vmEvent"):
+            continue
+        seq = row.get("seq", idx)
+        if e.get("usageCall"):
+            continue
+        if e.get("role") == "user":
+            if isinstance(e.get("model"), str) and e["model"]:
+                last_model = e["model"]
+            in_turn = _infer_user_purpose(e) != "compaction"
+            turn_tools = set()
+            turn_had_update = False
+            continue
+        update_kind = e.get("sessionUpdate")
+        if update_kind == "usage_update":
+            used = e.get("used")
+            size = e.get("size")
+            if type(used) is int and used >= 0:
+                latest_update = (used, size if (type(size) is int and size > 0) else None)
+                latest_update_seq = seq
+                if in_turn:
+                    turn_had_update = True
+            continue
+        if in_turn and update_kind in ("tool_call", "tool_call_update"):
+            tid = e.get("toolCallId") or f"anon-{seq}"
+            turn_tools.add(tid)
+            continue
+        if "stopReason" in e and in_turn:
+            counts, qmodel = _extract_usage_counts(e)
+            if isinstance(qmodel, str) and qmodel:
+                last_model = qmodel
+            if not turn_had_update and not turn_tools and counts is not None:
+                latest_single_turn = counts["totalTokens"]
+                latest_single_turn_seq = seq
+            in_turn = False
+            turn_tools = set()
+            turn_had_update = False
+
+    if latest_update is not None and latest_update_seq >= latest_single_turn_seq:
+        return build_context_usage(
+            latest_update[0],
+            size=latest_update[1],
+            model=last_model,
+            auth=auth,
+            estimated=False,
+        )
+    if latest_single_turn is not None:
+        return build_context_usage(
+            latest_single_turn,
+            size=None,
+            model=last_model,
+            auth=auth,
+            estimated=True,
+        )
+    return None
+
 
 def _normalize_model(model):
     if not isinstance(model, str):
@@ -484,15 +707,31 @@ def report(
     chat_meta=None,
     limits=None,
     controller_window_usd=None,
+    context_override=None,
 ):
     now = time.time() if now is None else now
     chat_meta = chat_meta or {}
     totals = {field: None for field in FIELDS}
     prompts, machines = [], {}
     pending = {}
+    chat_events = [] if chat_id is not None else None
+
+    def apply_result(item, e):
+        item["stop"] = e["stopReason"]
+        counts, qmodel = _extract_usage_counts(e)
+        if qmodel:
+            item["model"] = qmodel
+        if counts is None:
+            return
+        item["usage"] = counts
+        for field, value in counts.items():
+            totals[field] = (totals[field] or 0) + value
+
     for row in events:
         cid = row.get("chatId", "main")
         e = row["event"]
+        if chat_events is not None and cid == chat_id:
+            chat_events.append(row)
         if e.get("forked"):
             continue
         if e.get("vmEvent") == "start":
@@ -501,14 +740,43 @@ def report(
             machines[e["vm"]]["end"] = row["time"]
         if chat_id is not None and cid != chat_id:
             continue
-        if e.get("role") == "user":
+        if e.get("usageCall"):
             meta = chat_meta.get(cid) or {}
+            purpose = e.get("purpose") if e.get("purpose") in PURPOSE_LABELS else "user"
             item = {
                 "seq": row["seq"],
                 "chatId": cid,
                 "time": row["time"],
                 "usage": None,
                 "model": e.get("model"),
+                "purpose": purpose,
+                "toolCalls": 0,
+                "compacted": purpose == "compaction",
+                "_toolIds": set(),
+            }
+            if meta.get("auth"):
+                item["auth"] = meta["auth"]
+            if meta.get("name"):
+                item["chatName"] = meta["name"]
+            prompts.append(item)
+            if "stopReason" in e:
+                apply_result(item, e)
+            else:
+                pending[cid] = item
+            continue
+        if e.get("role") == "user":
+            meta = chat_meta.get(cid) or {}
+            purpose = _infer_user_purpose(e)
+            item = {
+                "seq": row["seq"],
+                "chatId": cid,
+                "time": row["time"],
+                "usage": None,
+                "model": e.get("model"),
+                "purpose": purpose,
+                "toolCalls": 0,
+                "compacted": purpose == "compaction",
+                "_toolIds": set(),
             }
             if meta.get("auth"):
                 item["auth"] = meta["auth"]
@@ -516,36 +784,27 @@ def report(
                 item["chatName"] = meta["name"]
             prompts.append(item)
             pending[cid] = item
+            continue
+        if cid in pending:
+            update_kind = e.get("sessionUpdate")
+            if update_kind in ("tool_call", "tool_call_update"):
+                tid = e.get("toolCallId") or f"anon-{row.get('seq', len(prompts))}"
+                pending[cid]["_toolIds"].add(tid)
+                pending[cid]["toolCalls"] = len(pending[cid]["_toolIds"])
+            elif update_kind in ("compaction_update", "compaction_summary_chunk") or e.get("compaction"):
+                pending[cid]["compacted"] = True
         if "stopReason" not in e or cid not in pending:
             continue
         item = pending.pop(cid)
-        item["stop"] = e["stopReason"]
-        counts = e.get("usage")
-        quota = (e.get("_meta") or {}).get("quota") or {}
-        models = quota.get("model_usage") or []
-        if models:
-            item["model"] = models[0].get("model")
-        if not counts and quota.get("token_count"):
-            counts = dict(quota["token_count"])
-            for src, dst in [
-                ("cachedInputTokens", "cachedReadTokens"),
-                ("cacheWriteInputTokens", "cachedWriteTokens"),
-                ("reasoningOutputTokens", "thoughtTokens"),
-            ]:
-                if src in counts:
-                    counts[dst] = counts[src]
-        if (
-            not isinstance(counts, dict)
-            or type(counts.get("totalTokens")) != int
-            or counts["totalTokens"] < 0
-        ):
-            continue
-        item["usage"] = {}
-        for field in FIELDS:
-            value = counts.get(field)
-            if type(value) == int and value >= 0:
-                item["usage"][field] = value
-                totals[field] = (totals[field] or 0) + value
+        apply_result(item, e)
+
+    for item in prompts:
+        item.pop("_toolIds", None)
+        item["reason"] = format_reason(
+            item.get("purpose", "user"),
+            tool_calls=item.get("toolCalls", 0),
+            compacted=bool(item.get("compacted")),
+        )
 
     # Compute API-equivalent costs and weekly budget shares.
     budget_models = {}
@@ -572,6 +831,8 @@ def report(
     provider_seen = set()
     api_key_usd = 0.0
     chat_buckets = {}
+    model_buckets = {}
+    purpose_buckets = {}
 
     for item in prompts:
         cid = item["chatId"]
@@ -604,6 +865,35 @@ def report(
                     api_key_usd += cost["usd"]
             else:
                 unpriced_prompts += 1
+
+        model_key = item.get("model") or "Standardmodell"
+        mb = model_buckets.setdefault(
+            model_key,
+            dict(
+                model=model_key,
+                prompts=0,
+                measured=0,
+                **{f: None for f in FIELDS},
+                costUsd=None,
+                weeklyBudgetPercent=None,
+            ),
+        )
+        _add_bucket_stats(mb, item, cost, item["weeklyBudgetPercent"])
+
+        pcat = _purpose_category(item)
+        pb = purpose_buckets.setdefault(
+            pcat,
+            dict(
+                purpose=pcat,
+                label=PURPOSE_CATEGORY_LABELS.get(pcat, pcat),
+                prompts=0,
+                measured=0,
+                totalTokens=None,
+                costUsd=None,
+                weeklyBudgetPercent=None,
+            ),
+        )
+        _add_bucket_stats(pb, item, cost, item["weeklyBudgetPercent"])
 
         if chat_id is None:
             bucket = chat_buckets.setdefault(
@@ -670,12 +960,22 @@ def report(
     )
 
     durations = [max(0, (m["end"] or now) - m["start"]) for m in machines.values()]
+    by_model = sorted(
+        model_buckets.values(),
+        key=lambda b: (-(b["costUsd"] or 0.0), -(b["totalTokens"] or 0), b["model"]),
+    )
+    by_purpose = sorted(
+        purpose_buckets.values(),
+        key=lambda b: (-(b["costUsd"] or 0.0), -(b["totalTokens"] or 0), b["purpose"]),
+    )
     result = dict(
         scope="chat" if chat_id is not None else "project",
         chatId=chat_id,
         totals=totals,
         prompts=prompts,
         measured=sum(p["usage"] is not None for p in prompts),
+        byModel=by_model,
+        byPurpose=by_purpose,
         cost=cost_summary,
         weeklyBudget=dict(
             providers=weekly_providers,
@@ -690,5 +990,16 @@ def report(
         result["chats"] = sorted(
             chat_buckets.values(),
             key=lambda c: (c["lastTime"] is None, -(c["lastTime"] or 0), c["chatId"]),
+        )
+    else:
+        meta = chat_meta.get(chat_id) or {}
+        result["windowUsage"] = (
+            context_override
+            if context_override is not None
+            else context_usage(
+                chat_events or [],
+                model=meta.get("model"),
+                auth=meta.get("auth"),
+            )
         )
     return result

@@ -1140,6 +1140,165 @@ class Lifecycle(unittest.TestCase):
         self.assertAlmostEqual(wb["windowUsd"], 4.0, places=4)
         self.assertAlmostEqual(wb["windowPercent"], 5.0, places=2)
 
+    def test_usage_call_reasons_and_context_window(self):
+        p = self.call("", {"name": "ctx-demo", "auth": "chatgpt"}, 201)
+        pid = p["id"]
+        proj = api.projects()[pid]
+        proj["model"] = "gpt-6.2-sol"
+        api.save(proj, "off")
+
+        # 1) Direct user turn without tools
+        api.event(proj, {"role": "user", "text": "Hallo", "model": "gpt-6.2-sol", "purpose": "user"}, "main")
+        api.event(proj, {"sessionUpdate": "usage_update", "used": 12000, "size": 1_050_000}, "main")
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 12000,
+                    "inputTokens": 2000,
+                    "cachedReadTokens": 9000,
+                    "outputTokens": 1000,
+                    "thoughtTokens": 300,
+                },
+            },
+            "main",
+        )
+        # 2) Background next-prompt suggestion call (must not appear in compact history!)
+        api.event(
+            proj,
+            {
+                "usageCall": True,
+                "purpose": "suggestion",
+                "model": "gpt-6.2-sol",
+                "stopReason": "end_turn",
+                "usage": {"totalTokens": 500, "inputTokens": 450, "outputTokens": 50},
+            },
+            "main",
+        )
+        # 3) User turn with 2 tool calls + compaction + updated context window
+        api.event(proj, {"role": "user", "text": "Fix tests", "model": "gpt-6.2-sol"}, "main")
+        api.event(proj, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "read"}, "main")
+        api.event(proj, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}, "main")
+        api.event(proj, {"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "edit"}, "main")
+        api.event(proj, {"sessionUpdate": "compaction_update", "compactionId": "c1", "status": "completed"}, "main")
+        api.event(proj, {"sessionUpdate": "usage_update", "used": 210_000, "size": 1_050_000}, "main")
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 320_000,
+                    "inputTokens": 20_000,
+                    "cachedReadTokens": 290_000,
+                    "outputTokens": 10_000,
+                    "thoughtTokens": 4_000,
+                },
+            },
+            "main",
+        )
+        # 4) Explicit /compact turn
+        api.event(proj, {"role": "user", "text": "/compact", "model": "gpt-6.2-sol"}, "main")
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {"totalTokens": 40_000, "inputTokens": 35_000, "outputTokens": 5_000},
+            },
+            "main",
+        )
+
+        # Compact history must NOT contain usageCall or compaction_update events.
+        compact = self.call(f"/{pid}/history?chatId=main&compact=1")["events"]
+        self.assertFalse(any(row["event"].get("usageCall") for row in compact))
+        self.assertFalse(
+            any(row["event"].get("sessionUpdate") == "compaction_update" for row in compact)
+        )
+
+        # Per-chat usage report contains all 4 calls with exact reasons, breakdowns, and context window.
+        rep = self.call(f"/{pid}/usage?chatId=main")
+        self.assertNotIn("text", json.dumps(rep))
+        self.assertEqual(len(rep["prompts"]), 4)
+        self.assertEqual(rep["prompts"][0]["purpose"], "user")
+        self.assertEqual(rep["prompts"][0]["toolCalls"], 0)
+        self.assertEqual(rep["prompts"][0]["reason"], "Antwort auf Nutzereingabe")
+
+        self.assertEqual(rep["prompts"][1]["purpose"], "suggestion")
+        self.assertEqual(rep["prompts"][1]["reason"], "Vorschlag nächste Chateingabe")
+        self.assertEqual(rep["prompts"][1]["usage"]["totalTokens"], 500)
+
+        self.assertEqual(rep["prompts"][2]["purpose"], "user")
+        self.assertEqual(rep["prompts"][2]["toolCalls"], 2)
+        self.assertTrue(rep["prompts"][2]["compacted"])
+        self.assertEqual(
+            rep["prompts"][2]["reason"],
+            "Nutzereingabe · inkl. 2 Tool-Aufrufe · inkl. Compaction",
+        )
+
+        self.assertEqual(rep["prompts"][3]["purpose"], "compaction")
+        self.assertEqual(rep["prompts"][3]["reason"], "Compaction")
+
+        # Breakdown by model and by purpose category
+        self.assertEqual(len(rep["byModel"]), 1)
+        self.assertEqual(rep["byModel"][0]["model"], "gpt-6.2-sol")
+        self.assertEqual(rep["byModel"][0]["totalTokens"], 372_500)
+        self.assertEqual(rep["byModel"][0]["cachedReadTokens"], 299_000)
+        self.assertEqual(rep["byModel"][0]["thoughtTokens"], 4_300)
+
+        by_purpose = {b["purpose"]: b for b in rep["byPurpose"]}
+        self.assertEqual(set(by_purpose), {"user", "user_tools", "suggestion", "compaction"})
+        self.assertEqual(by_purpose["user_tools"]["totalTokens"], 320_000)
+        self.assertEqual(by_purpose["user_tools"]["label"], "Nutzereingabe mit Tool-Aufrufen")
+        self.assertEqual(by_purpose["suggestion"]["totalTokens"], 500)
+        self.assertEqual(by_purpose["compaction"]["totalTokens"], 40_000)
+
+        # Latest usage_update was 210k / 1.05M = 20.0%
+        win = rep["windowUsage"]
+        self.assertEqual(win["used"], 210_000)
+        self.assertEqual(win["size"], 1_050_000)
+        self.assertAlmostEqual(win["percent"], 20.0, places=1)
+        self.assertFalse(win["estimated"])
+
+        # Project listing exposes contextUsage on the chat for live display in the chat composer.
+        projs = self.call("")
+        entry = next(item for item in projs if item["id"] == pid)
+        main_chat = next(c for c in entry["chats"] if c["id"] == "main")
+        self.assertEqual(main_chat["contextUsage"]["used"], 210_000)
+        self.assertEqual(main_chat["contextUsage"]["size"], 1_050_000)
+        self.assertAlmostEqual(main_chat["contextUsage"]["percent"], 20.0, places=1)
+
+        # Single-step turn fallback (no usage_update) estimates context from totalTokens + model window.
+        c2 = self.call(f"/{pid}/chats", {"name": "Agy", "auth": "google"}, 201)
+        api.event(proj, {"role": "user", "text": "Hi", "model": "gemini-4-neon"}, c2["id"])
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {"totalTokens": 50_000, "inputTokens": 45_000, "outputTokens": 5_000},
+            },
+            c2["id"],
+        )
+        c2_rep = self.call(f"/{pid}/usage?chatId={c2['id']}")
+        self.assertEqual(c2_rep["windowUsage"]["used"], 50_000)
+        self.assertEqual(c2_rep["windowUsage"]["size"], 1_000_000)
+        self.assertAlmostEqual(c2_rep["windowUsage"]["percent"], 5.0, places=1)
+        self.assertTrue(c2_rep["windowUsage"]["estimated"])
+
+        # Multi-tool turn without usage_update must NOT treat summed tokens as context window.
+        c3 = self.call(f"/{pid}/chats", {"name": "MultiTool", "auth": "google"}, 201)
+        api.event(proj, {"role": "user", "text": "Work", "model": "gemini-4-neon"}, c3["id"])
+        api.event(proj, {"sessionUpdate": "tool_call", "toolCallId": "mt1", "title": "run"}, c3["id"])
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {"totalTokens": 600_000, "inputTokens": 550_000, "outputTokens": 50_000},
+            },
+            c3["id"],
+        )
+        c3_rep = self.call(f"/{pid}/usage?chatId={c3['id']}")
+        self.assertIsNone(c3_rep["windowUsage"])
+
     def test_vm_hours(self):
         events = [
             {"time": 0, "event": {"vmEvent": "start", "vm": 1, "at": 0}},

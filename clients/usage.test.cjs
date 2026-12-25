@@ -5,15 +5,19 @@ const fs=require('node:fs')
 const source=fs.readFileSync(__dirname+'/ui/app.js','utf8')
 
 function loadUsageHelpers(extra={}){
+  const nodes={}
   const make=(tag,text='',cls='')=>({
-    tag,text,cls,style:{},attrs:{},children:[],disabled:false,
+    tag,text,cls,className:cls,title:'',hidden:false,style:{},attrs:{},children:[],disabled:false,
     append(...items){this.children.push(...items)},
+    replaceChildren(...items){this.children=[...items]},
     setAttribute(k,v){this.attrs[k]=v}
   })
+  const $=id=>nodes[id]??=make('button')
   const part=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)))
   const selectedChats=new Map()
   const calls=[]
   const ctx=vm.createContext({
+    $,
     el:make,
     current:'p1',
     usage:true,
@@ -32,8 +36,8 @@ function loadUsageHelpers(extra={}){
     ...extra
   })
   vm.runInNewContext(part('const tabName=','function resetView(')+';this.viewKey=viewKey;',ctx)
-  vm.runInNewContext(part('function formatUsd','function formatBytes'),ctx)
-  return {ctx,calls,selectedChats}
+  vm.runInNewContext(part('function formatCompactTokens','function formatBytes'),ctx)
+  return {ctx,calls,selectedChats,$}
 }
 
 function collectText(node){
@@ -108,10 +112,25 @@ test('usageViewNodes renders per-chat view with API cost and weekly budget heuri
     },
     prompts:[{
       seq:10,chatId:'c2',chatName:'Refactor',time:1766400000,model:'gpt-5.4',auth:'chatgpt',
-      usage:{totalTokens:500000,inputTokens:200000,cachedReadTokens:200000,outputTokens:100000},
+      purpose:'user',toolCalls:2,compacted:false,reason:'Nutzereingabe · inkl. 2 Tool-Aufrufe',
+      usage:{totalTokens:500000,inputTokens:200000,cachedReadTokens:200000,outputTokens:100000,thoughtTokens:20000},
       cost:{usd:2.05,rateModel:'gpt-5.4',fallback:false},
       weeklyBudgetPercent:2.05
-    }]
+    },{
+      seq:11,chatId:'c2',chatName:'Refactor',time:1766400020,model:'gpt-5.4',auth:'chatgpt',
+      purpose:'suggestion',toolCalls:0,compacted:false,reason:'Vorschlag nächste Chateingabe',
+      usage:{totalTokens:600,inputTokens:500,outputTokens:100},
+      cost:{usd:0.002,rateModel:'gpt-5.4',fallback:false},
+      weeklyBudgetPercent:0.002
+    }],
+    byModel:[
+      {model:'gpt-5.4',prompts:2,measured:2,totalTokens:500600,inputTokens:200500,cachedReadTokens:200000,outputTokens:100100,thoughtTokens:20000,costUsd:2.052,weeklyBudgetPercent:2.05}
+    ],
+    byPurpose:[
+      {purpose:'user_tools',label:'Nutzereingabe mit Tool-Aufrufen',prompts:1,measured:1,totalTokens:500000,costUsd:2.05,weeklyBudgetPercent:2.05},
+      {purpose:'suggestion',label:'Vorschlag nächste Chateingabe',prompts:1,measured:1,totalTokens:600,costUsd:0.002,weeklyBudgetPercent:0.0}
+    ],
+    windowUsage:{used:210000,size:1050000,percent:20,estimated:false,sizeEstimated:false}
   }
 
   const nodes=ctx.usageViewNodes(data,proj)
@@ -121,6 +140,17 @@ test('usageViewNodes renders per-chat view with API cost and weekly budget heuri
   assert.match(text,/≈ 2,05 \$/)
   assert.match(text,/~2,1 %/)
   assert.match(text,/Kalibriert aus aktuellem Wochenfenster/)
+  assert.match(text,/Kontextfenster/)
+  assert.match(text,/210\.000 \/ 1\.050\.000 Token belegt/)
+  assert.match(text,/NACH MODELL/)
+  assert.match(text,/NACH BENUTZUNGSART/)
+  assert.match(text,/Nutzereingabe mit Tool-Aufrufen/)
+  assert.match(text,/Cache gelesen: 200\.000/)
+  assert.match(text,/Eingabe: 200\.000/)
+  assert.match(text,/Ausgabe: 100\.000/)
+  assert.match(text,/Reasoning: 20\.000/)
+  assert.match(text,/Nutzereingabe · inkl\. 2 Tool-Aufrufe/)
+  assert.match(text,/Vorschlag nächste Chateingabe/)
   assert.doesNotMatch(text,/VM-Laufzeit/)
   assert.doesNotMatch(text,/PRO CHAT/)
 
@@ -176,4 +206,32 @@ test('usageViewNodes renders project view with clickable per-chat breakdown and 
   assert.equal(selectedChats.get('p1'),'c2')
   assert.equal(ctx.usageScope,'chat')
   assert.deepEqual(calls,['render','resetView','refreshView'])
+})
+
+test('renderContextUsage shows compact fill bar, warning thresholds and hides when empty',()=>{
+  const {ctx,$}=loadUsageHelpers()
+  ctx.renderContextUsage({id:'main',contextUsage:null})
+  assert.equal($('contextUsage').hidden,true)
+
+  ctx.renderContextUsage({
+    id:'main',
+    contextUsage:{used:189420,size:1050000,percent:18.0,estimated:false,sizeEstimated:false}
+  })
+  assert.equal($('contextUsage').hidden,false)
+  assert.equal($('contextUsage').className,'context-usage')
+  assert.match(collectText($('contextUsage')),/18 % Kontext · 189k \/ 1,05M/)
+  assert.match($('contextUsage').title,/189\.420 \/ 1\.050\.000/)
+
+  ctx.renderContextUsage({
+    id:'main',
+    contextUsage:{used:750000,size:1000000,percent:75.0,estimated:true,sizeEstimated:false}
+  })
+  assert.equal($('contextUsage').className,'context-usage warn')
+  assert.match(collectText($('contextUsage')),/~75 % Kontext · 750k \/ 1M/)
+
+  ctx.renderContextUsage({
+    id:'main',
+    contextUsage:{used:950000,size:1000000,percent:95.0,estimated:false,sizeEstimated:false}
+  })
+  assert.equal($('contextUsage').className,'context-usage high')
 })

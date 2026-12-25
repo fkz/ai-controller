@@ -53,6 +53,25 @@ footer{justify-content:flex-end;margin-top:20px}#warning,#login{padding:14px 5%;
 .usage-chat-left{display:flex;flex-direction:column;gap:2px;min-width:0}
 .usage-chat-title{display:flex;align-items:center;gap:8px;font-weight:600;min-width:0}
 .usage-chat-title>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.usage-prompt{display:flex;flex-direction:column;gap:6px}
+.usage-prompt-top{align-items:flex-start}
+.usage-prompt-left{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+.usage-group-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.usage-prompt-meta{font-size:14px;color:#182026}
+.usage-reason{display:inline-flex;align-items:center;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:#e4f4ee;color:var(--accent)}
+.usage-reason.tools{background:#e8eefc;color:#1d4ed8}
+.usage-reason.meta{background:#f3f4f6;color:#4b5563}
+.usage-breakdown{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
+.usage-token-part{white-space:nowrap}
+.context-usage{display:inline-flex;align-items:center;gap:7px;padding:5px 9px;font-size:12px;font-weight:550;color:var(--mute);background:var(--panel);border:1px solid var(--stroke);border-radius:9px;font-variant-numeric:tabular-nums;max-width:100%}
+.context-usage:hover{background:#e7ecf0;color:#182026}
+.context-usage.warn{color:#9a5b00;border-color:#ebd7a7;background:#fdf8ec}
+.context-usage.high{color:#b91c1c;border-color:#e5b4b4;background:#fdeceb}
+.context-bar{display:inline-block;width:36px;height:6px;border-radius:999px;background:#dfe5ec;overflow:hidden;flex:none}
+.context-fill{display:block;height:100%;border-radius:999px;background:var(--accent)}
+.context-fill.warn{background:#d97706}
+.context-fill.high{background:#dc2626}
+.context-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 @media(max-width:520px){#auth{display:none}#tabs{gap:4px}#tabs button{padding:10px 8px}}
 .options,#progress{display:flex;align-items:center;gap:12px}
 .options{margin-top:8px;justify-content:space-between}

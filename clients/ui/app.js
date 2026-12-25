@@ -1049,6 +1049,7 @@ function render(){
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   if(auth==='google'||auth==='gemini-api-key')loadAntigravityModels(auth)
   renderModels({...p,...(chat||{})},busy)
+  if(typeof renderContextUsage==='function')renderContextUsage(chat)
   const viewProgress=progress||(p.exclusive?p.progress:null)
   $('progress').hidden=!(viewProgress||task?.prompt)
   $('step').textContent=viewProgress?.question?(viewProgress.question.permission?'Freigabe offen':'Rückfrage offen'):steps[viewProgress?.step]||steps.sending
@@ -1876,6 +1877,84 @@ $('chatTab').onclick=()=>selectTab('history')
 $('filesTab').onclick=()=>selectTab('files')
 $('secretsTab').onclick=()=>selectTab('secrets')
 $('scriptsTab').onclick=()=>selectTab('scripts')
+if($('contextUsage'))$('contextUsage').onclick=()=>{usageScope='chat';selectTab('usage')}
+
+function formatCompactTokens(n){
+  if(!Number.isFinite(n))return '–'
+  if(n<1000)return Math.round(n).toLocaleString('de-DE')
+  if(n<100000)return (n/1000).toLocaleString('de-DE',{maximumFractionDigits:1})+'k'
+  if(n<1000000)return Math.round(n/1000).toLocaleString('de-DE')+'k'
+  return (n/1000000).toLocaleString('de-DE',{maximumFractionDigits:2})+'M'
+}
+function renderContextUsage(chat){
+  const btn=$('contextUsage')
+  if(!btn)return
+  const ctx=chat?.contextUsage
+  if(!ctx||!Number.isFinite(ctx.used)){
+    btn.hidden=true
+    return
+  }
+  const pct=Number.isFinite(ctx.percent)?ctx.percent:null
+  const level=pct==null?'':pct>=90?'high':pct>=70?'warn':''
+  btn.hidden=false
+  btn.className='context-usage'+(level?' '+level:'')
+  const parts=[]
+  if(pct!=null){
+    const bar=el('span','','context-bar')
+    const fill=el('span','','context-fill'+(level?' '+level:''))
+    fill.style.width=Math.max(0,Math.min(100,Math.round(pct)))+'%'
+    bar.append(fill)
+    parts.push(bar)
+  }
+  const prefix=ctx.estimated?'~':''
+  const label=pct!=null&&Number.isFinite(ctx.size)
+    ? prefix+Math.round(pct)+' % Kontext · '+formatCompactTokens(ctx.used)+' / '+formatCompactTokens(ctx.size)
+    : prefix+formatCompactTokens(ctx.used)+' Token Kontext'
+  parts.push(el('span',label,'context-label'))
+  btn.replaceChildren(...parts)
+  const exactUsed=ctx.used.toLocaleString('de-DE')
+  const exactSize=Number.isFinite(ctx.size)?ctx.size.toLocaleString('de-DE'):null
+  const approxNote=ctx.estimated||ctx.sizeEstimated?' (geschätzt)':''
+  btn.title=exactSize
+    ? 'Kontextfenster'+approxNote+': '+exactUsed+' / '+exactSize+' Token ('+pct.toLocaleString('de-DE',{maximumFractionDigits:1})+' %) – Klicken für Verbrauch'
+    : 'Kontextfenster'+approxNote+': '+exactUsed+' Token – Klicken für Verbrauch'
+}
+function formatPromptTokenBreakdown(u){
+  if(!u||typeof u!=='object')return []
+  const fmt=n=>n.toLocaleString('de-DE')
+  const parts=[]
+  if(Number.isFinite(u.cachedReadTokens))parts.push('Cache gelesen: '+fmt(u.cachedReadTokens))
+  if(Number.isFinite(u.inputTokens))parts.push('Eingabe: '+fmt(u.inputTokens))
+  if(Number.isFinite(u.cachedWriteTokens)&&u.cachedWriteTokens>0)parts.push('Cache geschrieben: '+fmt(u.cachedWriteTokens))
+  if(Number.isFinite(u.outputTokens))parts.push('Ausgabe: '+fmt(u.outputTokens))
+  if(Number.isFinite(u.thoughtTokens))parts.push('Reasoning: '+fmt(u.thoughtTokens))
+  return parts
+}
+function promptReasonText(entry){
+  if(typeof entry?.reason==='string'&&entry.reason)return entry.reason
+  const purpose=entry?.purpose||'user'
+  const tools=Number.isFinite(entry?.toolCalls)?entry.toolCalls:0
+  const labels={
+    user:'Antwort auf Nutzereingabe',
+    steer:'Umleitung (Steer)',
+    queue:'Warteschlange',
+    followup:'Antwort auf Rückfrage',
+    suggestion:'Vorschlag nächste Chateingabe',
+    title_and_suggestion:'Titel & Vorschlag nächste Eingabe',
+    title:'Chat-Titel generieren',
+    compaction:'Compaction'
+  }
+  let base=labels[purpose]||labels.user
+  if((purpose==='user'||purpose==='steer'||purpose==='queue'||purpose==='followup')&&tools>0){
+    const lead={user:'Nutzereingabe',steer:'Umleitung (Steer)',queue:'Warteschlange',followup:'Antwort auf Rückfrage'}[purpose]
+    base=lead+' · inkl. '+tools+' '+(tools===1?'Tool-Aufruf':'Tool-Aufrufe')
+  }
+  if(entry?.compacted&&purpose!=='compaction')base+=' · inkl. Compaction'
+  return base
+}
+function isMetaPurpose(purpose){
+  return purpose==='suggestion'||purpose==='title_and_suggestion'||purpose==='title'||purpose==='compaction'
+}
 
 function formatUsd(usd){
   if(!Number.isFinite(usd))return '–'
@@ -2003,6 +2082,30 @@ function usageViewNodes(data,p){
     apiCard.append(el('p','Direkte API-Abrechnung – kein Abo-Wochenbudget.','quota-note'))
     cards.append(apiCard)
   }
+  const winCtx=isChatScope?(data.windowUsage||activeChat?.contextUsage||null):null
+  if(winCtx&&Number.isFinite(winCtx.used)){
+    const ctxCard=el('div','','usage-card')
+    const head=el('div','','usage-card-head')
+    head.append(el('span','Kontextfenster','usage-card-label'))
+    if(winCtx.estimated||winCtx.sizeEstimated)head.append(el('span','geschätzt','quota-badge'))
+    ctxCard.append(head)
+    const pct=Number.isFinite(winCtx.percent)?winCtx.percent:null
+    const level=pct==null?'':pct>=90?'high':pct>=70?'warn':''
+    const val=pct!=null?(winCtx.estimated?'~':'')+pct.toLocaleString('de-DE',{maximumFractionDigits:1})+' %':formatCompactTokens(winCtx.used)+' Token'
+    ctxCard.append(el('strong',val,'usage-card-value'+(level?' '+level:'')))
+    if(pct!=null){
+      const bar=el('div','','quota-bar')
+      const fill=el('div','','quota-fill'+(level?' '+level:''))
+      fill.style.width=Math.max(0,Math.min(100,Math.round(pct)))+'%'
+      bar.append(fill)
+      ctxCard.append(bar)
+    }
+    const detail=Number.isFinite(winCtx.size)
+      ? fmt(winCtx.used)+' / '+fmt(winCtx.size)+' Token belegt'
+      : fmt(winCtx.used)+' Token belegt'
+    ctxCard.append(el('p',detail,'quota-note'))
+    cards.append(ctxCard)
+  }
   nodes.push(cards)
 
   const row=(label,val,sub='')=>{
@@ -2030,6 +2133,62 @@ function usageViewNodes(data,p){
   if(!isChatScope){
     row('VM-Laufzeit',fmt(Math.round(data.vmSeconds/60))+' min')
     row('Angefangene VM-Stunden',fmt(data.vmHours))
+  }
+
+  const totalTok=Number.isFinite(data.totals?.totalTokens)&&data.totals.totalTokens>0?data.totals.totalTokens:null
+  if(Array.isArray(data.byModel)&&data.byModel.length){
+    nodes.push(el('small','NACH MODELL'))
+    for(const m of data.byModel){
+      const item=el('div','','metric usage-prompt')
+      const top=el('div','','file usage-prompt-top')
+      const left=el('div','','usage-prompt-left')
+      const headRow=el('div','','usage-group-head')
+      headRow.append(el('span',m.model||'Standardmodell','usage-prompt-meta'))
+      if(totalTok&&Number.isFinite(m.totalTokens)&&data.byModel.length>1){
+        headRow.append(el('span',Math.round((m.totalTokens/totalTok)*100)+' %','quota-badge'))
+      }
+      left.append(headRow,el('span',m.measured+' / '+m.prompts+' Prompts','metric-sub'))
+      const right=el('div','','metric-right')
+      right.append(el('b',m.totalTokens!=null?fmt(m.totalTokens)+' Token':'Keine Messung'))
+      const subParts=[]
+      if(m.costUsd!=null)subParts.push('≈ '+formatUsd(m.costUsd))
+      if(m.weeklyBudgetPercent!=null)subParts.push(formatBudgetPercent(m.weeklyBudgetPercent)+' Woche')
+      if(subParts.length)right.append(el('span',subParts.join(' · '),'metric-sub'))
+      top.append(left,right)
+      item.append(top)
+      const breakdown=formatPromptTokenBreakdown(m)
+      if(breakdown.length){
+        const bd=el('div','','usage-breakdown')
+        for(const part of breakdown)bd.append(el('span',part,'usage-token-part'))
+        item.append(bd)
+      }
+      nodes.push(item)
+    }
+  }
+
+  if(Array.isArray(data.byPurpose)&&data.byPurpose.length){
+    nodes.push(el('small','NACH BENUTZUNGSART'))
+    for(const b of data.byPurpose){
+      const item=el('div','','metric usage-prompt')
+      const top=el('div','','file usage-prompt-top')
+      const left=el('div','','usage-prompt-left')
+      const headRow=el('div','','usage-group-head')
+      const badgeCls='usage-reason'+(isMetaPurpose(b.purpose)?' meta':b.purpose==='user_tools'?' tools':'')
+      headRow.append(el('span',b.label||b.purpose,badgeCls))
+      if(totalTok&&Number.isFinite(b.totalTokens)&&data.byPurpose.length>1){
+        headRow.append(el('span',Math.round((b.totalTokens/totalTok)*100)+' %','quota-badge'))
+      }
+      left.append(headRow,el('span',b.measured+' / '+b.prompts+' Prompts','metric-sub'))
+      const right=el('div','','metric-right')
+      right.append(el('b',b.totalTokens!=null?fmt(b.totalTokens)+' Token':'Keine Messung'))
+      const subParts=[]
+      if(b.costUsd!=null)subParts.push('≈ '+formatUsd(b.costUsd))
+      if(b.weeklyBudgetPercent!=null)subParts.push(formatBudgetPercent(b.weeklyBudgetPercent)+' Woche')
+      if(subParts.length)right.append(el('span',subParts.join(' · '),'metric-sub'))
+      top.append(left,right)
+      item.append(top)
+      nodes.push(item)
+    }
   }
 
   if(!isChatScope&&Array.isArray(data.chats)&&data.chats.length){
@@ -2062,12 +2221,29 @@ function usageViewNodes(data,p){
     nodes.push(el('p',isChatScope?'Noch keine Aufträge in diesem Chat.':'Noch keine Aufträge in diesem Projekt.','quota-note'))
   }
   for(const entry of [...data.prompts].reverse()){
+    const item=el('div','','metric usage-prompt')
+    const top=el('div','','file usage-prompt-top')
+    const left=el('div','','usage-prompt-left')
     const labelParts=[new Date(entry.time*1000).toLocaleString('de-DE'),entry.model||'Standardmodell']
     if(multiChat)labelParts.push(entry.chatName||(entry.chatId==='main'?'Hauptchat':entry.chatId))
+    left.append(el('span',labelParts.join(' · '),'usage-prompt-meta'))
+    const reasonCls='usage-reason'+(isMetaPurpose(entry.purpose)?' meta':entry.toolCalls>0?' tools':'')
+    left.append(el('span',promptReasonText(entry),reasonCls))
+    const right=el('div','','metric-right')
+    right.append(el('b',entry.usage?fmt(entry.usage.totalTokens)+' Token':'Keine Messung'))
     const subParts=[]
     if(entry.cost?.usd!=null)subParts.push('≈ '+formatUsd(entry.cost.usd))
     if(entry.weeklyBudgetPercent!=null)subParts.push(formatBudgetPercent(entry.weeklyBudgetPercent)+' Woche')
-    row(labelParts.join(' · '),entry.usage?fmt(entry.usage.totalTokens)+' Token':'Keine Messung',subParts.join(' · '))
+    if(subParts.length)right.append(el('span',subParts.join(' · '),'metric-sub'))
+    top.append(left,right)
+    item.append(top)
+    const breakdown=formatPromptTokenBreakdown(entry.usage)
+    if(breakdown.length){
+      const bd=el('div','','usage-breakdown')
+      for(const part of breakdown)bd.append(el('span',part,'usage-token-part'))
+      item.append(bd)
+    }
+    nodes.push(item)
   }
   return nodes
 }

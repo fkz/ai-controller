@@ -218,6 +218,7 @@ def _project_chat_meta(p):
         "main": {
             "name": p.get("main_name", "Hauptchat"),
             "auth": chat_auth(p, "main"),
+            "model": p.get("model"),
         }
     }
     for cid, thread in (p.get("chats") or {}).items():
@@ -225,6 +226,7 @@ def _project_chat_meta(p):
             meta[cid] = {
                 "name": thread.get("name") or cid,
                 "auth": chat_auth(p, cid),
+                "model": thread.get("model"),
             }
     return meta
 
@@ -265,10 +267,36 @@ def _controller_weekly_spend(limits, now):
     return {k: round(v, 6) for k, v in totals.items()}
 
 
+def _historical_context_usage(pid, cid, model=None, auth=None):
+    with db_lock:
+        rows = db.execute(
+            "SELECT seq, ts, body FROM events WHERE project=? AND chat=? ORDER BY seq",
+            (pid, cid),
+        ).fetchall()
+    parsed = []
+    for seq, ts, body in rows:
+        try:
+            ev = json.loads(body)
+        except ValueError:
+            continue
+        parsed.append(dict(seq=seq, time=ts, event=ev, chatId=cid))
+    return usage.context_usage(parsed, model=model, auth=auth)
+
+
 def project_usage(p, chat_id=None, now=None):
     now = time.time() if now is None else now
     limits_snap = last_known_limits
     ctrl_spend = _controller_weekly_spend(limits_snap, now) if limits_snap else {}
+    context_override = None
+    if chat_id is not None:
+        with admission:
+            live = active.get((p["id"], chat_id), {}).get("contextUsage")
+        if live is not None:
+            context_override = live
+        else:
+            thread = p if chat_id == "main" else (p.get("chats") or {}).get(chat_id)
+            if isinstance(thread, dict) and isinstance(thread.get("contextUsage"), dict):
+                context_override = thread["contextUsage"]
     return usage.report(
         history(p),
         now=now,
@@ -276,6 +304,7 @@ def project_usage(p, chat_id=None, now=None):
         chat_meta=_project_chat_meta(p),
         limits=limits_snap,
         controller_window_usd=ctrl_spend,
+        context_override=context_override,
     )
 
 
@@ -562,6 +591,8 @@ def history(p, chat_id=None, after=None):
 IGNORED_SESSION_UPDATES = (
     "agent_thought_chunk",
     "usage_update",
+    "compaction_update",
+    "compaction_summary_chunk",
     "available_commands_update",
     "config_option_update",
     "current_mode_update",
@@ -570,7 +601,7 @@ IGNORED_SESSION_UPDATES = (
 
 
 def _is_ui_event(e):
-    if not isinstance(e, dict):
+    if not isinstance(e, dict) or e.get("usageCall"):
         return False
     if e.get("role") == "user":
         return True
@@ -3359,7 +3390,7 @@ def parse_turn_meta(raw, *, want_name=False):
     return None, clean_suggestion(candidate)
 
 
-def suggest_turn_meta(send, incoming, question, answer, *, want_name=False, config_rpc_id=99):
+def suggest_turn_meta(send, incoming, question, answer, *, want_name=False, config_rpc_id=99, on_usage=None):
     # Keep title and next-prompt generation separate from the user's session and history.
     deadline = time.monotonic() + 30
     chunks = []
@@ -3390,6 +3421,14 @@ def suggest_turn_meta(send, incoming, question, answer, *, want_name=False, conf
 
     session = call(7, "session/new", dict(cwd="/tmp", mcpServers=[]))
     sid = session["sessionId"]
+    meta_model = next(
+        (
+            opt.get("currentValue")
+            for opt in (session.get("configOptions") or [])
+            if isinstance(opt, dict) and opt.get("id") == "model" and isinstance(opt.get("currentValue"), str)
+        ),
+        None,
+    )
     for opt in session.get("configOptions") or []:
         if opt.get("id") in ("reasoning_effort", "thought_level"):
             vals = [item.get("value") for item in opt.get("options") or []]
@@ -3433,6 +3472,8 @@ def suggest_turn_meta(send, incoming, question, answer, *, want_name=False, conf
             + payload
         )
     result = call(8, "session/prompt", dict(sessionId=sid, prompt=[dict(type="text", text=instruction)]))
+    if on_usage is not None:
+        on_usage(result, meta_model)
     if result.get("stopReason") == "end_turn":
         return parse_turn_meta("".join(chunks), want_name=want_name)
     return None, None
@@ -3498,9 +3539,11 @@ def regenerate_chat_title(p, cid):
         + json.dumps(payload, ensure_ascii=False)
     )
     auth = chat_auth(p, cid)
+    meta_result = None
     try:
         if AGENTS[auth] == "antigravity":
             raw = agy_login.prompt(auth, instruction)
+            meta_result = agy_login.last_prompt_result()
         else:
             raw = account.prompt(auth, instruction)
     except (account.LoginRequired, FileNotFoundError):
@@ -3511,6 +3554,19 @@ def regenerate_chat_title(p, cid):
     title, _ = parse_turn_meta(raw, want_name=True)
     if not title:
         raise AgentError("Titel konnte nicht generiert werden.")
+    thread = p if cid == "main" else p["chats"][cid]
+    usage_entry = {
+        "usageCall": True,
+        "purpose": "title",
+        "model": (meta_result[1] if isinstance(meta_result, tuple) and meta_result[1] else thread.get("model")),
+        "stopReason": "end_turn",
+    }
+    if isinstance(meta_result, tuple) and isinstance(meta_result[0], dict):
+        if "usage" in meta_result[0]:
+            usage_entry["usage"] = meta_result[0]["usage"]
+        if "_meta" in meta_result[0]:
+            usage_entry["_meta"] = meta_result[0]["_meta"]
+    event(p, usage_entry, cid)
     with writer(p["id"]):
         latest = projects()[p["id"]]
         if cid == "main":
@@ -3772,15 +3828,17 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
 
         with db_lock, db:
             raw_rows = db.execute(
-                "SELECT ts, body FROM events WHERE project=? AND chat=? AND seq<=? ORDER BY seq",
+                "SELECT seq, ts, body FROM events WHERE project=? AND chat=? AND seq<=? ORDER BY seq",
                 (pid, source_cid, cutoff_seq),
             ).fetchall()
             to_insert = []
-            for ts, body in raw_rows:
+            parsed_for_ctx = []
+            for seq, ts, body in raw_rows:
                 try:
                     parsed = json.loads(body)
                 except ValueError:
                     continue
+                parsed_for_ctx.append(dict(seq=seq, time=ts, event=parsed, chatId=source_cid))
                 copied = _prepare_copied_event(parsed)
                 if copied is not None:
                     to_insert.append((pid, ts, json.dumps(copied), new_cid))
@@ -3790,6 +3848,9 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
                 to_insert,
             )
 
+        fork_ctx = usage.context_usage(parsed_for_ctx, model=new_thread.get("model"), auth=auth)
+        if fork_ctx is not None:
+            new_thread["contextUsage"] = fork_ctx
         p.setdefault("chats", {})[new_cid] = new_thread
         save(p, p["status"])
 
@@ -3890,7 +3951,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         with writer(pid):
             latest = projects()[pid]
             target = latest if chat_id == "main" else latest["chats"][chat_id]
-            for field in ("session", "model", "effort", "sessionEffort", "permissionMode", "activeMode"):
+            for field in ("session", "model", "effort", "sessionEffort", "permissionMode", "activeMode", "contextUsage"):
                 if field in thread:
                     target[field] = thread[field]
             if "fork" not in thread:
@@ -3901,6 +3962,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             save(latest, "running")
 
     turn_answer = []
+    turn_tool_calls = set()
+    turn_had_usage_update = False
     discovered = {}
     phase(p, "connect")
     progress = time.monotonic()
@@ -4059,6 +4122,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     update = msg["params"]["update"]
                     kind = update.get("sessionUpdate")
                     if kind in ("tool_call", "tool_call_update"):
+                        turn_tool_calls.add(update.get("toolCallId") or f"anon-{len(turn_tool_calls)}")
                         phase(
                             p,
                             (
@@ -4067,6 +4131,21 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                                 else "tool"
                             ),
                         )
+                    elif kind == "usage_update":
+                        used = update.get("used")
+                        size = update.get("size")
+                        if type(used) is int and used >= 0:
+                            ctx = usage.build_context_usage(
+                                used,
+                                size=size if (type(size) is int and size > 0) else None,
+                                model=thread.get("model"),
+                                auth=auth,
+                                estimated=False,
+                            )
+                            if ctx is not None:
+                                state["contextUsage"] = ctx
+                                thread["contextUsage"] = ctx
+                                turn_had_usage_update = True
                     elif kind == "agent_message_chunk":
                         piece = update.get("content", {}).get("text", "")
                         if piece:
@@ -4179,26 +4258,52 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         text = prompt
         turn_images = list(images or [])
         user_message = True
+        turn_purpose = "user"
         last_prompt = prompt or "[Bild]"
         stopped = False
         state.update(controllable=True, queued=[], steering=[], _queued_items=[], _steering_items=[])
         while True:
             phase(p, "working")
             turn_answer.clear()
+            turn_tool_calls.clear()
+            turn_had_usage_update = False
             last_prompt = text or "[Bild]"
             current_user_prompt = last_prompt
             if user_message:
                 entry = dict(role="user", text=text, model=thread["model"],
-                             effort=thread["sessionEffort"], requestId=request_id)
+                             effort=thread["sessionEffort"], requestId=request_id,
+                             purpose=turn_purpose)
                 if turn_images:
                     entry["images"] = turn_images
                 record(entry)
+            else:
+                record(dict(usageCall=True, purpose=turn_purpose, model=thread["model"]))
             result = rpc(turn_id, "session/prompt", dict(
                 sessionId=thread["session"], prompt=prompt_blocks(pid, text, turn_images)))
             record(result)
+            if (
+                not turn_had_usage_update
+                and not turn_tool_calls
+                and not (isinstance(text, str) and text.strip().lower().startswith("/compact"))
+            ):
+                res_counts, res_model = usage._extract_usage_counts(result)
+                if res_counts is not None:
+                    est_ctx = usage.build_context_usage(
+                        res_counts["totalTokens"],
+                        size=None,
+                        model=res_model or thread.get("model"),
+                        auth=auth,
+                        estimated=True,
+                    )
+                    if est_ctx is not None:
+                        state["contextUsage"] = est_ctx
+                        thread["contextUsage"] = est_ctx
+            if "contextUsage" in thread:
+                persist()
             turn_id = max(10, turn_id + 1)
             request_id = None
             user_message = True
+            turn_purpose = "user"
             turn_images = []
             with admission:
                 interrupt = state.pop("interrupt", None)
@@ -4213,18 +4318,37 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     state["steering"] = []
                     state["_steering_items"] = []
                     followups.clear()
+                    turn_purpose = "steer"
                 elif followups and result.get("stopReason") == "end_turn":
                     text = "\n".join(followups)
                     followups.clear()
                     user_message = False
+                    turn_purpose = "followup"
                 elif state["_queued_items"]:
                     (text, turn_images), *state["_queued_items"] = state["_queued_items"]
                     state["queued"] = state["queued"][1:]
+                    turn_purpose = "queue"
                 else:
                     state["controllable"] = False
                     break
         if not stopped and turn_answer and result.get("stopReason") == "end_turn":
             want_name = chat_id != "main" and bool(thread.get("auto_name"))
+
+            def record_meta_usage(meta_res, meta_model):
+                if not isinstance(meta_res, dict):
+                    return
+                ev = {
+                    "usageCall": True,
+                    "purpose": "title_and_suggestion" if want_name else "suggestion",
+                    "model": meta_model or thread.get("model"),
+                    "stopReason": meta_res.get("stopReason") or "end_turn",
+                }
+                if "usage" in meta_res:
+                    ev["usage"] = meta_res["usage"]
+                if "_meta" in meta_res:
+                    ev["_meta"] = meta_res["_meta"]
+                record(ev)
+
             try:
                 name, suggestion = suggest_turn_meta(
                     send,
@@ -4233,6 +4357,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     "".join(turn_answer),
                     want_name=want_name,
                     config_rpc_id=max(turn_id + 10, 99),
+                    on_usage=record_meta_usage,
                 )
             except Exception:
                 name, suggestion = None, None  # Keep the completed turn even if metadata generation fails.
@@ -4401,6 +4526,10 @@ def public(p, catalog_cache=None, all_projects=None):
         chat_info["savedForLater"] = thread.get("savedForLater", False)
         chat_info["readThrough"] = thread.get("readThrough")
         chat_info["suggestion"] = thread.get("suggestion")
+        ctx_usage = (running.get(chat_info["id"]) or {}).get("contextUsage") or thread.get("contextUsage")
+        if ctx_usage is None and chat_info["lastSeq"] > 0:
+            ctx_usage = _historical_context_usage(pid, chat_info["id"], model=thread.get("model"), auth=auth)
+        chat_info["contextUsage"] = ctx_usage
         preview = thread.get("lastReplyPreview")
         if (
             not preview
@@ -4411,7 +4540,7 @@ def public(p, catalog_cache=None, all_projects=None):
         ):
             preview = latest_reply_preview(p, chat_info["id"])
         chat_info["lastReplyPreview"] = preview or None
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules")} | {
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
         "chats": chats,
         "models": chats[0]["models"],
         "efforts": chats[0]["efforts"],

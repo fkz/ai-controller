@@ -18,6 +18,7 @@ import worker
 lock = threading.RLock()
 limits_lock = threading.Lock()
 models_lock = threading.Lock()
+_prompt_meta = threading.local()
 pending = None
 FILES = ("antigravity-oauth-token", "antigravity-oauth-token-unified",
          "antigravity-oauth-token-unified-session")
@@ -410,8 +411,13 @@ def models(auth="google", timeout_seconds=30):
         return catalog
 
 
+def last_prompt_result():
+    return getattr(_prompt_meta, "last_result", None)
+
+
 def prompt(auth, instruction, timeout_seconds=45, *, fast=False):
     """Run a one-shot, tool-free Antigravity prompt locally on the controller."""
+    _prompt_meta.last_result = None
     token_mode, token_bytes, api_key = _load_acp_credentials(auth)
     chunks = []
     with _local_acp(auth, token_mode, token_bytes, api_key, timeout_seconds) as (proc, session):
@@ -451,6 +457,7 @@ def prompt(auth, instruction, timeout_seconds=45, *, fast=False):
                 except RuntimeError:
                     pass
                 req_id += 1
+        model_name, _ = _parse_config_values(config_options, "model")
         for opt in config_options:
             if isinstance(opt, dict) and opt.get("id") in ("thought_level", "reasoning_effort"):
                 vals = [
@@ -488,6 +495,7 @@ def prompt(auth, instruction, timeout_seconds=45, *, fast=False):
             {"sessionId": sid, "prompt": [{"type": "text", "text": instruction}]},
             on_update=collect,
         )
+        _prompt_meta.last_result = (result, model_name)
         if result.get("stopReason") != "end_turn":
             raise RuntimeError("Antigravity prompt did not complete")
     text = "".join(chunks).strip()
