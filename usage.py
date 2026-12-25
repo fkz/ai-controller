@@ -302,7 +302,7 @@ def format_reason(purpose, tool_calls=0, compacted=False):
     return " · ".join(parts)
 
 
-def _extract_usage_counts(e):
+def extract_usage_counts(e):
     counts = e.get("usage")
     quota = (e.get("_meta") or {}).get("quota") or {}
     models = quota.get("model_usage") or []
@@ -330,7 +330,10 @@ def _extract_usage_counts(e):
     return cleaned, quota_model
 
 
-def _infer_user_purpose(e):
+_extract_usage_counts = extract_usage_counts
+
+
+def infer_user_purpose(e):
     explicit = e.get("purpose")
     if isinstance(explicit, str) and explicit in PURPOSE_LABELS:
         return explicit
@@ -338,6 +341,9 @@ def _infer_user_purpose(e):
     if isinstance(raw_text, str) and raw_text.strip().lower().startswith("/compact"):
         return "compaction"
     return "user"
+
+
+_infer_user_purpose = infer_user_purpose
 
 
 def context_usage(events, model=None, auth=None):
@@ -798,6 +804,43 @@ def report(
         item = pending.pop(cid)
         apply_result(item, e)
 
+    window_usage = None
+    if chat_id is not None:
+        meta = chat_meta.get(chat_id) or {}
+        window_usage = (
+            context_override
+            if context_override is not None
+            else context_usage(
+                chat_events or [],
+                model=meta.get("model"),
+                auth=meta.get("auth"),
+            )
+        )
+    return _finalize_report(
+        prompts,
+        machines,
+        totals,
+        now=now,
+        chat_id=chat_id,
+        chat_meta=chat_meta,
+        limits=limits,
+        controller_window_usd=controller_window_usd,
+        window_usage=window_usage,
+    )
+
+
+def _finalize_report(
+    prompts,
+    machines,
+    totals,
+    *,
+    now,
+    chat_id,
+    chat_meta,
+    limits,
+    controller_window_usd,
+    window_usage,
+):
     for item in prompts:
         item.pop("_toolIds", None)
         item["reason"] = format_reason(
@@ -992,14 +1035,58 @@ def report(
             key=lambda c: (c["lastTime"] is None, -(c["lastTime"] or 0), c["chatId"]),
         )
     else:
-        meta = chat_meta.get(chat_id) or {}
-        result["windowUsage"] = (
-            context_override
-            if context_override is not None
-            else context_usage(
-                chat_events or [],
-                model=meta.get("model"),
-                auth=meta.get("auth"),
-            )
-        )
+        result["windowUsage"] = window_usage
     return result
+
+
+def report_from_records(
+    records,
+    machines,
+    *,
+    now=None,
+    chat_id=None,
+    chat_meta=None,
+    limits=None,
+    controller_window_usd=None,
+    window_usage=None,
+):
+    now = time.time() if now is None else now
+    chat_meta = chat_meta or {}
+    totals = {field: None for field in FIELDS}
+    prompts = []
+    for rec in records:
+        cid = rec["chatId"]
+        meta = chat_meta.get(cid) or {}
+        counts = rec.get("usage")
+        item = {
+            "seq": rec["seq"],
+            "chatId": cid,
+            "time": rec["time"],
+            "usage": counts,
+            "model": rec.get("model"),
+            "purpose": rec.get("purpose") or "user",
+            "toolCalls": rec.get("toolCalls", 0),
+            "compacted": bool(rec.get("compacted")),
+        }
+        if meta.get("auth"):
+            item["auth"] = meta["auth"]
+        if meta.get("name"):
+            item["chatName"] = meta["name"]
+        if rec.get("stop") is not None:
+            item["stop"] = rec["stop"]
+        if counts is not None:
+            for field, value in counts.items():
+                if field in totals and type(value) is int and value >= 0:
+                    totals[field] = (totals[field] or 0) + value
+        prompts.append(item)
+    return _finalize_report(
+        prompts,
+        machines,
+        totals,
+        now=now,
+        chat_id=chat_id,
+        chat_meta=chat_meta,
+        limits=limits,
+        controller_window_usd=controller_window_usd,
+        window_usage=window_usage,
+    )

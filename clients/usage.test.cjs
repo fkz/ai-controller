@@ -235,3 +235,91 @@ test('renderContextUsage shows compact fill bar, warning thresholds and hides wh
   })
   assert.equal($('contextUsage').className,'context-usage high')
 })
+
+test('usageViewNodes paginates large prompt lists and expands on demand',()=>{
+  let shown=0
+  const proj={id:'p1',auth:'chatgpt',chats:[{id:'main',name:'Hauptchat',auth:'chatgpt'}]}
+  const prompts=Array.from({length:75},(_,i)=>({
+    seq:i+1,chatId:'main',chatName:'Hauptchat',time:1766400000+i*10,model:'gpt-6.2-sol',auth:'chatgpt',
+    purpose:'user',toolCalls:0,compacted:false,
+    usage:{totalTokens:1000+i,inputTokens:900,outputTokens:100+i},
+    cost:{usd:0.01},weeklyBudgetPercent:0.01
+  }))
+  const data={
+    scope:'chat',chatId:'main',measured:75,vmSeconds:0,vmHours:0,
+    totals:{totalTokens:75000,inputTokens:67500,cachedReadTokens:0,cachedWriteTokens:0,outputTokens:7500,thoughtTokens:null},
+    cost:{currency:'USD',totalUsd:0.75,inputUsd:0.1,cachedReadUsd:0,cachedWriteUsd:0,outputUsd:0.65,pricedPrompts:75,fallbackPrompts:0,unpricedPrompts:0},
+    weeklyBudget:{providers:[],apiKeyUsd:0,hasSubscriptionUsage:false},
+    prompts
+  }
+  const {ctx}=loadUsageHelpers({
+    lastUsageData:data,
+    project:()=>proj,
+    show(){shown++}
+  })
+  const first=ctx.usageViewNodes(data,proj)
+  const firstRows=findAll(first,n=>n.cls==='metric usage-prompt')
+  assert.equal(firstRows.length,50)
+  const moreBtn=findAll(first,n=>n.cls==='usage-more-btn')[0]
+  assert.ok(moreBtn)
+  assert.match(moreBtn.text,/25 weitere/)
+
+  moreBtn.onclick()
+  assert.equal(shown,1)
+  const expanded=ctx.usageViewNodes(data,proj)
+  assert.equal(findAll(expanded,n=>n.cls==='metric usage-prompt').length,75)
+  assert.equal(findAll(expanded,n=>n.cls==='usage-more-btn').length,0)
+})
+
+test('refreshView caches usage responses and skips redundant polling when unchanged',async()=>{
+  const part=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)))
+  const requests=[]
+  const shown=[]
+  const proj={
+    id:'p1',auth:'chatgpt',status:'off',busy:false,
+    chats:[{id:'main',name:'Hauptchat',auth:'chatgpt',lastSeq:10,progress:null,contextUsage:null}]
+  }
+  const ctx=vm.createContext({
+    performance,
+    config:{url:'https://a',token:'t'},
+    current:'p1',
+    usage:true,files:false,secretsTab:false,scriptsTab:false,
+    usageScope:'chat',
+    fileBrowser:{scope:''},
+    chatId:()=>'main',
+    project:()=>proj,
+    actions:new Map(),
+    viewRequests:new Map(),
+    historyCache:null,
+    lastView:'',
+    loadedView:'',
+    viewFailed:false,
+    limitsLoadedAt:1000,
+    updateLoading(){},
+    render(){},
+    show(data){shown.push(data);ctx.lastView='shown'},
+    request:async path=>{requests.push(path);return {scope:'chat',prompts:[],totals:{},seqTag:requests.length}}
+  })
+  vm.runInNewContext(part('const tabName=','function resetView('),ctx)
+  vm.runInNewContext(part('const usageCache=','function refresh('),ctx)
+
+  await ctx.refreshView()
+  assert.deepEqual(requests,['/p1/usage?chatId=main'])
+  assert.equal(shown.length,1)
+
+  // Second poll with identical lastSeq and limitsLoadedAt must skip the HTTP request.
+  await ctx.refreshView()
+  assert.deepEqual(requests,['/p1/usage?chatId=main'])
+
+  // Switching away and back (lastView reset) renders cached data immediately without re-fetching.
+  ctx.lastView=''
+  await ctx.refreshView()
+  assert.deepEqual(requests,['/p1/usage?chatId=main'])
+  assert.equal(shown.length,2)
+
+  // Advancing lastSeq triggers a fresh fetch.
+  proj.chats[0].lastSeq=15
+  await ctx.refreshView()
+  assert.deepEqual(requests,['/p1/usage?chatId=main','/p1/usage?chatId=main'])
+  assert.equal(shown.length,3)
+})

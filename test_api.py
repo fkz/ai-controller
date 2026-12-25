@@ -1302,6 +1302,97 @@ class Lifecycle(unittest.TestCase):
         c3_rep = self.call(f"/{pid}/usage?chatId={c3['id']}")
         self.assertIsNone(c3_rep["windowUsage"])
 
+    def test_usage_index_incremental_parity_and_rebuild(self):
+        now = api.time.time()
+        p = self.call("", {"name": "idx-demo", "auth": "chatgpt"}, 201)
+        pid = p["id"]
+        c2 = self.call(f"/{pid}/chats", {"name": "Forked", "auth": "google"}, 201)
+        proj = api.projects()[pid]
+
+        # Step 1: Start VM + open user turn with streaming chunks and one tool call, then sync mid-turn.
+        api.event(proj, {"vmEvent": "start", "vm": "vm-1", "at": now - 120}, "main")
+        api.event(proj, {"role": "user", "text": "step 1", "model": "gpt-6.2-sol"}, "main")
+        api.event(proj, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}}, "main")
+        api.event(proj, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "bash"}, "main")
+        api.event(proj, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "_meta": {"terminal_output_delta": {"data": "out" * 100}}}, "main")
+        mid = api.project_usage(proj, chat_id="main", now=now)
+        self.assertEqual(len(mid["prompts"]), 1)
+        self.assertEqual(mid["prompts"][0]["toolCalls"], 1)
+        self.assertIsNone(mid["prompts"][0]["usage"])
+
+        # Step 2: Interleaved completed usageCall while turn is still open, duplicate toolCallId,
+        # new toolCallId, compaction, usage_update, and stopReason; then sync incrementally.
+        api.event(
+            proj,
+            {
+                "usageCall": True,
+                "purpose": "title",
+                "model": "gpt-6.2-sol",
+                "stopReason": "end_turn",
+                "usage": {"totalTokens": 300, "inputTokens": 250, "outputTokens": 50},
+            },
+            "main",
+        )
+        api.event(proj, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}, "main")
+        api.event(proj, {"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "edit"}, "main")
+        api.event(proj, {"sessionUpdate": "compaction_update", "status": "completed"}, "main")
+        api.event(proj, {"sessionUpdate": "usage_update", "used": 80_000, "size": 1_050_000}, "main")
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {
+                    "totalTokens": 120_000,
+                    "inputTokens": 20_000,
+                    "cachedReadTokens": 90_000,
+                    "outputTokens": 10_000,
+                },
+            },
+            "main",
+        )
+        api.event(proj, {"vmEvent": "end", "vm": "vm-1"}, "main")
+
+        # Forked events in c2: context_usage must still track them, while usage prompts skip them.
+        api.event(proj, {"role": "user", "text": "copied", "model": "gemini-4-neon", "forked": True}, c2["id"])
+        api.event(proj, {"sessionUpdate": "usage_update", "used": 45_000, "size": 1_000_000, "forked": True}, c2["id"])
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {"totalTokens": 45_000, "inputTokens": 40_000, "outputTokens": 5_000},
+                "forked": True,
+            },
+            c2["id"],
+        )
+        api.event(proj, {"role": "user", "text": "new", "model": "gemini-4-neon"}, c2["id"])
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {"totalTokens": 60_000, "inputTokens": 50_000, "outputTokens": 10_000},
+            },
+            c2["id"],
+        )
+
+        # Verify exact parity with raw usage.report(history(proj), ...) across all scopes.
+        raw_events = api.history(proj)
+        chat_meta = api._project_chat_meta(proj)
+        for scope_cid in (None, "main", c2["id"]):
+            indexed_rep = api.project_usage(proj, chat_id=scope_cid, now=now)
+            raw_rep = usage.report(raw_events, now=now, chat_id=scope_cid, chat_meta=chat_meta)
+            self.assertEqual(indexed_rep, raw_rep)
+
+        # Verify index rebuild when usage_meta version is bumped.
+        with api.db_lock, api.db:
+            api.db.execute("UPDATE usage_meta SET value='0' WHERE key='version'")
+        rebuilt_rep = api.project_usage(proj, chat_id=None, now=now)
+        raw_proj_rep = usage.report(raw_events, now=now, chat_id=None, chat_meta=chat_meta)
+        self.assertEqual(rebuilt_rep, raw_proj_rep)
+        self.assertEqual(
+            api._historical_context_usage(pid, c2["id"], model="gemini-4-neon", auth="google")["used"],
+            60_000,
+        )
+
     def test_vm_hours(self):
         events = [
             {"time": 0, "event": {"vmEvent": "start", "vm": 1, "at": 0}},

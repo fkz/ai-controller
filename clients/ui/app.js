@@ -1811,10 +1811,14 @@ function show(data,p) {
   }
   const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
   const filesChatsSnap=files?(p?.chats||[]).map(c=>[c.id,c.name,!!c.archived]):null
-  const signature=isHistory
+  const usageMeta=usage
+    ?JSON.stringify([key,usageScope,typeof usagePromptLimit==='number'?usagePromptLimit:50,limitsSnap,p?.chats?.find(c=>c.id===chatId())?.name||'',p?.chats?.find(c=>c.id===chatId())?.contextUsage||null])
+    :null
+  if(usage&&lastView&&show._usageRef===data&&show._usageMeta===usageMeta)return
+  const signature=isHistory||usage
     ?null
     :JSON.stringify([key,files,usage,usage?usageScope:null,secretsTab,scriptsTab,data,task?.requestId,limitsSnap,filesChatsSnap,files?filesScope():null])
-  if(!isHistory&&signature===lastView)return
+  if(!isHistory&&!usage&&signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
   if(isHistory){
@@ -1822,9 +1826,18 @@ function show(data,p) {
     show._key=key
     show._task=task?.requestId||''
     show._forkDisabled=forkDisabled
+    show._usageRef=null
+    show._usageMeta=''
     lastView=key+':'+data.length
+  }else if(usage){
+    show._ref=null
+    show._usageRef=data
+    show._usageMeta=usageMeta
+    lastView=key+':'+(data?.prompts?.length||0)
   }else{
     show._ref=null
+    show._usageRef=null
+    show._usageMeta=''
     lastView=signature
   }
   if(usage)lastUsageData=data
@@ -1896,7 +1909,7 @@ function resetView(){
 }
 function updateLoading(){
   const key=viewKey(), task=viewRequests.get(key)
-  const loading=!!key&&loadedView!==key&&!viewFailed&&!(tabName()==='history'&&lastView)
+  const loading=!!key&&loadedView!==key&&!viewFailed&&!((tabName()==='history'||tabName()==='usage')&&lastView)
   $('loading').hidden=!loading
   $('feed').setAttribute('aria-busy',String(loading))
   if(loading){
@@ -2011,11 +2024,58 @@ async function refreshAccount(){
   }catch{if(config===origin&&accountRequest===task&&account.state==='checking'){account={state:'error'};render()}}
   finally{if(accountRequest===task)accountRequest=null}
 }
+const usageCache=new Map()
+let usageCacheOrigin=null
+function usageFingerprint(p){
+  if(!p)return ''
+  if(usageScope==='chat'){
+    const cid=chatId()
+    const c=p.chats?.find(ch=>ch.id===cid)
+    return JSON.stringify([
+      p.id,'chat',cid,c?.lastSeq??-1,c?.name||'',c?.auth||p.auth||'',
+      c?.contextUsage?.used??-1,c?.contextUsage?.size??-1,Boolean(c?.progress),limitsLoadedAt
+    ])
+  }
+  return JSON.stringify([
+    p.id,'project',p.status||'',limitsLoadedAt,
+    (p.chats||[]).map(c=>[c.id,c.lastSeq??-1,c.name||'',c.auth||'',Boolean(c.progress)])
+  ])
+}
+function isUsageViewBusy(p){
+  if(!p)return false
+  if(usageScope==='chat'){
+    const cid=chatId()
+    return Boolean(p.chats?.find(ch=>ch.id===cid)?.progress||actions.has(p.id+'/'+cid))
+  }
+  return Boolean(p.busy||(p.chats||[]).some(c=>c.progress))
+}
 async function refreshView(){
   const p=project(), key=viewKey()
   if(!config||!p||viewRequests.has(key))return
   const origin=config, task={started:performance.now()}
   const requests=viewRequests
+  if(tabName()==='usage'){
+    if(usageCacheOrigin!==origin){
+      usageCache.clear()
+      usageCacheOrigin=origin
+    }
+    const cached=usageCache.get(key)
+    const fp=usageFingerprint(p)
+    const busy=isUsageViewBusy(p)
+    const age=cached?Date.now()-cached.fetchedAt:Infinity
+    const vmTick=usageScope==='project'&&p.status==='running'&&age>=30000
+    if(cached){
+      if(!lastView)show(cached.data,p)
+      const sameState=cached.fp===fp&&!vmTick
+      const busyThrottled=busy&&cached.busy&&cached.limitsLoadedAt===limitsLoadedAt&&age<5000
+      if(sameState||busyThrottled){
+        loadedView=key
+        viewFailed=false
+        updateLoading()
+        return
+      }
+    }
+  }
   requests.set(key,task)
   updateLoading()
   try{
@@ -2054,7 +2114,17 @@ async function refreshView(){
     }
     const data=await request('/'+key)
     if(config===origin&&viewRequests===requests&&viewKey()===key){
-      show(data,project()||p)
+      const latestProj=project()||p
+      if(tabName()==='usage'){
+        usageCache.set(key,{
+          data,
+          fp:usageFingerprint(latestProj),
+          fetchedAt:Date.now(),
+          limitsLoadedAt,
+          busy:isUsageViewBusy(latestProj)
+        })
+      }
+      show(data,latestProj)
       loadedView=key
       viewFailed=false
     }
@@ -2194,14 +2264,18 @@ async function loadLimits(force=false){
     return
   }
   const origin=config, task={}
+  const prevSig=limitsData?JSON.stringify([limitsData.chatgpt,limitsData.antigravity]):''
   limitsRequest=task
   limitsLoading=true
   limitsError=''
   renderLimitsDialog()
   if(usage&&current&&lastUsageData)show(lastUsageData,project())
+  let changed=false
   try{
     const data=await request('/limits'+(force?'?refresh=1':''))
     if(config!==origin||limitsRequest!==task)return
+    const nextSig=JSON.stringify([data?.chatgpt,data?.antigravity])
+    changed=!prevSig||prevSig!==nextSig
     limitsData=data
     limitsLoadedAt=Date.now()
     limitsError=''
@@ -2214,7 +2288,7 @@ async function loadLimits(force=false){
       limitsLoading=false
       renderLimitsDialog()
       if(usage&&current&&lastUsageData)show(lastUsageData,project())
-      if(usage&&current&&!limitsError&&typeof refreshView==='function')refreshView()
+      if(usage&&current&&!limitsError&&changed&&typeof refreshView==='function')refreshView()
     }
   }
 }
@@ -2301,9 +2375,17 @@ function renderContextUsage(chat){
     ? 'Kontextfenster'+approxNote+': '+exactUsed+' / '+exactSize+' Token ('+pct.toLocaleString('de-DE',{maximumFractionDigits:1})+' %) – Klicken für Verbrauch'
     : 'Kontextfenster'+approxNote+': '+exactUsed+' Token – Klicken für Verbrauch'
 }
+const USAGE_PROMPTS_PAGE=50
+let usagePromptLimit=USAGE_PROMPTS_PAGE, usagePromptKey=''
+const deIntFormatter=typeof Intl!=='undefined'?new Intl.NumberFormat('de-DE'):null
+const deDateTimeFormatter=typeof Intl!=='undefined'
+  ?new Intl.DateTimeFormat('de-DE',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+  :null
+const fmtDeInt=n=>deIntFormatter?deIntFormatter.format(n):n.toLocaleString('de-DE')
+const fmtDeDateTime=ts=>deDateTimeFormatter?deDateTimeFormatter.format(new Date(ts*1000)):new Date(ts*1000).toLocaleString('de-DE')
 function formatPromptTokenBreakdown(u){
   if(!u||typeof u!=='object')return []
-  const fmt=n=>n.toLocaleString('de-DE')
+  const fmt=fmtDeInt
   const parts=[]
   if(Number.isFinite(u.cachedReadTokens))parts.push('Cache gelesen: '+fmt(u.cachedReadTokens))
   if(Number.isFinite(u.inputTokens))parts.push('Eingabe: '+fmt(u.inputTokens))
@@ -2380,12 +2462,17 @@ function openChatUsage(cid){
 function usageViewNodes(data,p){
   const nodes=[]
   nodes.push(...limitsNodes(()=>loadLimits(true),true))
-  const fmt=n=>n==null?'–':n.toLocaleString('de-DE')
+  const fmt=n=>n==null?'–':fmtDeInt(n)
   const activeCid=chatId()
   const activeChat=p?.chats?.find(c=>c.id===activeCid)
   const activeChatName=activeChat?.name||(activeCid==='main'?'Hauptchat':activeCid)
   const activeAuth=activeChat?.auth||p?.auth
   const isChatScope=(data.scope||usageScope)==='chat'
+  const scopeKey=(p?.id||current||'')+'/'+(isChatScope?activeCid:'*')
+  if(usagePromptKey!==scopeKey){
+    usagePromptKey=scopeKey
+    usagePromptLimit=USAGE_PROMPTS_PAGE
+  }
 
   const switcher=el('div','','mode-switch usage-scope')
   switcher.setAttribute?.('role','group')
@@ -2599,14 +2686,17 @@ function usageViewNodes(data,p){
 
   nodes.push(el('small','EINZELNE AUFTRÄGE'))
   const multiChat=!isChatScope&&Array.isArray(data.chats)&&data.chats.length>1
-  if(!data.prompts.length){
+  const allPrompts=Array.isArray(data.prompts)?data.prompts:[]
+  if(!allPrompts.length){
     nodes.push(el('p',isChatScope?'Noch keine Aufträge in diesem Chat.':'Noch keine Aufträge in diesem Projekt.','quota-note'))
   }
-  for(const entry of [...data.prompts].reverse()){
+  const visibleCount=Math.min(allPrompts.length,usagePromptLimit)
+  for(let idx=allPrompts.length-1;idx>=allPrompts.length-visibleCount;idx--){
+    const entry=allPrompts[idx]
     const item=el('div','','metric usage-prompt')
     const top=el('div','','file usage-prompt-top')
     const left=el('div','','usage-prompt-left')
-    const labelParts=[new Date(entry.time*1000).toLocaleString('de-DE'),entry.model||'Standardmodell']
+    const labelParts=[fmtDeDateTime(entry.time),entry.model||'Standardmodell']
     if(multiChat)labelParts.push(entry.chatName||(entry.chatId==='main'?'Hauptchat':entry.chatId))
     left.append(el('span',labelParts.join(' · '),'usage-prompt-meta'))
     const reasonCls='usage-reason'+(isMetaPurpose(entry.purpose)?' meta':entry.toolCalls>0?' tools':'')
@@ -2626,6 +2716,18 @@ function usageViewNodes(data,p){
       item.append(bd)
     }
     nodes.push(item)
+  }
+  if(allPrompts.length>visibleCount){
+    const remaining=allPrompts.length-visibleCount
+    const moreBtn=el('button','Weitere Aufträge anzeigen ('+fmt(remaining)+' weitere)','usage-more-btn')
+    moreBtn.type='button'
+    moreBtn.onclick=()=>{
+      usagePromptLimit+=100
+      if(typeof show==='function'&&typeof lastUsageData!=='undefined'&&lastUsageData){
+        show(lastUsageData,typeof project==='function'?project():p)
+      }
+    }
+    nodes.push(moreBtn)
   }
   return nodes
 }

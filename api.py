@@ -60,15 +60,17 @@ LIMITS_TTL = 60
 limits_lock = threading.Lock()
 limits_cache = None
 last_known_limits = None
+weekly_spend_cache = None
 MODEL_OPTIONS_TTL = 300
 models_lock = threading.Lock()
 antigravity_models_cache = {}
 
 
 def invalidate_limits(clear_persisted=True):
-    global limits_cache, last_known_limits
+    global limits_cache, last_known_limits, weekly_spend_cache
     limits_cache = None
     last_known_limits = None
+    weekly_spend_cache = None
     if clear_persisted and db is not None:
         with contextlib.suppress(sqlite3.Error):
             with db_lock, db:
@@ -231,80 +233,517 @@ def _project_chat_meta(p):
     return meta
 
 
+USAGE_INDEX_VERSION = "1"
+USAGE_IGNORED_UPDATES = (
+    "agent_message_chunk",
+    "agent_thought_chunk",
+    "available_commands_update",
+    "config_option_update",
+    "current_mode_update",
+    "plan",
+)
+
+
+def _context_usage_from_row(row, model=None, auth=None):
+    if not row:
+        return None
+    (
+        last_model,
+        latest_update_used,
+        latest_update_size,
+        latest_update_seq,
+        latest_single_turn_tokens,
+        latest_single_turn_seq,
+    ) = row
+    eff_model = last_model or model
+    if latest_update_used is not None and latest_update_seq >= latest_single_turn_seq:
+        return usage.build_context_usage(
+            latest_update_used,
+            size=latest_update_size,
+            model=eff_model,
+            auth=auth,
+            estimated=False,
+        )
+    if latest_single_turn_tokens is not None:
+        return usage.build_context_usage(
+            latest_single_turn_tokens,
+            size=None,
+            model=eff_model,
+            auth=auth,
+            estimated=True,
+        )
+    return None
+
+
+def sync_usage_index():
+    """Incrementally materialize prompt, VM, and context usage from events. Caller holds db_lock."""
+    meta_rows = dict(db.execute("SELECT key, value FROM usage_meta").fetchall())
+    ver = meta_rows.get("version")
+    last_seq_raw = meta_rows.get("last_seq")
+    last_seq = int(last_seq_raw) if last_seq_raw and str(last_seq_raw).isdigit() else 0
+    max_seq = db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0] or 0
+    if ver != USAGE_INDEX_VERSION or max_seq < last_seq:
+        with db:
+            db.execute("DELETE FROM usage_prompts")
+            db.execute("DELETE FROM usage_vms")
+            db.execute("DELETE FROM usage_context")
+            db.execute("DELETE FROM usage_meta")
+        last_seq = 0
+        ver = None
+    if max_seq == last_seq and ver == USAGE_INDEX_VERSION:
+        return max_seq
+
+    open_prompts = {}
+    for seq, proj, cid, model, tool_calls, compacted, tool_ids_json in db.execute(
+        "SELECT seq, project, chat, model, tool_calls, compacted, tool_ids_json "
+        "FROM usage_prompts WHERE open=1"
+    ):
+        try:
+            tool_ids = set(json.loads(tool_ids_json)) if tool_ids_json else set()
+        except ValueError:
+            tool_ids = set()
+        open_prompts[(proj, cid)] = dict(
+            seq=seq,
+            model=model,
+            tool_calls=tool_calls,
+            compacted=compacted,
+            tool_ids=tool_ids,
+            dirty=False,
+        )
+
+    ctx_states = {}
+    dirty_ctx = set()
+
+    def get_ctx(key):
+        state = ctx_states.get(key)
+        if state is not None:
+            return state
+        row = db.execute(
+            "SELECT last_model, latest_update_used, latest_update_size, latest_update_seq, "
+            "latest_single_turn_tokens, latest_single_turn_seq, in_turn, turn_has_tools, turn_had_update "
+            "FROM usage_context WHERE project=? AND chat=?",
+            key,
+        ).fetchone()
+        if row:
+            state = dict(
+                last_model=row[0],
+                latest_update_used=row[1],
+                latest_update_size=row[2],
+                latest_update_seq=row[3],
+                latest_single_turn_tokens=row[4],
+                latest_single_turn_seq=row[5],
+                in_turn=row[6],
+                turn_has_tools=row[7],
+                turn_had_update=row[8],
+            )
+        else:
+            state = dict(
+                last_model=None,
+                latest_update_used=None,
+                latest_update_size=None,
+                latest_update_seq=-1,
+                latest_single_turn_tokens=None,
+                latest_single_turn_seq=-1,
+                in_turn=0,
+                turn_has_tools=0,
+                turn_had_update=0,
+            )
+        ctx_states[key] = state
+        return state
+
+    def close_open_prompt(key):
+        prev = open_prompts.pop(key, None)
+        if prev is not None:
+            db.execute(
+                "UPDATE usage_prompts SET model=?, tool_calls=?, compacted=?, open=0, tool_ids_json=NULL WHERE seq=?",
+                (prev["model"], prev["tool_calls"], prev["compacted"], prev["seq"]),
+            )
+
+    placeholders = ",".join("?" for _ in USAGE_IGNORED_UPDATES)
+    raw_rows = db.execute(
+        f"""
+        SELECT
+            seq,
+            project,
+            COALESCE(chat, 'main'),
+            ts,
+            CASE
+                WHEN json_extract(body, '$.sessionUpdate') IN ('tool_call', 'tool_call_update')
+                     AND json_extract(body, '$.role') IS NULL
+                     AND json_extract(body, '$.usageCall') IS NULL
+                     AND json_extract(body, '$.stopReason') IS NULL
+                     AND json_extract(body, '$.vmEvent') IS NULL
+                     AND json_extract(body, '$.compaction') IS NULL
+                THEN NULL
+                ELSE body
+            END,
+            json_extract(body, '$.sessionUpdate'),
+            json_extract(body, '$.toolCallId'),
+            json_extract(body, '$.forked')
+        FROM events
+        WHERE seq > ?
+          AND COALESCE(json_extract(body, '$.sessionUpdate'), '') NOT IN ({placeholders})
+        ORDER BY seq
+        """,
+        (last_seq, *USAGE_IGNORED_UPDATES),
+    ).fetchall()
+
+    with db:
+        for seq, proj, cid, ts, body, su, tid, forked in raw_rows:
+            key = (proj, cid)
+            if body is None:
+                # Fast path for pure tool_call / tool_call_update events (skips megabytes of JSON parsing).
+                cs = get_ctx(key)
+                if cs["in_turn"] and not cs["turn_has_tools"]:
+                    cs["turn_has_tools"] = 1
+                    dirty_ctx.add(key)
+                if not forked and key in open_prompts:
+                    op = open_prompts[key]
+                    tool_id = tid if tid else f"anon-{seq}"
+                    if tool_id not in op["tool_ids"]:
+                        op["tool_ids"].add(tool_id)
+                        op["tool_calls"] = len(op["tool_ids"])
+                        op["dirty"] = True
+                continue
+
+            try:
+                e = json.loads(body)
+            except ValueError:
+                continue
+            if not isinstance(e, dict):
+                continue
+
+            # 1) Context window tracking (includes forked events, skips vmEvent and usageCall).
+            if not e.get("vmEvent") and not e.get("usageCall"):
+                if e.get("role") == "user":
+                    cs = get_ctx(key)
+                    if isinstance(e.get("model"), str) and e["model"]:
+                        cs["last_model"] = e["model"]
+                    cs["in_turn"] = 1 if usage.infer_user_purpose(e) != "compaction" else 0
+                    cs["turn_has_tools"] = 0
+                    cs["turn_had_update"] = 0
+                    dirty_ctx.add(key)
+                else:
+                    update_kind = e.get("sessionUpdate")
+                    if update_kind == "usage_update":
+                        used = e.get("used")
+                        size = e.get("size")
+                        if type(used) is int and used >= 0:
+                            cs = get_ctx(key)
+                            cs["latest_update_used"] = used
+                            cs["latest_update_size"] = size if (type(size) is int and size > 0) else None
+                            cs["latest_update_seq"] = seq
+                            if cs["in_turn"]:
+                                cs["turn_had_update"] = 1
+                            dirty_ctx.add(key)
+                    elif update_kind in ("tool_call", "tool_call_update"):
+                        cs = get_ctx(key)
+                        if cs["in_turn"] and not cs["turn_has_tools"]:
+                            cs["turn_has_tools"] = 1
+                            dirty_ctx.add(key)
+                    elif "stopReason" in e:
+                        cs = get_ctx(key)
+                        if cs["in_turn"]:
+                            counts, qmodel = usage.extract_usage_counts(e)
+                            if isinstance(qmodel, str) and qmodel:
+                                cs["last_model"] = qmodel
+                            if not cs["turn_had_update"] and not cs["turn_has_tools"] and counts is not None:
+                                cs["latest_single_turn_tokens"] = counts["totalTokens"]
+                                cs["latest_single_turn_seq"] = seq
+                            cs["in_turn"] = 0
+                            cs["turn_has_tools"] = 0
+                            cs["turn_had_update"] = 0
+                            dirty_ctx.add(key)
+
+            # 2) Usage prompts & VM lifecycle (skips forked events).
+            if e.get("forked"):
+                continue
+            vm_ev = e.get("vmEvent")
+            if vm_ev == "start":
+                db.execute(
+                    "INSERT OR IGNORE INTO usage_vms(project, vm, start_at, end_at) VALUES(?,?,?,NULL)",
+                    (proj, e["vm"], e["at"]),
+                )
+            elif vm_ev == "end":
+                db.execute(
+                    "UPDATE usage_vms SET end_at=? WHERE project=? AND vm=?",
+                    (ts, proj, e["vm"]),
+                )
+
+            if e.get("usageCall"):
+                purpose = e.get("purpose") if e.get("purpose") in usage.PURPOSE_LABELS else "user"
+                model = e.get("model")
+                compacted = 1 if purpose == "compaction" else 0
+                if "stopReason" in e:
+                    counts, qmodel = usage.extract_usage_counts(e)
+                    if qmodel:
+                        model = qmodel
+                    usage_json = json.dumps(counts) if counts is not None else None
+                    db.execute(
+                        "INSERT INTO usage_prompts("
+                        "seq, project, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json, open, tool_ids_json"
+                        ") VALUES(?,?,?,?,?,?,0,?,?,?,0,NULL)",
+                        (seq, proj, cid, ts, model, purpose, compacted, e["stopReason"], usage_json),
+                    )
+                else:
+                    close_open_prompt(key)
+                    db.execute(
+                        "INSERT INTO usage_prompts("
+                        "seq, project, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json, open, tool_ids_json"
+                        ") VALUES(?,?,?,?,?,?,0,?,NULL,NULL,1,'[]')",
+                        (seq, proj, cid, ts, model, purpose, compacted),
+                    )
+                    open_prompts[key] = dict(
+                        seq=seq, model=model, tool_calls=0, compacted=compacted, tool_ids=set(), dirty=False
+                    )
+                continue
+
+            if e.get("role") == "user":
+                purpose = usage.infer_user_purpose(e)
+                model = e.get("model")
+                compacted = 1 if purpose == "compaction" else 0
+                close_open_prompt(key)
+                db.execute(
+                    "INSERT INTO usage_prompts("
+                    "seq, project, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json, open, tool_ids_json"
+                    ") VALUES(?,?,?,?,?,?,0,?,NULL,NULL,1,'[]')",
+                    (seq, proj, cid, ts, model, purpose, compacted),
+                )
+                open_prompts[key] = dict(
+                    seq=seq, model=model, tool_calls=0, compacted=compacted, tool_ids=set(), dirty=False
+                )
+                continue
+
+            if key in open_prompts:
+                op = open_prompts[key]
+                update_kind = e.get("sessionUpdate")
+                if update_kind in ("tool_call", "tool_call_update"):
+                    tool_id = e.get("toolCallId") or f"anon-{seq}"
+                    if tool_id not in op["tool_ids"]:
+                        op["tool_ids"].add(tool_id)
+                        op["tool_calls"] = len(op["tool_ids"])
+                        op["dirty"] = True
+                elif update_kind in ("compaction_update", "compaction_summary_chunk") or e.get("compaction"):
+                    if not op["compacted"]:
+                        op["compacted"] = 1
+                        op["dirty"] = True
+                if "stopReason" in e:
+                    open_prompts.pop(key)
+                    counts, qmodel = usage.extract_usage_counts(e)
+                    if qmodel:
+                        op["model"] = qmodel
+                    usage_json = json.dumps(counts) if counts is not None else None
+                    db.execute(
+                        "UPDATE usage_prompts SET model=?, tool_calls=?, compacted=?, stop_reason=?, usage_json=?, open=0, tool_ids_json=NULL WHERE seq=?",
+                        (op["model"], op["tool_calls"], op["compacted"], e["stopReason"], usage_json, op["seq"]),
+                    )
+
+        for op in open_prompts.values():
+            if op["dirty"]:
+                db.execute(
+                    "UPDATE usage_prompts SET model=?, tool_calls=?, compacted=?, tool_ids_json=? WHERE seq=?",
+                    (op["model"], op["tool_calls"], op["compacted"], json.dumps(list(op["tool_ids"])), op["seq"]),
+                )
+        for key in dirty_ctx:
+            cs = ctx_states[key]
+            db.execute(
+                "INSERT OR REPLACE INTO usage_context("
+                "project, chat, last_model, latest_update_used, latest_update_size, latest_update_seq, "
+                "latest_single_turn_tokens, latest_single_turn_seq, in_turn, turn_has_tools, turn_had_update"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    key[0],
+                    key[1],
+                    cs["last_model"],
+                    cs["latest_update_used"],
+                    cs["latest_update_size"],
+                    cs["latest_update_seq"],
+                    cs["latest_single_turn_tokens"],
+                    cs["latest_single_turn_seq"],
+                    cs["in_turn"],
+                    cs["turn_has_tools"],
+                    cs["turn_had_update"],
+                ),
+            )
+        db.execute(
+            "INSERT OR REPLACE INTO usage_meta(key, value) VALUES('version', ?)",
+            (USAGE_INDEX_VERSION,),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO usage_meta(key, value) VALUES('last_seq', ?)",
+            (str(max_seq),),
+        )
+    return max_seq
+
+
+def _compute_weekly_spend_from_rows(rows, windows, all_projs):
+    chat_auth_cache = {}
+    totals = {k: 0.0 for k in windows}
+    for pid, cid, ts, model, usage_json in rows:
+        proj = all_projs.get(pid)
+        if not proj:
+            continue
+        key = (pid, cid)
+        auth = chat_auth_cache.get(key)
+        if auth is None:
+            auth = chat_auth(proj, cid)
+            chat_auth_cache[key] = auth
+        if auth not in windows or ts < windows[auth]:
+            continue
+        try:
+            counts = json.loads(usage_json)
+        except ValueError:
+            continue
+        cost = usage.prompt_cost(counts, model=model, auth=auth)
+        if cost is not None:
+            totals[auth] += cost["usd"]
+    return {k: round(v, 6) for k, v in totals.items()}
+
+
+def _weekly_spend_auth_sig(all_projs):
+    return tuple(
+        (
+            pid,
+            proj.get("auth"),
+            tuple(
+                (cid, thread.get("auth"))
+                for cid, thread in sorted((proj.get("chats") or {}).items())
+                if isinstance(thread, dict)
+            ),
+        )
+        for pid, proj in sorted(all_projs.items())
+    )
+
+
+def _weekly_spend_cached(windows, all_projs, last_seq):
+    global weekly_spend_cache
+    cache_key = (last_seq, tuple(sorted(windows.items())), _weekly_spend_auth_sig(all_projs))
+    cached = weekly_spend_cache
+    if cached and cached[0] == cache_key:
+        return dict(cached[1])
+    with db_lock:
+        rows = db.execute(
+            "SELECT project, chat, ts, model, usage_json FROM usage_prompts "
+            "WHERE ts >= ? AND usage_json IS NOT NULL",
+            (min(windows.values()),),
+        ).fetchall()
+    totals = _compute_weekly_spend_from_rows(rows, windows, all_projs)
+    weekly_spend_cache = (cache_key, totals)
+    return dict(totals)
+
+
 def _controller_weekly_spend(limits, now):
     windows = usage.active_weekly_windows(limits, now=now)
     if not windows:
         return {}
-    min_start = min(windows.values()) - 3600
     all_projs = projects()
     with db_lock:
-        rows = db.execute(
-            "SELECT project, seq, ts, body, chat FROM events WHERE ts >= ? ORDER BY seq",
-            (min_start,),
-        ).fetchall()
-    by_proj = {}
-    for pid, seq, ts, body, cid in rows:
-        try:
-            ev = json.loads(body)
-        except ValueError:
-            continue
-        by_proj.setdefault(pid, []).append(
-            dict(seq=seq, time=ts, event=ev, chatId=cid or "main")
-        )
-    totals = {k: 0.0 for k in windows}
-    for pid, proj_events in by_proj.items():
-        proj = all_projs.get(pid)
-        if not proj:
-            continue
-        rep = usage.report(proj_events, now=now, chat_meta=_project_chat_meta(proj))
-        for prompt in rep["prompts"]:
-            cost = prompt.get("cost")
-            auth = prompt.get("auth")
-            if not cost or auth not in windows:
-                continue
-            if prompt["time"] >= windows[auth]:
-                totals[auth] += cost["usd"]
-    return {k: round(v, 6) for k, v in totals.items()}
+        last_seq = sync_usage_index()
+    return _weekly_spend_cached(windows, all_projs, last_seq)
 
 
 def _historical_context_usage(pid, cid, model=None, auth=None):
     with db_lock:
-        rows = db.execute(
-            "SELECT seq, ts, body FROM events WHERE project=? AND chat=? ORDER BY seq",
+        sync_usage_index()
+        row = db.execute(
+            "SELECT last_model, latest_update_used, latest_update_size, latest_update_seq, "
+            "latest_single_turn_tokens, latest_single_turn_seq "
+            "FROM usage_context WHERE project=? AND chat=?",
             (pid, cid),
-        ).fetchall()
-    parsed = []
-    for seq, ts, body in rows:
-        try:
-            ev = json.loads(body)
-        except ValueError:
-            continue
-        parsed.append(dict(seq=seq, time=ts, event=ev, chatId=cid))
-    return usage.context_usage(parsed, model=model, auth=auth)
+        ).fetchone()
+    return _context_usage_from_row(row, model=model, auth=auth)
 
 
 def project_usage(p, chat_id=None, now=None):
     now = time.time() if now is None else now
+    pid = p["id"]
     limits_snap = last_known_limits
-    ctrl_spend = _controller_weekly_spend(limits_snap, now) if limits_snap else {}
+    windows = usage.active_weekly_windows(limits_snap, now=now) if limits_snap else {}
+    all_projs = projects() if windows else None
     context_override = None
     if chat_id is not None:
         with admission:
-            live = active.get((p["id"], chat_id), {}).get("contextUsage")
+            live = active.get((pid, chat_id), {}).get("contextUsage")
         if live is not None:
             context_override = live
         else:
             thread = p if chat_id == "main" else (p.get("chats") or {}).get(chat_id)
             if isinstance(thread, dict) and isinstance(thread.get("contextUsage"), dict):
                 context_override = thread["contextUsage"]
-    return usage.report(
-        history(p),
+
+    with db_lock:
+        last_seq = sync_usage_index()
+        if chat_id is None:
+            prompt_rows = db.execute(
+                "SELECT seq, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json "
+                "FROM usage_prompts WHERE project=? ORDER BY seq",
+                (pid,),
+            ).fetchall()
+        else:
+            prompt_rows = db.execute(
+                "SELECT seq, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json "
+                "FROM usage_prompts WHERE project=? AND chat=? ORDER BY seq",
+                (pid, chat_id),
+            ).fetchall()
+        vm_rows = db.execute(
+            "SELECT vm, start_at, end_at FROM usage_vms WHERE project=?",
+            (pid,),
+        ).fetchall()
+        ctx_row = None
+        if chat_id is not None and context_override is None:
+            ctx_row = db.execute(
+                "SELECT last_model, latest_update_used, latest_update_size, latest_update_seq, "
+                "latest_single_turn_tokens, latest_single_turn_seq "
+                "FROM usage_context WHERE project=? AND chat=?",
+                (pid, chat_id),
+            ).fetchone()
+
+    ctrl_spend = (
+        _weekly_spend_cached(windows, all_projs, last_seq)
+        if windows
+        else {}
+    )
+    chat_meta = _project_chat_meta(p)
+    records = []
+    for seq, cid, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json in prompt_rows:
+        counts = None
+        if usage_json is not None:
+            try:
+                counts = json.loads(usage_json)
+            except ValueError:
+                counts = None
+        records.append(
+            dict(
+                seq=seq,
+                chatId=cid,
+                time=ts,
+                model=model,
+                purpose=purpose,
+                toolCalls=tool_calls,
+                compacted=bool(compacted),
+                stop=stop_reason,
+                usage=counts,
+            )
+        )
+    machines = {vm: {"start": start_at, "end": end_at} for vm, start_at, end_at in vm_rows}
+    window_usage = None
+    if chat_id is not None:
+        if context_override is not None:
+            window_usage = context_override
+        else:
+            meta = chat_meta.get(chat_id) or {}
+            window_usage = _context_usage_from_row(
+                ctx_row, model=meta.get("model"), auth=meta.get("auth")
+            )
+    return usage.report_from_records(
+        records,
+        machines,
         now=now,
         chat_id=chat_id,
-        chat_meta=_project_chat_meta(p),
+        chat_meta=chat_meta,
         limits=limits_snap,
         controller_window_usd=ctrl_spend,
-        context_override=context_override,
+        window_usage=window_usage,
     )
 
 
@@ -595,6 +1034,45 @@ def init():
             last_run_id INTEGER
         );
         CREATE TABLE IF NOT EXISTS controller_meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS usage_prompts(
+            seq INTEGER PRIMARY KEY,
+            project TEXT NOT NULL,
+            chat TEXT NOT NULL,
+            ts REAL NOT NULL,
+            model TEXT,
+            purpose TEXT NOT NULL,
+            tool_calls INTEGER NOT NULL DEFAULT 0,
+            compacted INTEGER NOT NULL DEFAULT 0,
+            stop_reason TEXT,
+            usage_json TEXT,
+            open INTEGER NOT NULL DEFAULT 0,
+            tool_ids_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS usage_prompts_project_chat ON usage_prompts(project, chat, seq);
+        CREATE INDEX IF NOT EXISTS usage_prompts_ts ON usage_prompts(ts);
+        CREATE INDEX IF NOT EXISTS usage_prompts_open ON usage_prompts(open) WHERE open = 1;
+        CREATE TABLE IF NOT EXISTS usage_vms(
+            project TEXT NOT NULL,
+            vm TEXT NOT NULL,
+            start_at REAL NOT NULL,
+            end_at REAL,
+            PRIMARY KEY(project, vm)
+        );
+        CREATE TABLE IF NOT EXISTS usage_context(
+            project TEXT NOT NULL,
+            chat TEXT NOT NULL,
+            last_model TEXT,
+            latest_update_used INTEGER,
+            latest_update_size INTEGER,
+            latest_update_seq INTEGER NOT NULL DEFAULT -1,
+            latest_single_turn_tokens INTEGER,
+            latest_single_turn_seq INTEGER NOT NULL DEFAULT -1,
+            in_turn INTEGER NOT NULL DEFAULT 0,
+            turn_has_tools INTEGER NOT NULL DEFAULT 0,
+            turn_had_update INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(project, chat)
+        );
+        CREATE TABLE IF NOT EXISTS usage_meta(key TEXT PRIMARY KEY, value TEXT);
     """
     )
 
@@ -611,6 +1089,8 @@ def init():
     db.execute("CREATE INDEX IF NOT EXISTS by_project_chat_seq ON events(project, chat, seq)")
     db.execute("CREATE INDEX IF NOT EXISTS events_by_ts ON events(ts)")
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
+    with db_lock:
+        sync_usage_index()
     _load_persisted_limits()
     push.init(db)
     path = os.getenv("AI_PROJECTS")
@@ -4710,12 +5190,27 @@ def public(p, catalog_cache=None, all_projects=None):
                 (pid,),
             ).fetchall()
         )
+        need_ctx = False
         for chat_info in chats:
             chat_info["lastReplyAt"], = db.execute(
                 f"SELECT MAX(ts) FROM events WHERE project=? AND chat=? AND {REPLY_FILTER}",
                 (pid, chat_info["id"]),
             ).fetchone()
             chat_info["lastSeq"] = last_seqs.get(chat_info["id"], 0) or 0
+            if chat_info["lastSeq"] > 0:
+                thread = p if chat_info["id"] == "main" else p["chats"][chat_info["id"]]
+                if not ((running.get(chat_info["id"]) or {}).get("contextUsage") or thread.get("contextUsage")):
+                    need_ctx = True
+        ctx_rows = {}
+        if need_ctx:
+            sync_usage_index()
+            for row in db.execute(
+                "SELECT chat, last_model, latest_update_used, latest_update_size, latest_update_seq, "
+                "latest_single_turn_tokens, latest_single_turn_seq "
+                "FROM usage_context WHERE project=?",
+                (pid,),
+            ):
+                ctx_rows[row[0]] = row[1:]
     if catalog_cache is None:
         catalog_cache = {}
     for chat_info in chats:
@@ -4742,7 +5237,9 @@ def public(p, catalog_cache=None, all_projects=None):
         chat_info["suggestion"] = thread.get("suggestion")
         ctx_usage = (running.get(chat_info["id"]) or {}).get("contextUsage") or thread.get("contextUsage")
         if ctx_usage is None and chat_info["lastSeq"] > 0:
-            ctx_usage = _historical_context_usage(pid, chat_info["id"], model=thread.get("model"), auth=auth)
+            ctx_usage = _context_usage_from_row(
+                ctx_rows.get(chat_info["id"]), model=thread.get("model"), auth=auth
+            )
         chat_info["contextUsage"] = ctx_usage
         preview = thread.get("lastReplyPreview")
         if (
