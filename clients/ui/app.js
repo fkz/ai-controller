@@ -32,6 +32,21 @@ function tick(){
   $('elapsed').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
 }
 setInterval(tick,1000)
+function progressLabel(progress){
+  if(progress?.question)return progress.question.permission?'Freigabe offen':'Rückfrage offen'
+  return steps[progress?.step]||steps.sending
+}
+function renderProgressStep(node,progress){
+  const label=progressLabel(progress)
+  const detail=!progress?.question&&typeof progress?.detail==='string'?progress.detail.trim():''
+  const full=detail?label+' · '+detail:label
+  node.title=full
+  if(detail&&typeof node.replaceChildren==='function'&&typeof el==='function'){
+    node.replaceChildren(label,el('span',' · '+detail,'step-detail'))
+  }else{
+    node.textContent=full
+  }
+}
 async function loadModels(){
   const origin=config
   try{
@@ -1052,7 +1067,7 @@ function render(){
   if(typeof renderContextUsage==='function')renderContextUsage(chat)
   const viewProgress=progress||(p.exclusive?p.progress:null)
   $('progress').hidden=!(viewProgress||task?.prompt)
-  $('step').textContent=viewProgress?.question?(viewProgress.question.permission?'Freigabe offen':'Rückfrage offen'):steps[viewProgress?.step]||steps.sending
+  renderProgressStep($('step'),viewProgress)
   tick()
   $('hint').textContent=busy?(task?.label||(viewProgress?'':'Auftrag läuft …')):
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
@@ -1361,7 +1376,7 @@ function forkIcon(){
 }
 
 function historyNodes(data,feed,opts=null){
-  const nodes=[], tools=[], calls=new Map()
+  const nodes=[], tools=[], calls=new Map(), nodeMeta=new WeakMap()
   const opened=new Set([...feed.querySelectorAll('details[open]')].map(n=>n.dataset.key))
   function fold(key,title,cls){
     const box=el('details','',cls)
@@ -1369,6 +1384,46 @@ function historyNodes(data,feed,opts=null){
     box.open=opened.has(key)
     box.append(el('summary',title))
     return box
+  }
+  function pushCall(node,seq,kind){
+    nodeMeta.set(node,{seq,kind})
+    nodes.push(node)
+  }
+  function collapseToolRuns(from,to){
+    if(from==null||to<=from)return
+    const replaced=[]
+    let i=from
+    while(i<to){
+      const meta=nodeMeta.get(nodes[i])
+      if(!meta){
+        replaced.push(nodes[i++])
+        continue
+      }
+      let j=i
+      while(j<to&&nodeMeta.has(nodes[j]))j++
+      const run=nodes.slice(i,j)
+      const trailing=j===to
+      let split=0
+      if(trailing){
+        let keep=1
+        if(run.length>=2&&nodeMeta.get(run[run.length-1]).kind==='permission'&&nodeMeta.get(run[run.length-2]).kind==='tool'){
+          keep=2
+        }
+        split=run.length-keep
+      }else if(run.length>=2){
+        split=run.length
+      }
+      if(split>=1){
+        const label=split===1?'1 Aufruf':split+' Aufrufe'
+        const box=fold('calls'+meta.seq,label,'steps tool-group')
+        box.append(...run.slice(0,split))
+        replaced.push(box,...run.slice(split))
+      }else{
+        replaced.push(...run)
+      }
+      i=j
+    }
+    nodes.splice(from,to-from,...replaced)
   }
   function message(text,cls,time,images){
     const node=el('article',text||'',cls)
@@ -1422,6 +1477,7 @@ function historyNodes(data,feed,opts=null){
     }
     if(e.role==='user'){
       flush()
+      if(start!=null)collapseToolRuns(first,nodes.length)
       message(e.text,'you',time,e.images)
       start=time
       first=nodes.length
@@ -1447,7 +1503,7 @@ function historyNodes(data,feed,opts=null){
       }
       tools.push(call)
       previousTool=call
-      nodes.push(node)
+      pushCall(node,seq,'tool')
     }else if(e.permissionGranted||e.permission){
       flush()
       const scope=e.permissionGranted||(e.permission==='selected'?'allow_once':'cancelled')
@@ -1463,7 +1519,7 @@ function historyNodes(data,feed,opts=null){
         }else{
           row.textContent=title
         }
-        nodes.push(row)
+        pushCall(row,seq,'permission')
       }else{
         const label={
           allow_once:'Einmalige Freigabe erteilt',
@@ -1474,7 +1530,7 @@ function historyNodes(data,feed,opts=null){
           allow_always:'Dauerfreigabe an Antigravity gesendet',
           cancelled:'Berechtigungsanfrage abgelehnt'
         }
-        nodes.push(el('div',label[scope]||'Freigabe gesendet','tool'))
+        pushCall(el('div',label[scope]||'Freigabe gesendet','tool'),seq,'permission')
       }
     }else if(e.secretDecision){
       flush()
@@ -1482,11 +1538,11 @@ function historyNodes(data,feed,opts=null){
       const label=e.secretDecision==='granted'
         ?'Secret „'+name+'“ freigegeben (/home/runner/.secrets/'+name+')'
         :'Secret-Anfrage für „'+name+'“ abgelehnt'
-      nodes.push(el('div',label,'tool'))
+      pushCall(el('div',label,'tool'),seq,'permission')
     }else if(e.scriptDecision){
       flush()
       const name=e.scriptName||''
-      nodes.push(el('div','Skript-Ausführung für „'+name+'“ abgelehnt','tool'))
+      pushCall(el('div','Skript-Ausführung für „'+name+'“ abgelehnt','tool'),seq,'permission')
     }else if(e.scriptRun){
       flush()
       const r=e.scriptRun
@@ -1494,7 +1550,7 @@ function historyNodes(data,feed,opts=null){
       const where=r.target==='worker'?'Worker-VM':'Controller'
       const outcome=r.timedOut?'Zeitüberschreitung':r.exitCode===0?'Exit 0':'Exit '+r.exitCode
       const label='Skript „'+(r.name||'')+'“ ('+where+') · '+outcome+(sec?' · '+sec:'')
-      nodes.push(el('div',label,'tool'))
+      pushCall(el('div',label,'tool'),seq,'tool')
     }else if(e.cronTrigger){
       flush()
       const t=e.cronTrigger
@@ -1547,14 +1603,18 @@ function historyNodes(data,feed,opts=null){
         footer.append(btn)
         answerNode.append(footer)
       }
-      if(e.stopReason!=='end_turn')nodes.push(el('div',e.stopReason,'tool'))
-      else if(start!=null&&answer===nodes.length-1){
+      if(e.stopReason!=='end_turn'){
+        if(start!=null)collapseToolRuns(first,nodes.length)
+        nodes.push(el('div',e.stopReason,'tool'))
+      }else if(start!=null&&answer===nodes.length-1){
         const seconds=Math.max(0,Math.round(time-start))
         const title='Für '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')+' Minuten gearbeitet'
         const steps=nodes.splice(first,answer-first)
         const header=steps.length?fold('turn'+seq,title,'steps'):el('div',title,'steps')
         header.append(...steps)
         nodes.splice(first,0,header)
+      }else if(start!=null){
+        collapseToolRuns(first,nodes.length)
       }
       start=undefined
       answer=undefined
@@ -1562,6 +1622,7 @@ function historyNodes(data,feed,opts=null){
     }
   }
   flush()
+  if(start!=null)collapseToolRuns(first,nodes.length)
   for(const call of tools){
     const {info,node,seq,reviews}=call
     const actions=reviews.length?el('div','','tool-actions'):node

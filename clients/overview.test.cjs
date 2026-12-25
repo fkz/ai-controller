@@ -444,3 +444,36 @@ test('setup progress steps expose fine-grained labels for NixOS worker startup',
     assert.ok(steps[key].length>0,key)
   }
 })
+
+test('renderProgressStep appends human-readable progress detail after step label',()=>{
+  const el=(tag,text,cls='')=>({tag,text,cls})
+  const ctx=vm.createContext({el,setInterval(){}})
+  vm.runInContext(
+    source.slice(source.indexOf('const steps='),source.indexOf('async function loadModels')),
+    ctx
+  )
+  const makeNode=()=>({
+    textContent:'',title:'',children:[],
+    replaceChildren(...items){this.children=items;this.textContent=items.map(i=>typeof i==='string'?i:i.text).join('')}
+  })
+  const node=makeNode()
+  ctx.renderProgressStep(node,{step:'thinking',detail:'Inspecting repository structure'})
+  assert.equal(node.textContent,'Agent denkt nach · Inspecting repository structure')
+  assert.equal(node.title,'Agent denkt nach · Inspecting repository structure')
+  assert.equal(node.children.length,2)
+  assert.equal(node.children[0],'Agent denkt nach')
+  assert.equal(node.children[1].cls,'step-detail')
+  assert.equal(node.children[1].text,' · Inspecting repository structure')
+
+  // Without detail, only the base step label is rendered.
+  const plain=makeNode()
+  ctx.renderProgressStep(plain,{step:'tool'})
+  assert.equal(plain.textContent,'Agent führt ein Werkzeug aus')
+  assert.equal(plain.title,'Agent führt ein Werkzeug aus')
+
+  // Open questions/permissions suppress stale progress detail.
+  const waiting=makeNode()
+  ctx.renderProgressStep(waiting,{step:'review',detail:'Run command: git push',question:{permission:true}})
+  assert.equal(waiting.textContent,'Freigabe offen')
+  assert.equal(waiting.title,'Freigabe offen')
+})

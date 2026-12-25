@@ -394,14 +394,115 @@ def writer(pid):
     return writers.setdefault(pid, threading.Lock())
 
 
-def phase(p, step):
+_THOUGHT_BOLD_HEADING_RE = re.compile(
+    r"(?m)^[ \t]*(?:[-*•][ \t]+)?\*\*([^\n*]{2,160}?)\*\*(?=[ \t]*(?:$|\n|:))"
+)
+_THOUGHT_ATX_HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,4}[ \t]+([^\n]{2,160})[ \t]*\n")
+
+
+def _clean_progress_detail(text, max_len=120):
+    if not isinstance(text, str):
+        return None
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        return None
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    cleaned = re.sub(r"^\s*(?:#{1,6}\s+|[-*•]\s+)", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip(":").strip()
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[: max_len - 1]
+    space = cut.rfind(" ")
+    if space >= max_len - 32:
+        cut = cut[:space]
+    return cut.rstrip(" ,;:-") + "…"
+
+
+def _extract_thought_detail(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    best_pos = -1
+    best_text = None
+    for pattern in (_THOUGHT_BOLD_HEADING_RE, _THOUGHT_ATX_HEADING_RE):
+        for match in pattern.finditer(normalized):
+            if match.start() >= best_pos:
+                candidate = _clean_progress_detail(match.group(1), 120)
+                if candidate:
+                    best_pos = match.start()
+                    best_text = candidate
+    return best_text
+
+
+def _extract_tool_detail(update):
+    if not isinstance(update, dict):
+        return None
+    raw = update.get("rawInput")
+    if isinstance(raw, dict):
+        for key in ("toolSummary", "Description", "description"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                cleaned = _clean_progress_detail(val.splitlines()[0], 100)
+                if cleaned:
+                    return cleaned
+    meta = update.get("_meta")
+    if isinstance(meta, dict):
+        for key in ("toolSummary", "summary"):
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                cleaned = _clean_progress_detail(val.splitlines()[0], 100)
+                if cleaned:
+                    return cleaned
+    title = update.get("title")
+    if isinstance(title, str) and title.strip():
+        return _clean_progress_detail(title.splitlines()[0], 100)
+    return None
+
+
+def _extract_plan_detail(update):
+    if not isinstance(update, dict):
+        return None
+    entries = update.get("entries")
+    if not isinstance(entries, list):
+        plan = update.get("plan")
+        if isinstance(plan, dict):
+            entries = plan.get("entries")
+    if not isinstance(entries, list):
+        return None
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status in ("in_progress", "inprogress"):
+            for key in ("content", "title", "step"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    cleaned = _clean_progress_detail(val.splitlines()[0], 100)
+                    if cleaned:
+                        return cleaned
+    return None
+
+
+def phase(p, step, detail=None):
     pid = p["id"]
-    state = active.get((pid, getattr(turn, "cid", None)))
-    if state:
-        state["step"] = step
-    proj_state = project_progress.get(pid)
-    if proj_state:
-        proj_state["step"] = step
+    cleaned = _clean_progress_detail(detail) if detail else None
+    with admission:
+        state = active.get((pid, getattr(turn, "cid", None)))
+        if state:
+            state["step"] = step
+            if cleaned:
+                state["detail"] = cleaned
+            else:
+                state.pop("detail", None)
+        proj_state = project_progress.get(pid)
+        if proj_state:
+            proj_state["step"] = step
+            if cleaned:
+                proj_state["detail"] = cleaned
+            else:
+                proj_state.pop("detail", None)
 
 
 db_lock = threading.Lock()
@@ -3227,7 +3328,11 @@ def request_permission(
     review_hint = None
     if mode == "auto" and auth in ("google", "gemini-api-key") and len(once) == 1:
         if callable(on_review):
-            on_review()
+            review_detail = info.get("summary") or info.get("displaySummary")
+            try:
+                on_review(review_detail)
+            except TypeError:
+                on_review()
         decision, reason = review_permission_request(pid, cid, auth, user_prompt, info)
         if decision == "allow":
             if meta_out is not None:
@@ -4062,6 +4167,31 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     threading.Thread(target=receive, daemon=True).start()
 
     state = active.get((pid, chat_id), {})
+    progress_ctx = {
+        "thought_id": None,
+        "thought_buf": [],
+        "thought_len": 0,
+        "thought_detail": None,
+        "active_tools": {},
+        "plan_detail": None,
+    }
+
+    def reset_thought_progress():
+        progress_ctx["thought_id"] = None
+        progress_ctx["thought_buf"].clear()
+        progress_ctx["thought_len"] = 0
+        progress_ctx["thought_detail"] = None
+
+    def reset_prompt_progress():
+        reset_thought_progress()
+        progress_ctx["active_tools"].clear()
+        progress_ctx["plan_detail"] = None
+
+    def current_tool_detail():
+        for val in reversed(list(progress_ctx["active_tools"].values())):
+            if val:
+                return val
+        return None
 
     def rpc(i, method, params):
         send(dict(id=i, method=method, params=params))
@@ -4115,11 +4245,16 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                                 mode=mode,
                                 auth=auth,
                                 user_prompt=current_user_prompt,
-                                on_review=lambda: phase(p, "review"),
+                                on_review=lambda detail=None: phase(p, "review", detail),
                                 meta_out=meta,
                             )
                             progress = time.monotonic()
-                            phase(p, "working")
+                            active_tool = current_tool_detail()
+                            phase(
+                                p,
+                                "tool" if progress_ctx["active_tools"] else "working",
+                                active_tool or progress_ctx["plan_detail"],
+                            )
                         # Older clients label any truthy "permission" as rejected.
                         if scope in ("cancelled", "auto_deny"):
                             rec = {"permission": "cancelled"}
@@ -4147,14 +4282,30 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     kind = update.get("sessionUpdate")
                     if kind in ("tool_call", "tool_call_update"):
                         turn_tool_calls.add(update.get("toolCallId") or f"anon-{len(turn_tool_calls)}")
-                        phase(
-                            p,
-                            (
-                                "working"
-                                if update.get("status") in ("completed", "failed")
-                                else "tool"
-                            ),
-                        )
+                        reset_thought_progress()
+                        tid = update.get("toolCallId")
+                        tool_detail = _extract_tool_detail(update)
+                        if update.get("status") in ("completed", "failed"):
+                            if tid is not None:
+                                progress_ctx["active_tools"].pop(tid, None)
+                            remaining_detail = current_tool_detail()
+                            phase(
+                                p,
+                                "tool" if progress_ctx["active_tools"] else "working",
+                                remaining_detail or progress_ctx["plan_detail"],
+                            )
+                        else:
+                            if tid is not None:
+                                if tool_detail:
+                                    progress_ctx["active_tools"][tid] = tool_detail
+                                elif tid not in progress_ctx["active_tools"]:
+                                    progress_ctx["active_tools"][tid] = None
+                            shown_tool = (
+                                (progress_ctx["active_tools"].get(tid) if tid is not None else None)
+                                or tool_detail
+                                or current_tool_detail()
+                            )
+                            phase(p, "tool", shown_tool or progress_ctx["plan_detail"])
                     elif kind == "usage_update":
                         used = update.get("used")
                         size = update.get("size")
@@ -4171,12 +4322,46 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                                 thread["contextUsage"] = ctx
                                 turn_had_usage_update = True
                     elif kind == "agent_message_chunk":
+                        reset_thought_progress()
                         piece = update.get("content", {}).get("text", "")
                         if piece:
                             turn_answer.append(piece)
                         phase(p, "answer")
                     elif kind == "agent_thought_chunk":
-                        phase(p, "thinking")
+                        msg_id = update.get("messageId")
+                        if msg_id is not None and msg_id != progress_ctx["thought_id"]:
+                            reset_thought_progress()
+                            progress_ctx["thought_id"] = msg_id
+                        content = update.get("content")
+                        piece = (
+                            content.get("text", "")
+                            if isinstance(content, dict) and content.get("type") == "text"
+                            else ""
+                        )
+                        if piece:
+                            if progress_ctx["thought_len"] + len(piece) > 32768:
+                                tail = "".join(progress_ctx["thought_buf"])[-8192:]
+                                progress_ctx["thought_buf"][:] = [tail, piece]
+                                progress_ctx["thought_len"] = len(tail) + len(piece)
+                            else:
+                                progress_ctx["thought_buf"].append(piece)
+                                progress_ctx["thought_len"] += len(piece)
+                            extracted = _extract_thought_detail("".join(progress_ctx["thought_buf"]))
+                            if extracted:
+                                progress_ctx["thought_detail"] = extracted
+                        phase(p, "thinking", progress_ctx["thought_detail"] or progress_ctx["plan_detail"])
+                    elif kind in ("plan", "plan_update", "plan_removed"):
+                        progress_ctx["plan_detail"] = (
+                            None if kind == "plan_removed" else _extract_plan_detail(update)
+                        )
+                        with admission:
+                            cur_step = (active.get((pid, chat_id)) or {}).get("step")
+                        if cur_step == "working":
+                            phase(p, "working", progress_ctx["plan_detail"])
+                        elif cur_step == "thinking" and not progress_ctx["thought_detail"]:
+                            phase(p, "thinking", progress_ctx["plan_detail"])
+                        elif cur_step == "tool" and not current_tool_detail():
+                            phase(p, "tool", progress_ctx["plan_detail"])
                     record(update)
                 continue
             if msg.get("id") == i:
@@ -4287,6 +4472,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         stopped = False
         state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
         while True:
+            reset_prompt_progress()
             phase(p, "working")
             turn_answer.clear()
             turn_tool_calls.clear()

@@ -195,3 +195,96 @@ test('completed agent replies render a fork button and forkedFrom renders a clic
   assert.equal(secondAgent.cls,'agent')
   assert.equal(secondAgent.children.find(c=>c.cls==='message-footer'),undefined)
 })
+
+test('active turn collapses consecutive tool calls to X Aufrufe with only the latest call below',()=>{
+  const chunk=text=>({sessionUpdate:'agent_message_chunk',content:{type:'text',text}})
+  const rows=[
+    {seq:1,time:100,event:{role:'user',text:'Analysiere alles'}},
+    {seq:2,time:101,event:{sessionUpdate:'tool_call',toolCallId:'t1',title:'read a.py',status:'completed'}},
+  ]
+  // Single tool call stays directly visible without an empty collapse wrapper.
+  let nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,2)
+  assert.equal(nodes[1].cls,'tool')
+
+  // Second tool call collapses the first into "1 Aufruf" and shows the latest call below.
+  rows.push({seq:3,time:102,event:{sessionUpdate:'tool_call',toolCallId:'t2',title:'read b.py',status:'completed'}})
+  nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,3)
+  assert.equal(nodes[1].tag,'details')
+  assert.equal(nodes[1].cls,'steps tool-group')
+  assert.equal(nodes[1].dataset.key,'calls2')
+  assert.equal(nodes[1].open,false)
+  assert.equal(nodes[1].children[0].text,'1 Aufruf')
+  assert.equal(nodes[1].children.length,2)
+  assert.equal(nodes[2].cls,'tool')
+  assert.equal(nodes[2].children[0].text,'› read b.py')
+
+  // Additional tool calls keep the same stable key and preserve user-expanded state.
+  rows.push(
+    {seq:4,time:103,event:{sessionUpdate:'tool_call',toolCallId:'t3',title:'read c.py',status:'completed'}},
+    {seq:5,time:104,event:{sessionUpdate:'tool_call',toolCallId:'t4',title:'run pytest'}}
+  )
+  nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[{dataset:{key:'calls2'}}]})
+  assert.equal(nodes.length,3)
+  assert.equal(nodes[1].open,true)
+  assert.equal(nodes[1].dataset.key,'calls2')
+  assert.equal(nodes[1].children[0].text,'3 Aufrufe')
+  assert.equal(nodes[1].children.length,4)
+  assert.equal(nodes[2].children[0].text,'› run pytest')
+
+  // Once the bot emits text and starts a new batch of tool calls, the earlier batch folds cleanly
+  // and the new trailing batch collapses with only its latest call visible below.
+  rows.push(
+    {seq:6,time:105,event:chunk('Fehler gefunden, passe Code an.')},
+    {seq:7,time:106,event:{sessionUpdate:'tool_call',toolCallId:'t5',title:'edit a.py',status:'completed'}},
+    {seq:8,time:107,event:{sessionUpdate:'tool_call',toolCallId:'t6',title:'run tests',status:'completed'}},
+    {seq:9,time:108,event:{sessionUpdate:'tool_call',toolCallId:'t7',title:'git diff'}}
+  )
+  nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,5)
+  assert.equal(nodes[1].children[0].text,'4 Aufrufe')
+  assert.equal(nodes[1].children.length,5)
+  assert.equal(nodes[2].cls,'agent')
+  assert.equal(nodes[2].text,'Fehler gefunden, passe Code an.')
+  assert.equal(nodes[3].dataset.key,'calls7')
+  assert.equal(nodes[3].children[0].text,'2 Aufrufe')
+  assert.equal(nodes[4].children[0].text,'› git diff')
+
+  // Completing the turn folds everything cleanly into the standard turn summary without double-nesting.
+  rows.push(
+    {seq:10,time:115,event:chunk('Fertig!')},
+    {seq:11,time:120,event:{stopReason:'end_turn'}}
+  )
+  nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,3)
+  assert.equal(nodes[1].cls,'steps')
+  assert.equal(nodes[1].children[0].text,'Für 0:20 Minuten gearbeitet')
+  assert.equal(nodes[1].children.some(c=>c.cls==='steps tool-group'),false)
+  assert.equal(nodes[2].text,'Fertig!')
+})
+
+test('active turn keeps latest tool call visible together with its trailing permission badge',()=>{
+  const rows=[
+    {seq:1,time:100,event:{role:'user',text:'Prüfe Status'}},
+    {seq:2,time:101,event:{sessionUpdate:'tool_call',toolCallId:'t1',title:'git status',status:'completed'}},
+    {seq:3,time:102,event:{permissionGranted:'auto_review',permissionReview:{decision:'allow',summary:'Run command: git status',reason:'OK'}}},
+  ]
+  // One tool call + its permission decision stays uncollapsed.
+  let nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,3)
+  assert.equal(nodes[1].cls,'tool')
+  assert.equal(nodes[2].cls,'tool')
+
+  // Second tool call + its permission decision collapses the earlier 2 entries and keeps both latest entries visible.
+  rows.push(
+    {seq:4,time:103,event:{sessionUpdate:'tool_call',toolCallId:'t2',title:'pytest'}},
+    {seq:5,time:104,event:{permissionGranted:'auto_review',permissionReview:{decision:'allow',summary:'Run command: pytest',reason:'OK'}}}
+  )
+  nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  assert.equal(nodes.length,4)
+  assert.equal(nodes[1].cls,'steps tool-group')
+  assert.equal(nodes[1].children[0].text,'2 Aufrufe')
+  assert.equal(nodes[2].children[0].text,'› pytest')
+  assert.equal(nodes[3].children[0].children[0].text,'Automatisch freigegeben: Run command: pytest')
+})

@@ -3674,3 +3674,148 @@ class ChatForkTests(unittest.TestCase):
         events = [row["event"] for row in self.call(path + "/history")]
         decision = [e for e in events if "permissionGranted" in e][-1]
         self.assertEqual(decision["permissionGranted"], "bypass")
+
+    def test_progress_detail_extraction_helpers(self):
+        # Streaming incomplete bold heading must not emit half-written markdown.
+        self.assertIsNone(api._extract_thought_detail("**Inspecting"))
+        self.assertEqual(
+            api._extract_thought_detail("**Inspecting repository structure**\n\nChecking files..."),
+            "Inspecting repository structure",
+        )
+        # Later heading replaces earlier heading; inline bold mid-sentence is ignored.
+        self.assertEqual(
+            api._extract_thought_detail(
+                "**Inspecting `api.py`**\n\nDetails here.\n\n**Checking tests:**\n**api.py** is fine."
+            ),
+            "Checking tests",
+        )
+        # Completed ATX markdown headings also extract cleanly.
+        self.assertEqual(
+            api._extract_thought_detail("## Updating progress bar\nWorking on app.js"),
+            "Updating progress bar",
+        )
+        # Tool detail prefers Antigravity toolSummary over generic title, falls back to title.
+        self.assertEqual(
+            api._extract_tool_detail(
+                {
+                    "sessionUpdate": "tool_call",
+                    "title": "run_command",
+                    "rawInput": {"toolSummary": "Run existing JS and Python tests", "CommandLine": "pytest"},
+                }
+            ),
+            "Run existing JS and Python tests",
+        )
+        self.assertEqual(
+            api._extract_tool_detail({"sessionUpdate": "tool_call", "title": "Read ai-controller/api.py"}),
+            "Read ai-controller/api.py",
+        )
+        # Plan updates extract the currently in-progress item.
+        self.assertEqual(
+            api._extract_plan_detail(
+                {
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        {"content": "Inspect code", "status": "completed"},
+                        {"content": "Update progress indicator", "status": "in_progress"},
+                    ],
+                }
+            ),
+            "Update progress indicator",
+        )
+        self.assertEqual(
+            api._extract_plan_detail(
+                {
+                    "sessionUpdate": "plan_update",
+                    "plan": {"type": "items", "entries": [{"content": "Verify tests", "status": "inProgress"}]},
+                }
+            ),
+            "Verify tests",
+        )
+        self.assertIsNone(
+            api._extract_plan_detail(
+                {"sessionUpdate": "plan", "entries": [{"content": "All done", "status": "completed"}]}
+            )
+        )
+
+    def test_live_progress_detail_tracks_thoughts_tools_plans_and_clears_on_answer(self):
+        import concurrent.futures
+        import queue
+        import time
+
+        path = "/" + self.call("", {"name": "ProgressDemo", "auth": "chatgpt"}, 201)["id"]
+        gate = queue.Queue()
+        observed = []
+
+        class ControlledStream:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                item = gate.get()
+                if item is None:
+                    raise StopIteration
+                return json.dumps(item) + "\n"
+
+            def close(self):
+                pass
+
+        proc = Mock()
+        proc.stdin = io.StringIO()
+        proc.stdin.close = lambda: None
+        proc.stdout = ControlledStream()
+
+        def push(msg):
+            gate.put(msg)
+
+        def wait_progress(future, expected_step, expected_detail):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if future.done():
+                    future.result()
+                prog = self.call()[0]["chats"][0]["progress"]
+                if prog and prog.get("step") == expected_step and prog.get("detail") == expected_detail:
+                    observed.append((prog.get("step"), prog.get("detail")))
+                    return
+                time.sleep(0.02)
+            prog = self.call()[0]["chats"][0]["progress"]
+            self.fail(f"Expected ({expected_step!r}, {expected_detail!r}), got {prog!r}")
+
+        def upd(payload):
+            return {"method": "session/update", "params": {"sessionId": "s1", "update": payload}}
+
+        with patch.object(api, "start"), patch.object(account, "access", return_value="tok"), \
+                patch.object(worker, "connect", return_value=proc), \
+                concurrent.futures.ThreadPoolExecutor() as pool:
+            future = pool.submit(self.call, path + "/chat", {"prompt": "Prüfe alles"})
+            push({"id": 1, "result": {}})
+            push({"id": 2, "result": {"sessionId": "s1", "configOptions": []}})
+
+            # 1. Plan update sets fallback progress detail while working.
+            push(upd({"sessionUpdate": "plan", "entries": [{"content": "Check backend code", "status": "in_progress"}]}))
+            wait_progress(future, "working", "Check backend code")
+
+            # 2. Thought chunks stream a Codex/Gemini bold heading.
+            push(upd({"sessionUpdate": "agent_thought_chunk", "messageId": "th1", "content": {"type": "text", "text": "**Inspecting"}}))
+            wait_progress(future, "thinking", "Check backend code")
+            push(upd({"sessionUpdate": "agent_thought_chunk", "messageId": "th1", "content": {"type": "text", "text": " api.py**\n\nChecking..."}}))
+            wait_progress(future, "thinking", "Inspecting api.py")
+
+            # 3. Tool call with toolSummary takes precedence; terminal delta keeps it intact.
+            push(upd({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "run_command", "rawInput": {"toolSummary": "Run unit tests"}}))
+            wait_progress(future, "tool", "Run unit tests")
+            push(upd({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "_meta": {"terminal_output_delta": {"data": "ok\n"}}}))
+            wait_progress(future, "tool", "Run unit tests")
+
+            # 4. Completing the tool falls back to the active plan step.
+            push(upd({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"}))
+            wait_progress(future, "working", "Check backend code")
+
+            # 5. Agent answer clears detail.
+            push(upd({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Alles OK."}}))
+            wait_progress(future, "answer", None)
+
+            push({"id": 3, "result": {"stopReason": "end_turn"}})
+            push(None)
+            future.result()
+
+        self.assertEqual(len(observed), 7)
