@@ -73,6 +73,14 @@ let
     && !(p == "/var/lib/ai-controller/.state" || lib.hasPrefix "/var/lib/ai-controller/.state/" p)
     && !(p == "/var/lib/private/ai-controller/.state" || lib.hasPrefix "/var/lib/private/ai-controller/.state/" p)
     && !(p == "/run/credentials" || lib.hasPrefix "/run/credentials/" p);
+  journalSpoolDir = "/run/ai-controller-journal";
+  journalCfg = cfg.journalScript;
+  journalEnabled = cfg.enable && journalCfg.enable;
+  journalHelperConfig = pkgs.writeText "ai-controller-journal-config.json" (builtins.toJSON {
+    spoolDir = journalSpoolDir;
+    journalctl = "${pkgs.systemd}/bin/journalctl";
+    inherit (journalCfg) allowedUnits defaultLines maxLines maxOutputBytes timeout;
+  });
   scriptsJson = pkgs.runCommand "ai-scripts.json" {
     nativeBuildInputs = [ pkgs.python3 ];
     passAsFile = [ "baseJson" ];
@@ -263,6 +271,40 @@ in {
       type = lib.types.listOf lib.types.package;
       description = "Additional packages exposed in PATH for controller-side scripts.";
     };
+    journalScript = {
+      enable = lib.mkEnableOption "file-based journalctl helper script for reading systemd unit logs without granting ai-controller direct journal access";
+      name = lib.mkOption {
+        type = lib.types.strMatching "[A-Za-z0-9][A-Za-z0-9._-]*";
+        default = "journalctl";
+        description = "Script name registered in services.ai-controller.scripts.";
+      };
+      allowedUnits = lib.mkOption {
+        type = lib.types.nullOr (lib.types.listOf (lib.types.strMatching "[A-Za-z0-9@._:-]+"));
+        default = null;
+        example = [ "ai-controller" "nginx.service" ];
+        description = "Optional allowlist of systemd unit names enforced by the helper service. Null allows any syntactically valid unit name.";
+      };
+      defaultLines = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 200;
+        description = "Default number of journal lines returned when omitted.";
+      };
+      maxLines = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 1000;
+        description = "Maximum number of journal lines allowed per request.";
+      };
+      maxOutputBytes = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 524288;
+        description = "Maximum output size in bytes returned by the helper service.";
+      };
+      timeout = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 30;
+        description = "Timeout in seconds for journalctl script requests.";
+      };
+    };
     cronJobs = lib.mkOption {
       default = {};
       description = "Declarative recurring cron jobs executing controller-managed scripts. Scripts can optionally trigger AI chats via the built-in ai-chat CLI.";
@@ -368,12 +410,97 @@ in {
       lib.all isSafeScriptPath (spec.readPaths ++ spec.writePaths)
     ) (lib.attrValues cfg.scripts);
     message = "services.ai-controller.scripts.<name>.readPaths/writePaths must be absolute paths without '..', '/', '.state', or '/run/credentials'.";
+  } ++ lib.optional journalEnabled {
+    assertion = journalCfg.defaultLines <= journalCfg.maxLines;
+    message = "services.ai-controller.journalScript.defaultLines must not exceed maxLines.";
+  } ++ lib.optional (journalEnabled && journalCfg.allowedUnits != null) {
+    assertion = lib.all (u: !(lib.hasPrefix "-" u) && !(lib.hasPrefix "." u) && !(lib.hasInfix ".." u)) journalCfg.allowedUnits;
+    message = "services.ai-controller.journalScript.allowedUnits entries must be valid systemd unit names without leading '-', '.', or '..'.";
+  };
+  config.services.ai-controller.scripts = lib.mkIf journalEnabled {
+    ${journalCfg.name} = {
+      description =
+        "Read systemd journal logs via isolated file-IPC helper (args: <unit> [lines] [--since <ts>] [--until <ts>] [--priority <level>])."
+        + lib.optionalString (journalCfg.allowedUnits != null)
+          " Allowed units: ${lib.concatStringsSep ", " journalCfg.allowedUnits}.";
+      target = "controller";
+      sandbox = true;
+      network = false;
+      timeout = journalCfg.timeout;
+      writePaths = [ journalSpoolDir ];
+      content = ''
+        exec ${pkgs.python3}/bin/python3 -B ${./journal_ipc.py} client \
+          --spool-dir ${journalSpoolDir} \
+          --default-lines ${toString journalCfg.defaultLines} \
+          --max-lines ${toString journalCfg.maxLines} \
+          --max-output-bytes ${toString journalCfg.maxOutputBytes} \
+          --timeout ${toString journalCfg.timeout} \
+          -- "$@"
+      '';
+    };
+  };
+  config.users.groups = lib.mkIf journalEnabled {
+    ai-controller-journal = {};
+  };
+  config.users.users = lib.mkIf journalEnabled {
+    ai-controller-journal = {
+      isSystemUser = true;
+      group = "ai-controller-journal";
+      extraGroups = [ "systemd-journal" ];
+      description = "AI Controller journalctl file-IPC helper";
+    };
+  };
+  config.systemd.tmpfiles.rules = lib.mkIf journalEnabled [
+    "d ${journalSpoolDir} 0770 root ai-controller-journal -"
+  ];
+  config.systemd.paths.ai-controller-journal = lib.mkIf journalEnabled {
+    description = "Watch for AI Controller journalctl requests";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-tmpfiles-setup.service" ];
+    pathConfig = {
+      PathExistsGlob = "${journalSpoolDir}/*.req";
+      Unit = "ai-controller-journal.service";
+      TriggerLimitIntervalSec = "10s";
+      TriggerLimitBurst = 100;
+    };
+  };
+  config.systemd.services.ai-controller-journal = lib.mkIf journalEnabled {
+    description = "AI Controller journalctl file-IPC helper";
+    after = [ "systemd-tmpfiles-setup.service" ];
+    unitConfig = {
+      StartLimitIntervalSec = 10;
+      StartLimitBurst = 100;
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      User = "ai-controller-journal";
+      Group = "ai-controller-journal";
+      SupplementaryGroups = [ "systemd-journal" ];
+      UMask = "0027";
+      ExecStart = "${pkgs.python3}/bin/python3 -B ${./journal_ipc.py} helper --config ${journalHelperConfig}";
+      ReadWritePaths = [ journalSpoolDir ];
+      PrivateTmp = true;
+      PrivateDevices = true;
+      PrivateNetwork = true;
+      ProtectHome = true;
+      ProtectSystem = "strict";
+      ProtectKernelTunables = true;
+      ProtectKernelModules = true;
+      ProtectControlGroups = true;
+      NoNewPrivileges = true;
+      CapabilityBoundingSet = "";
+      RestrictNamespaces = true;
+      RestrictRealtime = true;
+      RestrictSUIDSGID = true;
+      LockPersonality = true;
+      SystemCallArchitectures = "native";
+    };
   };
   config.systemd.services.ai-controller = lib.mkIf cfg.enable {
     description = "AI project controller";
     wantedBy = [ "multi-user.target" ];
     wants = [ "network-online.target" ];
-    after = [ "network-online.target" ];
+    after = [ "network-online.target" ] ++ lib.optional journalCfg.enable "systemd-tmpfiles-setup.service";
     path = [ pkgs.openssh pkgs.codex agy pkgs.bubblewrap ] ++ cfg.scriptPackages;
     serviceConfig = {
       DynamicUser = true;
@@ -383,6 +510,8 @@ in {
       UMask = "0077";
       Delegate = "cpu memory pids";
       DelegateSubgroup = "controller";
+      SupplementaryGroups = lib.mkIf journalCfg.enable [ "ai-controller-journal" ];
+      ReadWritePaths = lib.mkIf journalCfg.enable [ journalSpoolDir ];
       LoadCredential = [
         "hcloud:/var/secrets/ai-hcloud"
         "storage-key:${cfg.storageKey}"
