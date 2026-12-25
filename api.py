@@ -2105,8 +2105,9 @@ def _log_vm_start(p, server, *, fresh, from_snapshot):
         dc.get("name") if isinstance(dc, dict) and isinstance(dc.get("name"), str) else None
     ) or spec.get("location") or os.getenv("LOCATION", "hel1")
     mode = "snapshot" if from_snapshot else ("fresh" if fresh else "recovered")
+    ipv6_part = f" ipv6={p['ipv6']}" if p.get("ipv6") else ""
     print(
-        f"Worker {p['id']}: VM {p.get('vm')} ip={p.get('ip')} "
+        f"Worker {p['id']}: VM {p.get('vm')} ip={p.get('ip')}{ipv6_part} "
         f"type={server_type} location={location} mode={mode}",
         flush=True,
     )
@@ -2148,7 +2149,7 @@ def start(p):
                     or (isinstance(exc, worker.CloudError) and 400 <= exc.status < 500)
                     or (isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500)
                 ):
-                    for k in ("instance", "vm", "ip", "from_snapshot"):
+                    for k in ("instance", "vm", "ip", "ipv6", "from_snapshot"):
                         p.pop(k, None)
                     checkpoint("off")
                 raise
@@ -2216,7 +2217,7 @@ def stop(p):
         for key in [k for k in active_chat_secret_dirs if k[0] == p["id"]]:
             active_chat_secret_dirs.discard(key)
     event(p, dict(vmEvent="end", vm=p["vm"]))
-    for k in ("instance", "vm", "ip"):
+    for k in ("instance", "vm", "ip", "ipv6"):
         p.pop(k, None)
     p.pop("idle_error", None)
     save(p, "off")

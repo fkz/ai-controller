@@ -63,13 +63,38 @@ class IPv4Worker(unittest.TestCase):
         self.assertNotIn("networks", payload)
         self.assertEqual(payload["location"], "fsn1")
         self.assertEqual(payload["firewalls"], [dict(firewall=17)])
-        self.assertEqual(payload["public_net"], dict(enable_ipv4=True, enable_ipv6=False))
+        self.assertEqual(payload["public_net"], dict(enable_ipv4=True, enable_ipv6=True))
         self.assertIn("abc", payload["user_data"])
         self.assertEqual(worker.address(self.project, server), "1.1.1.1")
+        self.assertNotIn("ipv6", self.project)
+
+    def test_dual_stack_ipv6_address_and_configure(self):
+        srv = dict(
+            self.server,
+            public_net=dict(
+                ipv4={"ip": "1.1.1.1"},
+                ipv6={"ip": "2a01:4f9:c014:57f9::/64"},
+            ),
+        )
+        self.assertEqual(worker.address(self.project, srv), "1.1.1.1")
+        self.assertEqual(self.project["ipv6"], "2a01:4f9:c014:57f9::1/64")
+
+        with patch("worker.subprocess.run", return_value=Mock(returncode=0)) as run:
+            worker.ready(self.project)
+        commands = [c.args[0][-1] for c in run.call_args_list]
+        self.assertEqual(len(commands), 2)
+        self.assertIn("Address=2a01:4f9:c014:57f9::1/64", commands[1])
+        self.assertIn("Gateway=fe80::1", commands[1])
+        self.assertIn("networkctl reload", commands[1])
 
     def test_fail_closed(self):
-        for server in [dict(self.server, id=43), dict(self.server, public_net={"ipv4": {"ip": "192.0.2.1"}}),
-                       dict(self.server, public_net=dict(ipv6={"ip":"::1"}))]:
+        for server in [
+            dict(self.server, id=43),
+            dict(self.server, public_net={"ipv4": {"ip": "192.0.2.1"}}),
+            dict(self.server, public_net=dict(ipv6={"ip": "::1"})),
+            dict(self.server, public_net=dict(ipv4={"ip": "1.1.1.1"}, ipv6={"ip": "fe80::1/64"})),
+            dict(self.server, public_net=dict(ipv4={"ip": "1.1.1.1"}, ipv6={"ip": "fc00::/64"})),
+        ]:
             with self.assertRaises(ValueError):
                 worker.address(self.project, server)
 

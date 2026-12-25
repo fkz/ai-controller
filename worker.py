@@ -620,14 +620,14 @@ def create(p):
                 boot = dict(
                     image=snap_id,
                     firewalls=[dict(firewall=fw_id)],
-                    public_net=dict(enable_ipv4=True, enable_ipv6=False),
+                    public_net=dict(enable_ipv4=True, enable_ipv6=True),
                 )
             else:
                 p.pop("from_snapshot", None)
                 boot = dict(
                     image="ubuntu-24.04",
                     firewalls=[dict(firewall=fw_id)],
-                    public_net=dict(enable_ipv4=True, enable_ipv6=False),
+                    public_net=dict(enable_ipv4=True, enable_ipv6=True),
                     user_data="#cloud-config\ndisable_root: false\nwrite_files:\n"
                               "  - path: /etc/ai-instance\n"
                               f"    content: '{p['instance']}'\n",
@@ -737,6 +737,8 @@ if [ "$(readlink -f /run/booted-system)" != "{target}" ]; then
 fi"""
             subprocess.run(ssh(p, command), check=True, timeout=1800)
             wait_ready(p, target)
+    if is_nixos(spec) and p.get("ipv6"):
+        configure_ipv6(p)
     if archive:
         _report("unpack")
         with archive.open("rb") as f:
@@ -1184,18 +1186,74 @@ sync"""
                    check=True, timeout=3600)
 
 
+def _worker_ipv6(raw):
+    """Validate Hetzner public_net.ipv6.ip and return host '<addr>/<prefix>'."""
+    if not raw:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("Expected public worker IPv6")
+    if "/" in raw:
+        net = ipaddress.IPv6Network(raw, strict=False)
+        if not net.is_global or net.is_multicast or net.prefixlen > 64:
+            raise ValueError("Expected public worker IPv6 /64")
+        addr = ipaddress.IPv6Address(raw.split("/", 1)[0])
+        if addr == net.network_address:
+            addr = ipaddress.IPv6Address(int(net.network_address) + 1)
+        return f"{addr}/{net.prefixlen}"
+    ip = ipaddress.IPv6Address(raw)
+    if not ip.is_global or ip.is_multicast:
+        raise ValueError("Expected public worker IPv6")
+    if int(ip) & ((1 << 64) - 1) == 0:
+        ip = ipaddress.IPv6Address(int(ip) + 1)
+    return f"{ip}/64"
+
+
+def configure_ipv6(p):
+    ipv6 = _worker_ipv6(p.get("ipv6"))
+    if not ipv6:
+        return
+    cmd = f"""set -eu
+iface=$(ip -4 route show default | awk 'NR==1 {{for(i=1;i<=NF;i++) if($i=="dev") {{print $(i+1); exit}}}}')
+[ -n "$iface" ]
+mkdir -p /run/systemd/network/10-public.network.d
+cat > /run/systemd/network/10-public.network.d/10-ipv6.conf <<'EOF'
+[Address]
+Address={ipv6}
+
+[Route]
+Gateway=fe80::1
+EOF
+networkctl reload
+for _ in $(seq 1 30); do
+    if ip -6 addr show dev "$iface" scope global | grep -q inet6 \\
+        && ! ip -6 addr show dev "$iface" scope global | grep -q tentative \\
+        && ip -6 route show default dev "$iface" | grep -q default; then
+        exit 0
+    fi
+    sleep 0.2
+done
+"""
+    subprocess.run(ssh(p, cmd), check=True, timeout=30)
+
+
 def address(p, server):
     spec = specs.get(p["id"], {})
     if not is_nixos(spec):
         return server["public_net"]["ipv4"]["ip"]
     for _ in range(30):
         net = server["public_net"]
-        if server["id"] != p["vm"] or net.get("ipv6"):
+        if server["id"] != p["vm"]:
             raise ValueError("Unexpected worker network or identity")
+        ipv6_info = net.get("ipv6")
+        ipv6 = _worker_ipv6(ipv6_info.get("ip") if isinstance(ipv6_info, dict) else ipv6_info)
         if net.get("ipv4") and net["ipv4"].get("ip"):
             ip = ipaddress.IPv4Address(net["ipv4"]["ip"])
             if not ip.is_global or ip.is_multicast:
                 raise ValueError("Expected public worker IPv4")
+            if ipv6:
+                p["ipv6"] = ipv6
+            else:
+                p.pop("ipv6", None)
             return str(ip)
         time.sleep(2)
         server = cloud("GET", "/" + str(p["vm"]))["server"]

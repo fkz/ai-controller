@@ -176,15 +176,19 @@ class Lifecycle(unittest.TestCase):
             proj["from_snapshot"] = True
             return fake_server
 
+        def fake_address(proj, srv):
+            proj["ipv6"] = "2a01:4f9:c014:57f9::1/64"
+            return "5.222.66.11"
+
         with patch.object(worker, "secret", return_value="key"), patch.object(
             worker, "create", side_effect=fake_create
-        ), patch.object(worker, "address", return_value="5.222.66.11"), patch.object(
+        ), patch.object(worker, "address", side_effect=fake_address), patch.object(
             worker, "ready"
         ), patch("sys.stdout", buf):
             self.call(f"/{pid}/start", {}, 200)
 
         self.assertIn(
-            f"Worker {pid}: VM 182909299 ip=5.222.66.11 type=cpx22 location=hel1 mode=snapshot",
+            f"Worker {pid}: VM 182909299 ip=5.222.66.11 ipv6=2a01:4f9:c014:57f9::1/64 type=cpx22 location=hel1 mode=snapshot",
             buf.getvalue(),
         )
 
