@@ -4878,6 +4878,13 @@ class ChatForkTests(unittest.TestCase):
         self.assertEqual(len(move_events), 1)
         self.assertEqual(move_events[0]["fromProjectName"], "Projekt Alpha")
         self.assertEqual(move_events[0]["toProjectName"], "Projekt Beta")
+        compact_b = self.call(f"/{p_b['id']}/history?chatId={cid}&compact=1")
+        compact_moves = [
+            row["event"]["projectMove"]
+            for row in compact_b["events"]
+            if "projectMove" in row["event"]
+        ]
+        self.assertEqual(compact_moves, move_events)
         self.assertTrue(api.image_file(p_b["id"], img_meta["id"]).is_file())
         self.assertIsNotNone(api.get_image(p_b["id"], img_meta["id"]))
 

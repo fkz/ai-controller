@@ -1556,6 +1556,7 @@ def _is_ui_event(e):
         or e.get("scriptRun")
         or e.get("cronTrigger")
         or e.get("forkedFrom")
+        or e.get("projectMove")
         or e.get("agentSwitch")
         or e.get("stopReason")
     )
@@ -1698,6 +1699,7 @@ def _is_message_boundary(e):
         or e.get("scriptRun")
         or e.get("cronTrigger")
         or e.get("forkedFrom")
+        or e.get("projectMove")
         or e.get("agentSwitch")
     )
 
