@@ -276,7 +276,10 @@ class Lifecycle(unittest.TestCase):
                 ["chatgpt", "api-key", "google", "gemini-api-key"],
             )
 
-    def test_change_chat_auth_only_before_first_message(self):
+    def test_switch_agent_before_and_after_messages_with_handoff_and_resume(self):
+        import os
+        import time
+
         p = self.call("", {"name": "switchable", "auth": "chatgpt"}, 201)
         path = "/" + p["id"]
         # Empty main chat can switch auth and updates project-level agent/auth.
@@ -289,7 +292,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(proj["auth"], "google")
         self.assertEqual(proj["agent"], "antigravity")
 
-        # Empty sub-chat can switch auth via /chats and atomically on first /chat.
+        # Empty sub-chat can switch auth via /chats.
         cid = self.call(path + "/chats", {"auth": "google"}, 201)["id"]
         updated = self.call(path + "/chats", {"chatId": cid, "auth": "chatgpt"}, 200)
         self.assertEqual(updated["auth"], "chatgpt")
@@ -298,29 +301,191 @@ class Lifecycle(unittest.TestCase):
         self.call(path + "/chats", {"chatId": cid, "auth": "invalid"}, 400)
         self.call(path + "/chats", {"chatId": cid}, 400)
 
-        seen_auth = []
+        calls = []
 
         def fake_connect(project, access, chat_id):
-            seen_auth.append((chat_id, project["auth"], project["agent"]))
-            return adapter(chat_id, "Antwort")
+            agent = project["agent"]
+            sid = f"{agent}-sess-1"
+            reply = f"Antwort von {agent} #{len(calls) + 1}"
+            turn_log = []
+            calls.append((agent, project["auth"], turn_log))
+
+            def fake_adapter():
+                r, w = os.pipe()
+                lines = []
+
+                class Proc:
+                    stdin = io.StringIO()
+                    stdout = os.fdopen(r, "r")
+
+                    def wait(self, timeout=None):
+                        return 0
+
+                    def kill(self):
+                        pass
+
+                def on_write(data):
+                    for line in data.splitlines():
+                        if not line.strip():
+                            continue
+                        msg = json.loads(line)
+                        turn_log.append(msg)
+                        mid = msg.get("id")
+                        method = msg.get("method")
+                        out = []
+                        if method == "initialize":
+                            out.append({"id": mid, "result": {"protocolVersion": 1}})
+                        elif method == "session/new":
+                            out.append({"id": mid, "result": {"sessionId": sid, "configOptions": []}})
+                        elif method == "session/load":
+                            out.append({"id": mid, "result": {"sessionId": msg["params"]["sessionId"], "configOptions": []}})
+                        elif method == "session/prompt":
+                            out.append(
+                                {
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": msg["params"]["sessionId"],
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": {"type": "text", "text": reply},
+                                        },
+                                    },
+                                }
+                            )
+                            out.append(
+                                {
+                                    "id": mid,
+                                    "result": {
+                                        "stopReason": "end_turn",
+                                        "usage": {"totalTokens": 1000, "inputTokens": 700, "outputTokens": 300},
+                                    },
+                                }
+                            )
+                            os.write(w, "".join(json.dumps(x) + "\n" for x in out).encode())
+                            os.close(w)
+                            return
+                        if out:
+                            os.write(w, "".join(json.dumps(x) + "\n" for x in out).encode())
+
+                orig_write = Proc.stdin.write
+
+                def wrapped_write(s):
+                    orig_write(s)
+                    on_write(s)
+                    return len(s)
+
+                Proc.stdin.write = wrapped_write
+                return Proc()
+
+            return fake_adapter()
 
         with patch.object(api, "start"), \
+                patch.object(account, "access", return_value="codex-token"), \
                 patch.object(agy_login, "access", return_value="google-token"), \
                 patch.object(worker, "connect", side_effect=fake_connect):
-            # Passing auth on the first /chat switches and starts with the requested agent.
-            self.call(path + "/chat", {"chatId": cid, "auth": "google", "prompt": "Hallo"})
-        self.assertEqual(seen_auth, [(cid, "google", "antigravity")])
+            # Turn 1: Codex starts fresh (no handoff, no agentSwitch).
+            self.call(path + "/chat", {"chatId": cid, "auth": "chatgpt", "prompt": "Erste Codex-Aufgabe"})
+            # After turn 1, chat remains switchable while idle.
+            after1 = next(c for c in self.call()[0]["chats"] if c["id"] == cid)
+            self.assertTrue(after1["canChangeAuth"])
 
-        # After first turn, auth is locked and cannot be changed via /chats or /chat.
-        after = next(c for c in self.call()[0]["chats"] if c["id"] == cid)
-        self.assertEqual(after["auth"], "google")
-        self.assertFalse(after["canChangeAuth"])
-        self.call(path + "/chats", {"chatId": cid, "auth": "chatgpt"}, 409)
-        self.call(path + "/chat", {"chatId": cid, "auth": "chatgpt", "prompt": "Zweite"}, 409)
-        # Renaming a started chat without changing auth still works.
-        renamed = self.call(path + "/chats", {"chatId": cid, "name": "Gestartet"}, 200)
-        self.assertEqual(renamed["name"], "Gestartet")
-        self.assertFalse(renamed["canChangeAuth"])
+            # Turn 2: Switch to Antigravity mid-chat -> new session + full handoff of Turn 1.
+            self.call(path + "/chats", {"chatId": cid, "auth": "google"}, 200)
+            self.call(path + "/chat", {"chatId": cid, "prompt": "Weiter mit Antigravity"})
+
+            # Turn 3: Stay on Antigravity -> session/load, NO handoff, NO agentSwitch.
+            self.call(path + "/chat", {"chatId": cid, "prompt": "Noch eine Antigravity-Frage"})
+
+            # Turn 4: Switch BACK to Codex -> resumes codex-sess-1 via session/load + DELTA handoff (Turns 2-3 only!).
+            self.call(path + "/chat", {"chatId": cid, "auth": "chatgpt", "prompt": "Zurück zu Codex"})
+
+            # Turn 5: Toggle Codex -> Antigravity -> Codex without sending -> resumes codex-sess-1 with NO handoff!
+            self.call(path + "/chats", {"chatId": cid, "auth": "google"}, 200)
+            self.call(path + "/chats", {"chatId": cid, "auth": "chatgpt"}, 200)
+            self.call(path + "/chat", {"chatId": cid, "prompt": "Ohne Zwischenwechsel"})
+
+        # Verify session methods and prompt handoffs for all 5 turns.
+        def turn_methods(idx):
+            return [m.get("method") for m in calls[idx][2]]
+
+        def turn_prompt_text(idx):
+            pmsg = next(m for m in calls[idx][2] if m.get("method") == "session/prompt")
+            return pmsg["params"]["prompt"][0]["text"]
+
+        # Turn 1 (Codex): session/new, raw prompt only
+        self.assertIn("session/new", turn_methods(0))
+        self.assertEqual(turn_prompt_text(0), "Erste Codex-Aufgabe")
+
+        # Turn 2 (Antigravity): session/new + handoff containing Turn 1
+        self.assertIn("session/new", turn_methods(1))
+        t2_prompt = turn_prompt_text(1)
+        self.assertIn("[Kontext-Übergabe aus diesem Chat]", t2_prompt)
+        self.assertIn("Erste Codex-Aufgabe", t2_prompt)
+        self.assertIn("Antwort von codex #1", t2_prompt)
+        self.assertTrue(t2_prompt.endswith("Weiter mit Antigravity"))
+
+        # Turn 3 (Antigravity): session/load of antigravity-sess-1, no handoff
+        self.assertIn("session/load", turn_methods(2))
+        load3 = next(m for m in calls[2][2] if m.get("method") == "session/load")
+        self.assertEqual(load3["params"]["sessionId"], "antigravity-sess-1")
+        self.assertEqual(turn_prompt_text(2), "Noch eine Antigravity-Frage")
+
+        # Turn 4 (back to Codex): session/load of codex-sess-1 + delta handoff (only Turns 2-3, NOT Turn 1!)
+        self.assertIn("session/load", turn_methods(3))
+        load4 = next(m for m in calls[3][2] if m.get("method") == "session/load")
+        self.assertEqual(load4["params"]["sessionId"], "codex-sess-1")
+        t4_prompt = turn_prompt_text(3)
+        self.assertIn("Zwischenzeitliche Nachrichten eines anderen Agenten", t4_prompt)
+        self.assertNotIn("Erste Codex-Aufgabe", t4_prompt)
+        self.assertIn("Weiter mit Antigravity", t4_prompt)
+        self.assertIn("Noch eine Antigravity-Frage", t4_prompt)
+        self.assertIn("Antwort von antigravity #2", t4_prompt)
+        self.assertTrue(t4_prompt.endswith("Zurück zu Codex"))
+
+        # Turn 5 (toggled without sending in between): session/load of codex-sess-1, no handoff!
+        self.assertIn("session/load", turn_methods(4))
+        self.assertEqual(turn_prompt_text(4), "Ohne Zwischenwechsel")
+
+        # Verify SQLite history keeps clean user prompts (no handoff wrapper) and records 2 agentSwitch events.
+        hist = self.call(path + "/history?chatId=" + cid)
+        user_events = [row["event"] for row in hist if row["event"].get("role") == "user"]
+        self.assertEqual(
+            [e["text"] for e in user_events],
+            [
+                "Erste Codex-Aufgabe",
+                "Weiter mit Antigravity",
+                "Noch eine Antigravity-Frage",
+                "Zurück zu Codex",
+                "Ohne Zwischenwechsel",
+            ],
+        )
+        self.assertEqual([e["agent"] for e in user_events], ["codex", "antigravity", "antigravity", "codex", "codex"])
+        switches = [row["event"]["agentSwitch"] for row in hist if row["event"].get("agentSwitch")]
+        self.assertEqual(len(switches), 2)
+        self.assertEqual(
+            switches[0],
+            dict(fromAgent="codex", toAgent="antigravity", fromAuth="chatgpt", toAuth="google", resumed=False, handoff=True),
+        )
+        self.assertEqual(
+            switches[1],
+            dict(fromAgent="antigravity", toAgent="codex", fromAuth="google", toAuth="chatgpt", resumed=True, handoff=True),
+        )
+
+        # Verify usage attributes mixed-agent turns to their respective providers.
+        rep = self.call(path + "/usage?chatId=" + cid)
+        self.assertEqual(
+            [item["auth"] for item in rep["prompts"]],
+            ["chatgpt", "google", "google", "chatgpt", "chatgpt"],
+        )
+
+        # Switching auth while a turn is actively running returns 409.
+        with api.admission:
+            api.active[(p["id"], cid)] = dict(step="working", started=time.time())
+        try:
+            self.call(path + "/chats", {"chatId": cid, "auth": "google"}, 409)
+        finally:
+            with api.admission:
+                api.active.pop((p["id"], cid), None)
 
     def test_parallel_chats(self):
         from concurrent.futures import ThreadPoolExecutor

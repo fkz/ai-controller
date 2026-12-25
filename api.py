@@ -233,7 +233,7 @@ def _project_chat_meta(p):
     return meta
 
 
-USAGE_INDEX_VERSION = "1"
+USAGE_INDEX_VERSION = "2"
 USAGE_IGNORED_UPDATES = (
     "agent_message_chunk",
     "agent_thought_chunk",
@@ -473,6 +473,7 @@ def sync_usage_index():
             if e.get("usageCall"):
                 purpose = e.get("purpose") if e.get("purpose") in usage.PURPOSE_LABELS else "user"
                 model = e.get("model")
+                ev_auth = e.get("auth") if isinstance(e.get("auth"), str) and e.get("auth") in AGENTS else None
                 compacted = 1 if purpose == "compaction" else 0
                 if "stopReason" in e:
                     counts, qmodel = usage.extract_usage_counts(e)
@@ -481,17 +482,17 @@ def sync_usage_index():
                     usage_json = json.dumps(counts) if counts is not None else None
                     db.execute(
                         "INSERT INTO usage_prompts("
-                        "seq, project, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json, open, tool_ids_json"
-                        ") VALUES(?,?,?,?,?,?,0,?,?,?,0,NULL)",
-                        (seq, proj, cid, ts, model, purpose, compacted, e["stopReason"], usage_json),
+                        "seq, project, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json, open, tool_ids_json"
+                        ") VALUES(?,?,?,?,?,?,?,0,?,?,?,0,NULL)",
+                        (seq, proj, cid, ts, model, ev_auth, purpose, compacted, e["stopReason"], usage_json),
                     )
                 else:
                     close_open_prompt(key)
                     db.execute(
                         "INSERT INTO usage_prompts("
-                        "seq, project, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json, open, tool_ids_json"
-                        ") VALUES(?,?,?,?,?,?,0,?,NULL,NULL,1,'[]')",
-                        (seq, proj, cid, ts, model, purpose, compacted),
+                        "seq, project, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json, open, tool_ids_json"
+                        ") VALUES(?,?,?,?,?,?,?,0,?,NULL,NULL,1,'[]')",
+                        (seq, proj, cid, ts, model, ev_auth, purpose, compacted),
                     )
                     open_prompts[key] = dict(
                         seq=seq, model=model, tool_calls=0, compacted=compacted, tool_ids=set(), dirty=False
@@ -501,13 +502,14 @@ def sync_usage_index():
             if e.get("role") == "user":
                 purpose = usage.infer_user_purpose(e)
                 model = e.get("model")
+                ev_auth = e.get("auth") if isinstance(e.get("auth"), str) and e.get("auth") in AGENTS else None
                 compacted = 1 if purpose == "compaction" else 0
                 close_open_prompt(key)
                 db.execute(
                     "INSERT INTO usage_prompts("
-                    "seq, project, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json, open, tool_ids_json"
-                    ") VALUES(?,?,?,?,?,?,0,?,NULL,NULL,1,'[]')",
-                    (seq, proj, cid, ts, model, purpose, compacted),
+                    "seq, project, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json, open, tool_ids_json"
+                    ") VALUES(?,?,?,?,?,?,?,0,?,NULL,NULL,1,'[]')",
+                    (seq, proj, cid, ts, model, ev_auth, purpose, compacted),
                 )
                 open_prompts[key] = dict(
                     seq=seq, model=model, tool_calls=0, compacted=compacted, tool_ids=set(), dirty=False
@@ -579,15 +581,18 @@ def sync_usage_index():
 def _compute_weekly_spend_from_rows(rows, windows, all_projs):
     chat_auth_cache = {}
     totals = {k: 0.0 for k in windows}
-    for pid, cid, ts, model, usage_json in rows:
+    for pid, cid, ts, model, row_auth, usage_json in rows:
         proj = all_projs.get(pid)
         if not proj:
             continue
-        key = (pid, cid)
-        auth = chat_auth_cache.get(key)
-        if auth is None:
-            auth = chat_auth(proj, cid)
-            chat_auth_cache[key] = auth
+        if row_auth:
+            auth = row_auth
+        else:
+            key = (pid, cid)
+            auth = chat_auth_cache.get(key)
+            if auth is None:
+                auth = chat_auth(proj, cid)
+                chat_auth_cache[key] = auth
         if auth not in windows or ts < windows[auth]:
             continue
         try:
@@ -623,7 +628,7 @@ def _weekly_spend_cached(windows, all_projs, last_seq):
         return dict(cached[1])
     with db_lock:
         rows = db.execute(
-            "SELECT project, chat, ts, model, usage_json FROM usage_prompts "
+            "SELECT project, chat, ts, model, auth, usage_json FROM usage_prompts "
             "WHERE ts >= ? AND usage_json IS NOT NULL",
             (min(windows.values()),),
         ).fetchall()
@@ -675,13 +680,13 @@ def project_usage(p, chat_id=None, now=None):
         last_seq = sync_usage_index()
         if chat_id is None:
             prompt_rows = db.execute(
-                "SELECT seq, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json "
+                "SELECT seq, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json "
                 "FROM usage_prompts WHERE project=? ORDER BY seq",
                 (pid,),
             ).fetchall()
         else:
             prompt_rows = db.execute(
-                "SELECT seq, chat, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json "
+                "SELECT seq, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json "
                 "FROM usage_prompts WHERE project=? AND chat=? ORDER BY seq",
                 (pid, chat_id),
             ).fetchall()
@@ -705,7 +710,7 @@ def project_usage(p, chat_id=None, now=None):
     )
     chat_meta = _project_chat_meta(p)
     records = []
-    for seq, cid, ts, model, purpose, tool_calls, compacted, stop_reason, usage_json in prompt_rows:
+    for seq, cid, ts, model, row_auth, purpose, tool_calls, compacted, stop_reason, usage_json in prompt_rows:
         counts = None
         if usage_json is not None:
             try:
@@ -718,6 +723,7 @@ def project_usage(p, chat_id=None, now=None):
                 chatId=cid,
                 time=ts,
                 model=model,
+                auth=row_auth,
                 purpose=purpose,
                 toolCalls=tool_calls,
                 compacted=bool(compacted),
@@ -1205,6 +1211,7 @@ def init():
             chat TEXT NOT NULL,
             ts REAL NOT NULL,
             model TEXT,
+            auth TEXT,
             purpose TEXT NOT NULL,
             tool_calls INTEGER NOT NULL DEFAULT 0,
             compacted INTEGER NOT NULL DEFAULT 0,
@@ -1251,6 +1258,8 @@ def init():
 
     if "chat" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
         db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
+    if "auth" not in {row[1] for row in db.execute("PRAGMA table_info(usage_prompts)")}:
+        db.execute("ALTER TABLE usage_prompts ADD COLUMN auth TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS by_project_chat_seq ON events(project, chat, seq)")
     db.execute("CREATE INDEX IF NOT EXISTS events_by_ts ON events(ts)")
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
@@ -1418,6 +1427,7 @@ def _is_ui_event(e):
         or e.get("scriptRun")
         or e.get("cronTrigger")
         or e.get("forkedFrom")
+        or e.get("agentSwitch")
         or e.get("stopReason")
     )
 
@@ -1559,6 +1569,7 @@ def _is_message_boundary(e):
         or e.get("scriptRun")
         or e.get("cronTrigger")
         or e.get("forkedFrom")
+        or e.get("agentSwitch")
     )
 
 
@@ -4430,6 +4441,8 @@ def _scan_chat_turns(pid, cid):
     current_msg = None
     fp_counts = {}
     has_trailing = False
+    turn_auth = None
+    turn_agent = None
 
     def flush_msg():
         nonlocal current_msg
@@ -4477,6 +4490,12 @@ def _scan_chat_turns(pid, cid):
         if e.get("role") == "user":
             has_trailing = True
             turn_msgs = []
+            turn_auth = e.get("auth") if isinstance(e.get("auth"), str) and e.get("auth") in AGENTS else None
+            turn_agent = (
+                e.get("agent")
+                if e.get("agent") in ("codex", "antigravity")
+                else (AGENTS[turn_auth] if turn_auth else None)
+            )
         elif e.get("stopReason"):
             completed.append(
                 dict(
@@ -4485,6 +4504,8 @@ def _scan_chat_turns(pid, cid):
                     agent_msgs=list(turn_msgs),
                     last_agent_msg=turn_msgs[-1] if turn_msgs else None,
                     turn_index=len(completed) + 1,
+                    auth=turn_auth,
+                    agent=turn_agent,
                 )
             )
             turn_msgs = []
@@ -4575,17 +4596,6 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
         if source_cid != "main" and source_cid not in (p.get("chats") or {}):
             raise KeyError(source_cid)
         source_thread = p if source_cid == "main" else p["chats"][source_cid]
-        if source_thread.get("session"):
-            effective_source_cid = source_cid
-            effective_source_session = source_thread["session"]
-            inherited_fork = None
-        elif isinstance(source_thread.get("fork"), dict) and source_thread["fork"].get("sourceSession"):
-            inherited_fork = source_thread["fork"]
-            effective_source_cid = inherited_fork["sourceChatId"]
-            effective_source_session = inherited_fork["sourceSession"]
-        else:
-            raise Conflict("Dieser Chat hat noch keine Sitzung zum Forken.")
-
         completed_turns, has_trailing = _scan_chat_turns(pid, source_cid)
         if not completed_turns:
             raise Conflict("Dieser Chat hat noch keine abgeschlossene Antwort zum Forken.")
@@ -4604,6 +4614,29 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
             if target_turn is None:
                 raise ValueError("Kein abgeschlossener Zug an dieser Stelle gefunden.")
 
+        auth = target_turn.get("auth") or chat_auth(p, source_cid)
+        fork_agent = target_turn.get("agent") or AGENTS[auth]
+        source_sessions = _ensure_agent_sessions(p, source_cid)
+        agent_entry = source_sessions.get(fork_agent)
+        if isinstance(agent_entry, dict) and agent_entry.get("sessionId"):
+            effective_source_cid = source_cid
+            effective_source_session = agent_entry["sessionId"]
+            inherited_fork = None
+        elif source_thread.get("session") and AGENTS[chat_auth(p, source_cid)] == fork_agent:
+            effective_source_cid = source_cid
+            effective_source_session = source_thread["session"]
+            inherited_fork = None
+        elif (
+            isinstance(source_thread.get("fork"), dict)
+            and source_thread["fork"].get("sourceSession")
+            and source_thread["fork"].get("sourceAgent", AGENTS[chat_auth(p, source_cid)]) == fork_agent
+        ):
+            inherited_fork = source_thread["fork"]
+            effective_source_cid = inherited_fork["sourceChatId"]
+            effective_source_session = inherited_fork["sourceSession"]
+        else:
+            raise Conflict("Dieser Chat hat noch keine Sitzung zum Forken.")
+
         cutoff_seq = target_turn["stop_seq"]
         last_msg = target_turn["last_agent_msg"]
         target_message_id = last_msg["messageId"] if last_msg else None
@@ -4617,7 +4650,6 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
             is_at_source_end = is_latest
             source_turns_at_fork = len(completed_turns)
 
-        auth = chat_auth(p, source_cid)
         if AGENTS[auth] == "antigravity" and not target_message_id and not is_at_source_end:
             raise Conflict(
                 "Dieser ältere Antigravity-Zug enthält keine Nachrichten-ID und kann nur am Chat-Ende geforkt werden."
@@ -4634,6 +4666,8 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
         new_thread = dict(
             name=new_name,
             auth=auth,
+            lastAgent=fork_agent,
+            lastAuth=auth,
             setup=source_thread.get("setup", worker.specs.get(pid, {}).get("newChat", "worktree")),
             auto_name=False,
             createdAt=time.time(),
@@ -4641,6 +4675,7 @@ def fork_chat(pid, source_cid="main", after_seq=None, name=None):
             fork=dict(
                 sourceChatId=effective_source_cid,
                 sourceSession=effective_source_session,
+                sourceAgent=fork_agent,
                 afterSeq=cutoff_seq,
                 messageId=target_message_id,
                 messageFingerprint=target_fp,
@@ -4706,31 +4741,185 @@ def chat_auth(p, cid):
     return thread.get("auth", p.get("auth", "api-key"))
 
 
+HANDOFF_MAX_CHARS = 24000
+HANDOFF_MSG_MAX_CHARS = 4000
+
+
+def _chat_max_seq(pid, cid):
+    with db_lock:
+        return (
+            db.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE project=? AND chat=?",
+                (pid, cid),
+            ).fetchone()[0]
+            or 0
+        )
+
+
+def _ensure_agent_sessions(p, cid):
+    thread = p if cid == "main" else p["chats"][cid]
+    sessions = thread.setdefault("sessions", {})
+    legacy_sid = thread.get("session")
+    if legacy_sid and not any(
+        isinstance(v, dict) and v.get("sessionId") == legacy_sid
+        for v in sessions.values()
+    ):
+        owner = thread.get("lastAgent") or AGENTS[chat_auth(p, cid)]
+        sessions.setdefault(
+            owner,
+            {"sessionId": legacy_sid, "lastSeq": _chat_max_seq(p["id"], cid)},
+        )
+    return sessions
+
+
+def _clip_handoff_text(text, limit=HANDOFF_MSG_MAX_CHARS):
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    head = (limit * 2) // 3
+    tail = max(0, limit - head - 20)
+    return text[:head].rstrip() + "\n[… gekürzt …]\n" + (text[-tail:].lstrip() if tail else "")
+
+
+def _agent_display_name(agent):
+    return "Antigravity" if agent == "antigravity" else "Codex"
+
+
+def build_handoff_context(pid, cid, after_seq, target_agent, resumed=False, fallback_agent=None):
+    with db_lock:
+        rows = db.execute(
+            "SELECT seq, body FROM events WHERE project=? AND chat=? AND seq>? ORDER BY seq",
+            (pid, cid, after_seq),
+        ).fetchall()
+    if not rows:
+        return ""
+    entries = []
+    current_agent = fallback_agent
+    agent_chunks = []
+
+    def flush_agent():
+        if not agent_chunks:
+            return
+        text = "".join(agent_chunks).strip()
+        agent_chunks.clear()
+        if text:
+            label = _agent_display_name(current_agent) if current_agent else "Assistent"
+            entries.append((label, _clip_handoff_text(text)))
+
+    for _, body in rows:
+        try:
+            e = json.loads(body)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("vmEvent"):
+            continue
+        sw = e.get("agentSwitch")
+        if isinstance(sw, dict) and sw.get("toAgent"):
+            flush_agent()
+            current_agent = sw["toAgent"]
+            continue
+        if e.get("role") == "user":
+            flush_agent()
+            if e.get("agent") in ("codex", "antigravity"):
+                current_agent = e["agent"]
+            elif isinstance(e.get("auth"), str) and e.get("auth") in AGENTS:
+                current_agent = AGENTS[e["auth"]]
+            parts = []
+            txt = (e.get("text") or "").strip()
+            if txt:
+                parts.append(txt)
+            imgs = [
+                img.get("name") or "Bild"
+                for img in (e.get("images") or [])
+                if isinstance(img, dict)
+            ]
+            if imgs:
+                parts.append("[Anhänge: " + ", ".join(imgs) + "]")
+            if parts:
+                entries.append(("Nutzer", _clip_handoff_text("\n".join(parts))))
+            continue
+        if e.get("sessionUpdate") == "agent_message_chunk":
+            content = e.get("content")
+            if isinstance(content, dict) and content.get("type") == "text":
+                chunk = content.get("text", "")
+                if chunk:
+                    agent_chunks.append(chunk)
+            continue
+        if _is_message_boundary(e):
+            flush_agent()
+    flush_agent()
+    if not entries:
+        return ""
+
+    selected = []
+    used = 0
+    omitted = 0
+    for label, text in reversed(entries):
+        block = f"{label}:\n{text}"
+        cost = len(block) + 2
+        if selected and used + cost > HANDOFF_MAX_CHARS:
+            omitted += 1
+            continue
+        if not selected and len(block) > HANDOFF_MAX_CHARS:
+            block = _clip_handoff_text(block, HANDOFF_MAX_CHARS)
+        selected.append(block)
+        used += len(block) + 2
+    selected.reverse()
+
+    if resumed:
+        header = (
+            "[Kontext-Übergabe: Zwischenzeitliche Nachrichten eines anderen Agenten]\n"
+            "Seit deiner letzten Antwort in dieser Sitzung wurde dieser Chat im selben "
+            "Arbeitsverzeichnis mit einem anderen Agenten fortgesetzt. "
+            "Hier die zwischenzeitlichen Nachrichten:"
+        )
+    else:
+        header = (
+            "[Kontext-Übergabe aus diesem Chat]\n"
+            "Dieser Chat wird im selben Arbeitsverzeichnis mit einem anderen Agenten fortgesetzt. "
+            "Bisheriger Gesprächsverlauf:"
+        )
+    parts = [header, ""]
+    if omitted:
+        parts.append(f"[… {omitted} frühere Nachrichten ausgelassen …]")
+        parts.append("")
+    parts.append("\n\n".join(selected))
+    parts.append("")
+    parts.append("---")
+    parts.append("Aktuelle Aufgabe des Nutzers:")
+    return "\n".join(parts) + "\n"
+
+
 def can_change_auth(p, cid, last_seq=None):
     thread = p if cid == "main" else p.get("chats", {}).get(cid)
     if thread is None:
         return False
-    if thread.get("session") or thread.get("fork") or thread.get("forkedFrom"):
-        return False
-    if last_seq is not None:
-        return last_seq == 0
-    with db_lock:
-        return (
-            db.execute(
-                "SELECT 1 FROM events WHERE project=? AND chat=? LIMIT 1",
-                (p["id"], cid),
-            ).fetchone()
-            is None
-        )
+    with admission:
+        return (p["id"], cid) not in active
 
 
 def apply_chat_auth(p, cid, new_auth):
     thread = p if cid == "main" else p["chats"][cid]
+    old_auth = chat_auth(p, cid)
+    old_agent = AGENTS[old_auth]
+    new_agent = AGENTS[new_auth]
+    sessions = _ensure_agent_sessions(p, cid)
+    if thread.get("lastAgent") is None and (
+        thread.get("session") or _chat_max_seq(p["id"], cid) > 0
+    ):
+        thread["lastAgent"] = old_agent
+        thread["lastAuth"] = old_auth
     thread["auth"] = new_auth
     if cid == "main":
-        p["agent"] = AGENTS[new_auth]
-    for field in ("model", "effort", "sessionEffort", "models", "efforts", "activeMode"):
-        thread.pop(field, None)
+        p["agent"] = new_agent
+    if new_agent != old_agent:
+        for field in ("model", "effort", "sessionEffort", "models", "efforts", "activeMode"):
+            thread.pop(field, None)
+        saved = sessions.get(new_agent)
+        if isinstance(saved, dict) and saved.get("sessionId"):
+            thread["session"] = saved["sessionId"]
+        else:
+            thread.pop("session", None)
 
 
 def configure_mode(session, session_id, preference, rpc):
@@ -4784,7 +4973,18 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         with writer(pid):
             latest = projects()[pid]
             target = latest if chat_id == "main" else latest["chats"][chat_id]
-            for field in ("session", "model", "effort", "sessionEffort", "permissionMode", "activeMode", "contextUsage"):
+            for field in (
+                "session",
+                "sessions",
+                "lastAgent",
+                "lastAuth",
+                "model",
+                "effort",
+                "sessionEffort",
+                "permissionMode",
+                "activeMode",
+                "contextUsage",
+            ):
                 if field in thread:
                     target[field] = thread[field]
             if "fork" not in thread:
@@ -5138,10 +5338,44 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         )
         params = dict(cwd=worker.directory(chat_id), mcpServers=mcp_servers)
         phase(p, "session")
-        if thread.get("session"):
-            session = rpc(2, "session/load", dict(params, sessionId=thread["session"]))
-        elif thread.get("fork"):
-            fork_info = thread["fork"]
+        current_agent = AGENTS[auth]
+        sessions = _ensure_agent_sessions(p, chat_id)
+        prior_max_seq = _chat_max_seq(pid, chat_id)
+        prev_agent = thread.get("lastAgent")
+        prev_auth = thread.get("lastAuth")
+        saved_entry = sessions.get(current_agent)
+        saved_session_id = (
+            saved_entry.get("sessionId")
+            if isinstance(saved_entry, dict) and saved_entry.get("sessionId")
+            else None
+        )
+        saved_last_seq = (
+            saved_entry.get("lastSeq", 0)
+            if isinstance(saved_entry, dict) and isinstance(saved_entry.get("lastSeq"), int)
+            else 0
+        )
+        fork_info = thread.get("fork") if isinstance(thread.get("fork"), dict) else None
+        can_use_fork = bool(
+            fork_info
+            and fork_info.get("sourceSession")
+            and fork_info.get("sourceAgent", current_agent) == current_agent
+        )
+        resumed_session = False
+        handoff_prefix = ""
+        if saved_session_id:
+            session = rpc(2, "session/load", dict(params, sessionId=saved_session_id))
+            thread["session"] = saved_session_id
+            resumed_session = True
+            if prior_max_seq > saved_last_seq:
+                handoff_prefix = build_handoff_context(
+                    pid,
+                    chat_id,
+                    saved_last_seq,
+                    current_agent,
+                    resumed=True,
+                    fallback_agent=prev_agent,
+                )
+        elif can_use_fork:
             sess_caps = agent_caps.get("sessionCapabilities") or agent_caps.get("session_capabilities") or {}
             if agent_caps and sess_caps.get("fork") is None:
                 raise Conflict(f"{AGENTS[auth]} unterstützt das Forken von Sitzungen nicht.")
@@ -5155,6 +5389,21 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         else:
             session = rpc(2, "session/new", params)
             thread["session"] = session["sessionId"]
+            if fork_info is not None:
+                thread.pop("fork", None)
+            if prior_max_seq > 0:
+                handoff_prefix = build_handoff_context(
+                    pid,
+                    chat_id,
+                    0,
+                    current_agent,
+                    resumed=False,
+                    fallback_agent=prev_agent,
+                )
+        sessions[current_agent] = {
+            "sessionId": thread["session"],
+            "lastSeq": saved_last_seq if resumed_session else (prior_max_seq if can_use_fork else 0),
+        }
         initial_session = session
         option = next(
             (o for o in session.get("configOptions", []) if o["id"] == "model"), {}
@@ -5212,6 +5461,11 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         turn_purpose = "user"
         last_prompt = prompt or "[Bild]"
         stopped = False
+        switched_from = (
+            prev_agent
+            if prior_max_seq > 0 and prev_agent and prev_agent != current_agent
+            else None
+        )
         state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
         while True:
             reset_prompt_progress()
@@ -5221,17 +5475,40 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             turn_had_usage_update = False
             last_prompt = text or "[Bild]"
             current_user_prompt = last_prompt
+            if switched_from is not None:
+                record(
+                    dict(
+                        agentSwitch=dict(
+                            fromAgent=switched_from,
+                            toAgent=current_agent,
+                            fromAuth=prev_auth,
+                            toAuth=auth,
+                            resumed=resumed_session,
+                            handoff=bool(handoff_prefix),
+                        )
+                    )
+                )
+                switched_from = None
             if user_message:
-                entry = dict(role="user", text=text, model=thread["model"],
-                             effort=thread["sessionEffort"], requestId=request_id,
-                             purpose=turn_purpose)
+                entry = dict(
+                    role="user",
+                    text=text,
+                    auth=auth,
+                    agent=current_agent,
+                    model=thread["model"],
+                    effort=thread["sessionEffort"],
+                    requestId=request_id,
+                    purpose=turn_purpose,
+                )
                 if turn_images:
                     entry["images"] = turn_images
                 record(entry)
             else:
-                record(dict(usageCall=True, purpose=turn_purpose, model=thread["model"]))
+                record(dict(usageCall=True, purpose=turn_purpose, auth=auth, model=thread["model"]))
+            prompt_text = handoff_prefix + text if handoff_prefix else text
+            handoff_prefix = ""
             result = rpc(turn_id, "session/prompt", dict(
-                sessionId=thread["session"], prompt=prompt_blocks(pid, text, turn_images)))
+                sessionId=thread["session"], prompt=prompt_blocks(pid, prompt_text, turn_images)))
             record(result)
             if (
                 not turn_had_usage_update
@@ -5250,8 +5527,13 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     if est_ctx is not None:
                         state["contextUsage"] = est_ctx
                         thread["contextUsage"] = est_ctx
-            if "contextUsage" in thread:
-                persist()
+            sessions[current_agent] = {
+                "sessionId": thread["session"],
+                "lastSeq": _chat_max_seq(pid, chat_id),
+            }
+            thread["lastAgent"] = current_agent
+            thread["lastAuth"] = auth
+            persist()
             turn_id = max(10, turn_id + 1)
             request_id = None
             user_message = True
@@ -5489,7 +5771,7 @@ def public(p, catalog_cache=None, all_projects=None):
             chat_efforts = _merge_effort_maps(fallback_efforts, chat_efforts)
         chat_info.update(auth=auth, agent=AGENTS[auth], models=chat_models,
                          efforts=chat_efforts,
-                         canChangeAuth=can_change_auth(p, chat_info["id"], chat_info["lastSeq"]))
+                         canChangeAuth=not bool(chat_info.get("progress")))
         chat_info["completedAt"] = thread.get("completedAt")
         chat_info["archived"] = thread.get("archived", False)
         chat_info["savedForLater"] = thread.get("savedForLater", False)
@@ -5511,7 +5793,7 @@ def public(p, catalog_cache=None, all_projects=None):
         ):
             preview = latest_reply_preview(p, chat_info["id"])
         chat_info["lastReplyPreview"] = preview or None
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "session", "sessions", "lastAgent", "lastAuth", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
         "chats": chats,
         "models": chats[0]["models"],
         "efforts": chats[0]["efforts"],
@@ -6194,8 +6476,8 @@ class Handler(BaseHTTPRequestHandler):
                             if has_auth and requested_auth != chat_auth(p, cid):
                                 with admission:
                                     chat_busy = (pid, cid) in active
-                                if chat_busy or not can_change_auth(p, cid):
-                                    return self.reply(409, {"error": "Zugang kann nur vor der ersten Nachricht geändert werden."})
+                                if chat_busy:
+                                    return self.reply(409, {"error": "Zugang kann während eines laufenden Auftrags nicht geändert werden."})
                                 apply_chat_auth(p, cid, requested_auth)
                             if name is not None:
                                 if cid == "main":
@@ -6218,13 +6500,15 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     chat_models = list(thread.get("models", [])) or fallback_models
                     chat_efforts = _merge_effort_maps(fallback_efforts, thread.get("efforts"))
+                    with admission:
+                        chat_busy = (pid, cid) in active
                     return self.reply(200 if editing else 201, dict(id=cid, name=chat_name, auth=auth, agent=AGENTS[auth],
                                                                    models=chat_models, efforts=chat_efforts,
                                                                    model=thread.get("model"), effort=thread.get("effort"),
                                                                    suggestion=thread.get("suggestion"),
                                                                    createdAt=thread.get("createdAt"),
                                                                    lastSeq=last_seq,
-                                                                   canChangeAuth=can_change_auth(p, cid, last_seq)))
+                                                                   canChangeAuth=not chat_busy))
                 if action == "chat":
                     if cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
@@ -6235,8 +6519,6 @@ class Handler(BaseHTTPRequestHandler):
                         with writer(pid):
                             p = projects()[pid]
                             if req_auth != chat_auth(p, cid):
-                                if not can_change_auth(p, cid):
-                                    return self.reply(409, {"error": "Zugang kann nur vor der ersten Nachricht geändert werden."})
                                 apply_chat_auth(p, cid, req_auth)
                                 save(p, p["status"])
                     prompt = body.get("prompt", "")

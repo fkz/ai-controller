@@ -988,7 +988,11 @@ def connect(p, access=None, chat_id="main"):
     mode = chat_meta.get("setup", "worktree")
     fork_info = chat_meta.get("fork") if not chat_meta.get("session") else None
     fork_from = fork_info.get("sourceChatId") if isinstance(fork_info, dict) else None
-    seed_agy = bool(fork_from and p.get("auth") in ("google", "gemini-api-key"))
+    seed_agy = bool(
+        fork_from
+        and p.get("auth") in ("google", "gemini-api-key")
+        and fork_info.get("sourceAgent", "antigravity") == "antigravity"
+    )
     args = shlex.join([PREPARE, chat_id, json.dumps([repos, mode, fork_from, seed_agy])])
     subprocess.run(ssh(p, command + args),
                    check=True, timeout=300)

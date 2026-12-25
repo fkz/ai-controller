@@ -321,3 +321,28 @@ test('update_steps tool calls render human-readable checklist summary instead of
   assert.equal(fold.children[0].text,'Schritte (1/3) · Update UI')
   assert.equal(fold.children[1].text,'✓ Inspect codebase\n● Update UI\n○ Run tests')
 })
+
+test('agentSwitch renders a divider and per-turn agent labels stay accurate across switches',()=>{
+  const chunk=text=>({sessionUpdate:'agent_message_chunk',content:{type:'text',text}})
+  const rows=[
+    {seq:1,time:100,event:{role:'user',text:'Starte mit Codex',auth:'chatgpt',agent:'codex'}},
+    {seq:2,time:101,event:chunk('Codex-Antwort')},
+    {seq:3,time:102,event:{stopReason:'end_turn'}},
+    {seq:4,time:110,event:{agentSwitch:{fromAgent:'codex',toAgent:'antigravity',fromAuth:'chatgpt',toAuth:'google',resumed:false,handoff:true}}},
+    {seq:5,time:111,event:{role:'user',text:'Mach weiter',auth:'google',agent:'antigravity'}},
+    {seq:6,time:112,event:chunk('Agy-Antwort')},
+    {seq:7,time:113,event:{stopReason:'end_turn'}},
+    {seq:8,time:120,event:{agentSwitch:{fromAgent:'antigravity',toAgent:'codex',fromAuth:'google',toAuth:'chatgpt',resumed:true,handoff:true}}},
+    {seq:9,time:121,event:{role:'user',text:'Wieder zurück',auth:'chatgpt',agent:'codex'}},
+    {seq:10,time:122,event:chunk('Codex wieder da')},
+    {seq:11,time:123,event:{stopReason:'end_turn'}}
+  ]
+  const nodes=ctx.historyNodes(rows,{querySelectorAll:()=>[]})
+  const agents=nodes.filter(n=>n.cls==='agent')
+  const dividers=nodes.filter(n=>n.cls==='agent-switch-divider')
+  assert.equal(agents.length,3)
+  assert.deepEqual(Array.from(agents,a=>a.dataset.agent),['codex','antigravity','codex'])
+  assert.equal(dividers.length,2)
+  assert.equal(dividers[0].children[0].text,'Wechsel zu Antigravity · Kontext übergeben')
+  assert.equal(dividers[1].children[0].text,'Wechsel zu Codex · Sitzung fortgesetzt · Kontext übergeben')
+})

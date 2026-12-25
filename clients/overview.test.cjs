@@ -354,14 +354,35 @@ test('available auth methods filter selectors and empty chat picker switches age
   assert.deepEqual(agyLoads,['google'])
   assert.ok(renders>=2)
 
-  // Server advertising an API key adds it dynamically to both project select and empty chat picker.
+  // Server advertising an API key adds it dynamically to project select, composer select, and empty chat picker.
+  const chatAuthSelect={
+    value:'',options:[],dataset:{},hidden:false,disabled:false,
+    replaceChildren(...items){
+      this.options=items
+      if(!items.some(o=>o.value===this.value))this.value=items[0]?.value??''
+    }
+  }
+  fields.chatAuth=chatAuthSelect
+  ctx.renderChatAuth(projects[0],projects[0].chats[0],false)
+  assert.deepEqual(chatAuthSelect.options.map(o=>o.text),['Codex','Antigravity'])
+  assert.equal(chatAuthSelect.value,'google')
+  assert.equal(chatAuthSelect.disabled,false)
+
   ctx.setAvailableAuths(['chatgpt','api-key','google'])
   assert.deepEqual(methodSelect.options.map(o=>o.value),['chatgpt','api-key','google'])
   ctx.updateEmptyAuthPicker(emptyNode,projects[0],projects[0].chats[0],false)
   assert.equal(picker.children.length,3)
   assert.equal(picker.children[2].attrs['aria-pressed'],'true')
+  ctx.renderChatAuth(projects[0],projects[0].chats[0],false)
+  assert.deepEqual(chatAuthSelect.options.map(o=>o.text),['Codex · ChatGPT-Abo','Codex · OpenAI-API-Key','Antigravity'])
 
-  // Once the chat has started, the picker is hidden.
+  // Started chats can still switch agent in composer when idle, but disable while busy.
+  projects[0].chats[0].lastSeq=10
+  projects[0].chats[0].canChangeAuth=true
+  ctx.renderChatAuth(projects[0],projects[0].chats[0],false)
+  assert.equal(chatAuthSelect.disabled,false)
+  ctx.renderChatAuth(projects[0],projects[0].chats[0],true)
+  assert.equal(chatAuthSelect.disabled,true)
   projects[0].chats[0].canChangeAuth=false
   ctx.updateEmptyAuthPicker(emptyNode,projects[0],projects[0].chats[0],false)
   assert.equal(section.hidden,true)

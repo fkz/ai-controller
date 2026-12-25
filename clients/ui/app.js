@@ -252,10 +252,29 @@ function resetAvailableAuths(){
   pendingAuthSwitches.clear()
   syncProjectAuthOptions()
 }
+function shortAuthLabel(opt,options){
+  const sameAgent=options.filter(o=>o.agent===opt.agent).length
+  return sameAgent>1?opt.label:opt.title
+}
 function canEditChatAuth(p,chat){
   if(!p||!chat)return false
   if(chat.canChangeAuth!==undefined)return Boolean(chat.canChangeAuth)
-  return chat.lastSeq===0&&!chat.lastReplyAt&&!chat.forkedFrom
+  return !chat.progress
+}
+function renderChatAuth(p,chat,busy){
+  const menu=$('chatAuth')
+  if(!menu?.replaceChildren)return
+  if(!p||!chat){menu.hidden=true;return}
+  const currentAuth=chat.auth||p.auth
+  const options=authOptionsFor(currentAuth)
+  menu.hidden=!options.length
+  const sig=JSON.stringify(options.map(o=>[o.value,shortAuthLabel(o,options)]))
+  if(menu.dataset.list!==sig){
+    menu.dataset.list=sig
+    menu.replaceChildren(...options.map(o=>new Option(shortAuthLabel(o,options),o.value)))
+  }
+  menu.value=currentAuth
+  menu.disabled=Boolean(busy)||!canEditChatAuth(p,chat)
 }
 let seq = 0, config, projects = [], current, files = false, usage=false, usageScope='chat', secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
@@ -610,6 +629,7 @@ async function setChatAuth(nextAuth){
     if(typeof refreshList==='function')refreshList()
   }
 }
+$('chatAuth').onchange=()=>setChatAuth($('chatAuth').value)
 $('editChat').onclick=()=>{
   chatProject=current
   editingChat=chatId()
@@ -1277,6 +1297,7 @@ function render(){
   window.updateSpeechActions?.()
   $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   if(auth==='google'||auth==='gemini-api-key')loadAntigravityModels(auth)
+  renderChatAuth(p,chat,busy)
   renderModels({...p,...(chat||{})},busy)
   if(typeof renderContextUsage==='function')renderContextUsage(chat)
   const viewProgress=progress||(p.exclusive?p.progress:null)
@@ -1709,10 +1730,11 @@ function historyNodes(data,feed,opts=null){
     return info.content?.map(item=>item.type==='terminal'?terminal:item.content?.text??toolText(item))
       .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
   }
-  let start,first,answer,answerNode,answerStamp,chunk,previousTool
+  let start,first,answer,answerNode,answerStamp,chunk,previousTool,turnAgent=null
   function flush(){
     if(!chunk)return
     const created=message(chunk.text,'agent',chunk.time)
+    if(turnAgent)created.node.dataset.agent=turnAgent
     answer=nodes.length-1
     answerNode=created.node
     answerStamp=created.stampNode
@@ -1731,6 +1753,9 @@ function historyNodes(data,feed,opts=null){
     if(e.role==='user'){
       flush()
       if(start!=null)collapseToolRuns(first,nodes.length)
+      if(e.agent==='codex'||e.agent==='antigravity')turnAgent=e.agent
+      else if(e.auth==='google'||e.auth==='gemini-api-key')turnAgent='antigravity'
+      else if(e.auth==='chatgpt'||e.auth==='api-key')turnAgent='codex'
       message(e.text,'you',time,e.images)
       start=time
       first=nodes.length
@@ -1827,6 +1852,17 @@ function historyNodes(data,feed,opts=null){
         ?'Ausgelöst durch Cron-Job „'+t.job+'“ (Skript „'+(t.script||'')+'“)'
         :'Ausgelöst durch Skript „'+(t.script||'')+'“'
       nodes.push(el('div',label,'tool'))
+    }else if(e.agentSwitch){
+      flush()
+      const sw=e.agentSwitch
+      if(sw.toAgent==='codex'||sw.toAgent==='antigravity')turnAgent=sw.toAgent
+      const targetName=sw.toAgent==='antigravity'?'Antigravity':'Codex'
+      const suffix=sw.resumed
+        ?(sw.handoff?'Sitzung fortgesetzt · Kontext übergeben':'Sitzung fortgesetzt')
+        :(sw.handoff?'Kontext übergeben':'')
+      const box=el('div','','agent-switch-divider')
+      box.append(el('span','Wechsel zu '+targetName+(suffix?' · '+suffix:'')))
+      nodes.push(box)
     }else if(e.forkedFrom){
       flush()
       const f=e.forkedFrom

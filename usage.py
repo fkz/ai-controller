@@ -784,8 +784,9 @@ def report(
                 "compacted": purpose == "compaction",
                 "_toolIds": set(),
             }
-            if meta.get("auth"):
-                item["auth"] = meta["auth"]
+            event_auth = e.get("auth") or meta.get("auth")
+            if event_auth:
+                item["auth"] = event_auth
             if meta.get("name"):
                 item["chatName"] = meta["name"]
             prompts.append(item)
@@ -1068,8 +1069,9 @@ def report_from_records(
             "toolCalls": rec.get("toolCalls", 0),
             "compacted": bool(rec.get("compacted")),
         }
-        if meta.get("auth"):
-            item["auth"] = meta["auth"]
+        rec_auth = rec.get("auth") or meta.get("auth")
+        if rec_auth:
+            item["auth"] = rec_auth
         if meta.get("name"):
             item["chatName"] = meta["name"]
         if rec.get("stop") is not None:
