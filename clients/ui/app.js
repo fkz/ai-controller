@@ -976,7 +976,7 @@ function chatButton({p,c,rank,label,attention,draft},match,query){
   const selected=p.id===current&&c.id===chatId()
   const button=el('button','',selected?'active':'')
   if(selected)button.setAttribute('aria-current','true')
-  button.append(el('span',byStatus?p.name+' · '+c.name:c.name))
+  button.append(el('span',byStatus&&rank!==5?p.name+' · '+c.name:c.name))
   const meta=el('span',c.agent==='antigravity'?'Antigravity':c.agent==='vibe'?'Mistral Vibe':'Codex','meta')
   if(Number.isFinite(c.lastReplyAt)){
     meta.append(' · ')
@@ -1156,13 +1156,23 @@ function renderTree(){
       if(rank===5){
         const older=query?null:olderToggleButton(totalHiddenOlder,totalOlder,showOlder)
         if(!matches.length&&!older)continue
+        const byProject=new Map()
+        for(const row of matches){
+          if(!byProject.has(row.p))byProject.set(row.p,[])
+          byProject.get(row.p).push(row)
+        }
+        const groups=[...byProject].sort(([a],[b])=>a.name.localeCompare(b.name,'de',{numeric:true}))
         const toggle=el('button',heading,'more-chats')
+        const detail=groups.map(([p,chats])=>chats.length+' × '+p.name).join(' · ')
+        if(detail)toggle.append(el('span',detail))
         const content=el('div','')
         const update=()=>{
           toggle.setAttribute('aria-expanded',String(moreChatsOpen))
           content.hidden=!moreChatsOpen
           if(moreChatsOpen&&!content.children.length){
-            content.append(...matches.map(renderChatButton))
+            for(const [p,chats] of groups){
+              content.append(el('h3',p.name,'more-project'),...chats.map(renderChatButton))
+            }
             if(older)content.append(older)
           }
         }

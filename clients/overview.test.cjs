@@ -148,6 +148,14 @@ test('renderTree places drafts at the very top and newly started chats at the to
   assert.deepEqual(archived,['p1','c_new'])
   assert.equal(sections[2].children[1].children[0].text,'Alpha · Offen')
 
+  const [more,content]=sections.at(-1).children
+  assert.equal(more.children[0].text,'1 × Alpha · 1 × Beta')
+  more.onclick()
+  assert.deepEqual(content.children.map(node=>node.tag==='h3'?node.text:node.children[0].text),
+    ['Alpha','Alt','Beta','Hauptchat'])
+  more.onclick()
+  assert.equal(content.hidden,true)
+
   assert.deepEqual(summaryButtons.map(b=>b.children[0]?.text),['1 × Alpha','1 × Alpha','1 × Alpha',undefined,undefined])
   projects[1].chats.push({id:'question',progress:{question:true}},{id:'reply',completedAt:now})
   ctx.renderTree()
