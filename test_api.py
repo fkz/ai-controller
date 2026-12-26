@@ -803,6 +803,7 @@ class Lifecycle(unittest.TestCase):
         fields["lang"]["_meta"]["codex"]["isSecret"] = True
         self.assertIsNone(api.form_fields(params))
 
+    @patch.object(worker, "cloud", new=Mock(return_value={"server": {"id": 123}}))
     def test_roundtrip(self):
         self.call(token="wrong", code=401)
         pid = self.call("", {"name": "demo"}, 201)["id"]
@@ -1912,6 +1913,29 @@ class Lifecycle(unittest.TestCase):
         report = usage.report(events, 3701)
         self.assertEqual(report["vmSeconds"], 3671)
         self.assertEqual(report["vmHours"], 3)
+
+    def test_missing_vm(self):
+        pid = self.call("", {"name": "missing"}, 201)["id"]
+        p = api.projects()[pid]
+        p.update(vm=123, instance="abc", ip="192.0.2.1", last_activity=1,
+                 idle_error=True, snapshot={"files": {}})
+        api.save(p, "running")
+        with patch.object(worker, "cloud", side_effect=[
+            worker.CloudError(503), worker.CloudError(404, "not_found"), {"servers": []}
+        ]) as cloud, patch.object(worker, "backup") as backup, patch.object(
+            worker, "workspace_idle"
+        ) as idle:
+            api.sweep(api.IDLE_SECONDS + 2)
+            self.assertEqual(api.projects()[pid]["status"], "running")
+            api.sweep(api.IDLE_SECONDS + 3)
+            cloud.assert_any_call("GET", "/123")
+            idle.assert_not_called()
+            backup.assert_not_called()
+        current = api.projects()[pid]
+        self.assertEqual(current["status"], "off")
+        self.assertEqual(current["snapshot"], p["snapshot"])
+        for key in ("vm", "instance", "ip", "idle_error"):
+            self.assertNotIn(key, current)
 
     def test_idle(self):
         p = self.call("", {"name": "timer"}, 201)

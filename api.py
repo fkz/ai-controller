@@ -2272,8 +2272,24 @@ def start(p):
             sync_project_secrets(p)
 
 
+def reconcile_missing_vm(p):
+    if p["status"] != "running" or not p.get("vm") or not p.get("instance"):
+        return False
+    try:
+        worker.cloud("GET", "/" + str(p["vm"]))
+    except worker.CloudError as exc:
+        if exc.status != 404 or exc.code != "not_found":
+            raise
+        if worker.find(p) is not None:
+            raise Conflict("Inconsistent VM lookup")
+        print("VM missing, retaining last snapshot", p["id"], p["vm"], flush=True)
+        finish_stop(p)
+        return True
+    return False
+
+
 def stop(p):
-    if p["status"] == "off":
+    if p["status"] == "off" or reconcile_missing_vm(p):
         return
     if p["status"] == "starting":
         # No prompt can run before restore completes. Keep the previous snapshot.
@@ -2293,6 +2309,10 @@ def stop(p):
             p["snapshot"] = storage.publish(folder, p, history(p))
             save(p, "deleting")
     worker.remove(p)
+    finish_stop(p)
+
+
+def finish_stop(p):
     with active_chat_secret_lock:
         for key in [k for k in active_chat_secret_dirs if k[0] == p["id"]]:
             active_chat_secret_dirs.discard(key)
@@ -7006,6 +7026,8 @@ def check_idle(pid, lock, now):
         if now - p["last_activity"] < IDLE_SECONDS:
             return
         if p["status"] == "running":
+            if reconcile_missing_vm(p):
+                return
             age = worker.workspace_idle(p)
             if age < IDLE_SECONDS:
                 p["last_activity"] = now - age
