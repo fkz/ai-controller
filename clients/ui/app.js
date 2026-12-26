@@ -1394,6 +1394,16 @@ function render(){
   $('composer').hidden=!p||!inChat||!$('questionForm').hidden
   $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
   $('warning').textContent=p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':account.state==='error'?'ChatGPT-Anmeldung prüfen und erneut verbinden.':''
+  if(p?.idle_error&&p.status==='running'&&p.vm){
+    const discard=el('button','VM ohne Sicherung löschen')
+    discard.disabled=p.exclusive||actions.has(p.id)
+    discard.onclick=()=>{
+      if(project()?.id===p.id&&confirm('VM '+p.vm+' für „'+p.name+'“ bei Hetzner endgültig löschen? Es werden keine Daten übertragen. Alle Änderungen seit der letzten Sicherung gehen verloren.')){
+        action('stop',{discardVm:p.vm})
+      }
+    }
+    $('warning').append(' ',discard)
+  }
   $('warning').hidden=!$('warning').textContent
   $('account').textContent=account.state==='connected'?'ChatGPT abmelden':account.state==='pending'?'Anmeldung läuft …':account.state==='checking'?'Kontostatus wird geprüft …':'ChatGPT anmelden'
   $('account').disabled=account.state==='pending'||account.state==='checking'||!!accountRequest?.manual
@@ -5859,7 +5869,7 @@ async function action(method,body={},localImages=[]){
   const isChat=method==='chat'
   const actionKey=isChat?draftKey():p.id
   if(actions.has(actionKey))return
-  const task={started:Date.now()/1000,label:{stop:'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
+  const task={started:Date.now()/1000,label:{stop:body.discardVm?'VM wird gelöscht …':'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
   const key=draftKey()
   if(isChat){
     body.supportsQuestions=true

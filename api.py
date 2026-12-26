@@ -8164,7 +8164,18 @@ class Handler(BaseHTTPRequestHandler):
                             notify_completed = touch(pid, completed)
                 elif action in ("start", "stop"):
                     try:
-                        (start if action == "start" else stop)(p)
+                        if action == "stop" and "discardVm" in body:
+                            if (p["status"] != "running" or not p.get("idle_error")
+                                    or not p.get("vm") or body["discardVm"] != p["vm"]
+                                    or type(body["discardVm"]) is not int):
+                                raise Conflict("VM or idle warning changed")
+                            if not reconcile_missing_vm(p):
+                                if not worker.find(p):
+                                    raise Conflict("VM identity not confirmed")
+                                save(p, "deleting")
+                                stop(p)
+                        else:
+                            (start if action == "start" else stop)(p)
                     finally:
                         if action == "start":
                             touch(pid)

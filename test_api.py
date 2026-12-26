@@ -1914,6 +1914,26 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(report["vmSeconds"], 3671)
         self.assertEqual(report["vmHours"], 3)
 
+    def test_discard_after_idle_failure(self):
+        pid = self.call("", {"name": "discard"}, 201)["id"]
+        p = api.projects()[pid]
+        p.update(vm=123, instance="abc", snapshot={"files": {}})
+        api.save(p, "running")
+        path = "/" + pid + "/stop"
+        self.call(path, {"discardVm": 123}, 409)
+        p["idle_error"] = True
+        api.save(p, "running")
+        with patch.object(worker, "cloud"), patch.object(worker, "find", return_value={"id":123}), patch.object(
+            worker, "backup"
+        ) as backup, patch.object(storage, "publish") as publish, patch.object(worker, "remove") as remove:
+            self.call(path, {"discardVm": 456}, 409)
+            remove.assert_not_called()
+            self.assertEqual(self.call(path, {"discardVm": 123})["status"], "off")
+            remove.assert_called_once()
+            backup.assert_not_called()
+            publish.assert_not_called()
+        self.assertEqual(api.projects()[pid]["snapshot"], p["snapshot"])
+
     def test_missing_vm(self):
         pid = self.call("", {"name": "missing"}, 201)["id"]
         p = api.projects()[pid]
