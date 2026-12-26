@@ -4333,9 +4333,8 @@ function renderProjectScriptsView(data,p,feed){
         title.append(el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'))
         if(hasChatOverride){
           title.append(el('span',entry.chatAutoApprove?'Ohne Rückfrage (nur dieser Chat)':'Mit Rückfrage (nur dieser Chat)','secret-pill chat-scope'))
-        }else{
-          title.append(el('span',entry.autoApprove?'Ohne Rückfrage (Projekt)':'Mit Rückfrage (Projekt)','secret-pill'+(entry.autoApprove?' auto':' granted')))
         }
+        title.append(el('span',entry.autoApprove?'Ohne Rückfrage (Projekt)':entry.prefixes?.length?'Präfixe (Projekt)':'Mit Rückfrage (Projekt)','secret-pill'+(entry.autoApprove?' auto':' granted')))
         title.append(el('span','Nix','secret-pill'))
       }
       col.append(title)
@@ -4372,6 +4371,30 @@ function renderProjectScriptsView(data,p,feed){
         runToggle.onclick=()=>{runPanel.hidden=!runPanel.hidden}
         acts.append(runToggle)
 
+        const grants=[[null,'Projekt',entry.prefixes]]
+        for(const chat of chats){
+          const rules=data.prefixesByChat?.[chat.id]?.[entry.name]
+          grants.push([chat.id,'Chat „'+chatNameById.get(chat.id)+'“',rules])
+        }
+        for(const [cid,label,rules] of grants){
+          for(const prefix of rules||[]){
+            const grant=el('div','','secret-meta')
+            grant.append(el('code',label+' · Ohne Rückfrage für '+JSON.stringify(prefix)+' + weitere Argumente'))
+            const revoke=el('button','Präfix entfernen','prefix-revoke')
+            revoke.type='button'
+            revoke.onclick=async()=>{
+              revoke.disabled=true
+              try{
+                await request('/'+p.id+'/scripts',{action:'remove_prefix',name:entry.name,prefix,
+                  ...(cid?{chatId:cid}:{})})
+                lastView=''
+                refresh()
+              }catch{revoke.disabled=false}
+            }
+            grant.append(revoke)
+            col.append(grant)
+          }
+        }
         const chatAutoLabel=hasChatOverride
           ?(entry.chatAutoApprove?'Chat-Freigabe entfernen':'Projekt-Standard nutzen')
           :(entry.autoApprove?'In diesem Chat nachfragen':'Für Chat ohne Rückfrage')
@@ -4684,7 +4707,7 @@ function renderScriptQuestion(form,p,q,agent){
   card.append(el('p','Begründung: '+req.reason))
   if(req.args?.length){
     const argsRow=el('p','')
-    argsRow.append('Argumente: ',el('code',req.args.join(' ')))
+    argsRow.append('Argumente: ',el('code',JSON.stringify(req.args)))
     card.append(argsRow)
   }
   if(req.secrets?.length){
@@ -4707,6 +4730,21 @@ function renderScriptQuestion(form,p,q,agent){
   scopeSwitch.append(onceBtn,chatBtn,projBtn)
   form.append(scopeSwitch)
 
+  const args=req.args||[]
+  let prefixLength=args.length
+  const picker=el('div','')
+  const choices=el('div','','mode-switch prefix-choices')
+  const hint=el('small','')
+  const buttons=['Alle Argumente',...args.map(arg=>JSON.stringify(arg))].map((label,index)=>{
+    const button=el('button',label)
+    button.type='button'
+    button.onclick=()=>{prefixLength=index;syncScope()}
+    choices.append(button)
+    return button
+  })
+  picker.append(el('div','Bis zu welchem Argument soll die Freigabe gelten?'),choices,hint)
+  form.append(picker)
+
   const cancel=el('button','Ablehnen')
   cancel.type='button'
   const submit=el('button','Ausführen','primary')
@@ -4715,6 +4753,12 @@ function renderScriptQuestion(form,p,q,agent){
   form.append(warning,cancel,submit)
 
   function syncScope(){
+    picker.hidden=scope==='once'
+    buttons.forEach((button,index)=>button.setAttribute('aria-pressed',
+      String(index===0?prefixLength===0:index<=prefixLength)))
+    hint.textContent=prefixLength
+      ? 'Ohne Rückfrage für '+req.name+' mit '+JSON.stringify(args.slice(0,prefixLength))+' und beliebigen weiteren Argumenten.'
+      : 'Ohne Rückfrage für alle Aufrufe von '+req.name+', auch mit anderen Argumenten.'
     onceBtn.setAttribute('aria-pressed',String(scope==='once'))
     chatBtn.setAttribute('aria-pressed',String(scope==='chat'))
     projBtn.setAttribute('aria-pressed',String(scope==='project'))
@@ -4738,7 +4782,7 @@ function renderScriptQuestion(form,p,q,agent){
         id:q.id,
         chatId:q.chatId,
         action,
-        content:action==='accept'?{autoApprove:scope!=='once',scope}:{}
+        content:action==='accept'?{autoApprove:scope!=='once',scope,...(scope!=='once'&&args.length?{prefixLength}:{})}:{}
       })
       refresh()
     }catch(e){

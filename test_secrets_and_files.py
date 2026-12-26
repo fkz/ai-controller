@@ -2046,6 +2046,55 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
                 self.assertFalse(compact_runs[0]["truncated"])
                 self.assertIsInstance(compact_runs[0]["runId"], int)
 
+    def test_script_prefix_approval(self):
+        pid = self.call("", {"name": "prefix-test"}, 201)["id"]
+        other = self.call(f"/{pid}/chats", {"name": "Other"}, 201)["id"]
+        name = "example"
+        script = dict(description="Test", target="controller", secrets=[], timeout=30)
+        result = dict(target="controller", exitCode=0, timedOut=False, durationMs=1)
+
+        def answer(pid, cid, form, seconds):
+            reply = {}
+            with patch.dict(api.questions, {(pid, cid): (form, threading.Event(), reply)}):
+                body = dict(id=form["id"], chatId=cid, action="accept")
+                for invalid in (-1, 3, True, "1"):
+                    with self.assertRaises(ValueError):
+                        api.answer_question(pid, dict(body, content=dict(scope=scope, prefixLength=invalid)))
+                api.answer_question(pid, dict(body, content=dict(scope=scope, prefixLength=1)))
+            return reply
+
+        def run(cid, args, ask=False):
+            return api.mcp_run_script(pid, cid, ask, name, "Test", args)["status"]
+
+        with patch.object(scripts_store, "exists", return_value=True), \
+             patch.object(scripts_store, "get_script", return_value=script), \
+             patch.object(api, "execute_project_script", return_value=result), \
+             patch.object(api, "wait_for_answer", side_effect=answer):
+            api.enable_project_script(pid, name)
+            for scope in ("chat", "project"):
+                self.assertEqual(run("main", ["read", "a"], True), "completed")
+                self.assertEqual(run("main", ["read", "b"]), "completed")
+                for args in ([], ["reader"], ["write", "read"]):
+                    self.assertEqual(run("main", args), "denied")
+                self.assertEqual(run(other, ["read"]), "completed" if scope == "project" else "denied")
+                body = dict(action="remove_prefix", name=name, prefix=["read"])
+                if scope == "chat":
+                    body["chatId"] = "main"
+                self.call(f"/{pid}/scripts", body)
+                self.assertEqual(run("main", ["read"]), "denied")
+
+            api.update_script_prefix(pid, None, name, ["list"])
+            api.update_script_prefix(pid, None, name, ["show"])
+            api.update_script_prefix(pid, other, name, ["edit"])
+            api.set_chat_script_auto_approve(pid, "main", name, True)
+            self.assertEqual(run("main", ["anything"]), "completed")
+            for arg in ("list", "show", "edit"):
+                self.assertEqual(run(other, [arg]), "completed")
+            self.assertEqual(run(other, ["anything"]), "denied")
+            view = self.call(f"/{pid}/scripts?chatId=main")
+            self.assertEqual(view["prefixesByChat"][other][name], [["edit"]])
+            self.assertEqual(view["enabled"][0]["prefixes"], [["list"], ["show"]])
+
     def test_per_chat_script_auto_approve_overrides_mcp_and_lifecycle(self):
         p = self.call("", {"name": "chat-scripts-proj"}, 201)
         pid = p["id"]

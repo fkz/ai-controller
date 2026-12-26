@@ -431,7 +431,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
     {
       id:'sq1',
       chatId:'c1',
-      scriptRequest:{name:'deploy-site',description:'Deploy',reason:'Push build',target:'controller',secrets:[]},
+      scriptRequest:{name:'deploy-site',description:'Deploy',reason:'Push build',target:'controller',secrets:[],args:['read','file']},
     },
     'Antigravity'
   )
@@ -448,6 +448,10 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
   assert.equal(projBtn.attrs['aria-pressed'],'false')
   assert.equal(submitBtn.textContent,'Ausführen & für Chat erlauben')
 
+  const first=qBtns.find(b=>b.textContent==='"read"')
+  first.onclick()
+  assert.equal(first.attrs['aria-pressed'],'true')
+  assert.equal(qBtns.find(b=>b.textContent==='"file"').attrs['aria-pressed'],'false')
   await form.onsubmit({preventDefault(){}})
   assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{
     path:'/p1/answer',
@@ -455,7 +459,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
       id:'sq1',
       chatId:'c1',
       action:'accept',
-      content:{autoApprove:true,scope:'chat'},
+      content:{autoApprove:true,scope:'chat',prefixLength:1},
     },
   }])
 
@@ -470,6 +474,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
       {name:'deploy-site',autoApprove:false,chatAutoApprove:null,effectiveAutoApprove:false},
       {name:'check-logs',autoApprove:true,chatAutoApprove:false,effectiveAutoApprove:false},
     ],
+    prefixesByChat:{main:{'deploy-site':[['preview']]}},
     chatOverrides:{c2:{'deploy-site':true},c1:{'check-logs':false}},
     available:[
       {name:'deploy-site',description:'Deploy',target:'controller',timeout:60,secrets:[],sandbox:true,network:true},
@@ -482,6 +487,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
   const viewText=collectText(feed)
   assert.match(viewText,/Mit Rückfrage \(Projekt\)/)
   assert.match(viewText,/Mit Rückfrage \(nur dieser Chat\)/)
+  assert.match(viewText,/Hauptchat.*preview/)
   assert.match(viewText,/Chat-Ausnahmen: Analyse \(ohne Rückfrage\)/)
 
   const vBtns=findButtons(feed)
