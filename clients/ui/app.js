@@ -4350,7 +4350,7 @@ function renderProjectScriptsView(data,p,feed){
         if(hasChatOverride){
           title.append(el('span',entry.chatAutoApprove?'Ohne Rückfrage (nur dieser Chat)':'Mit Rückfrage (nur dieser Chat)','secret-pill chat-scope'))
         }
-        title.append(el('span',entry.autoApprove?'Ohne Rückfrage (Projekt)':entry.prefixes?.length?'Präfixe (Projekt)':'Mit Rückfrage (Projekt)','secret-pill'+(entry.autoApprove?' auto':' granted')))
+        title.append(el('span',entry.autoApprove?'Ohne Rückfrage (Projekt)':entry.exactArgs?.length?'Einzelfreigaben (Projekt)':entry.prefixes?.length?'Präfixe (Projekt)':'Mit Rückfrage (Projekt)','secret-pill'+(entry.autoApprove?' auto':' granted')))
         title.append(el('span','Nix','secret-pill'))
       }
       col.append(title)
@@ -4387,21 +4387,22 @@ function renderProjectScriptsView(data,p,feed){
         runToggle.onclick=()=>{runPanel.hidden=!runPanel.hidden}
         acts.append(runToggle)
 
-        const grants=[[null,'Projekt',entry.prefixes]]
+        const grants=[[null,'Projekt',entry.prefixes],[null,'Projekt',entry.exactArgs,true]]
         for(const chat of chats){
           const rules=data.prefixesByChat?.[chat.id]?.[entry.name]
-          grants.push([chat.id,'Chat „'+chatNameById.get(chat.id)+'“',rules])
+          const label='Chat „'+chatNameById.get(chat.id)+'“'
+          grants.push([chat.id,label,rules],[chat.id,label,data.exactArgsByChat?.[chat.id]?.[entry.name],true])
         }
-        for(const [cid,label,rules] of grants){
+        for(const [cid,label,rules,exact] of grants){
           for(const prefix of rules||[]){
             const grant=el('div','','secret-meta')
-            grant.append(el('code',label+' · Ohne Rückfrage für '+JSON.stringify(prefix)+' + weitere Argumente'))
-            const revoke=el('button','Präfix entfernen','prefix-revoke')
+            grant.append(el('code',label+' · '+(exact?(prefix.length?'Nur exakt '+JSON.stringify(prefix):'Nur ohne Argumente'):'Ohne Rückfrage für '+JSON.stringify(prefix)+' + weitere Argumente')))
+            const revoke=el('button',exact?'Einzelfreigabe entfernen':'Präfix entfernen','prefix-revoke')
             revoke.type='button'
             revoke.onclick=async()=>{
               revoke.disabled=true
               try{
-                await request('/'+p.id+'/scripts',{action:'remove_prefix',name:entry.name,prefix,
+                await request('/'+p.id+'/scripts',{action:exact?'remove_exact':'remove_prefix',name:entry.name,prefix,
                   ...(cid?{chatId:cid}:{})})
                 lastView=''
                 refresh()
@@ -4747,6 +4748,7 @@ function renderScriptQuestion(form,p,q,agent){
   form.append(scopeSwitch)
 
   const args=req.args||[]
+  let exact=req.supportsExact===true
   let prefixLength=args.length
   const picker=el('div','')
   const choices=el('div','','mode-switch prefix-choices')
@@ -4754,11 +4756,15 @@ function renderScriptQuestion(form,p,q,agent){
   const buttons=['Alle Argumente',...args.map(arg=>JSON.stringify(arg))].map((label,index)=>{
     const button=el('button',label)
     button.type='button'
-    button.onclick=()=>{prefixLength=index;syncScope()}
+    button.onclick=()=>{exact=false;prefixLength=index;syncScope()}
     choices.append(button)
     return button
   })
-  picker.append(el('div','Bis zu welchem Argument soll die Freigabe gelten?'),choices,hint)
+  const exactBtn=el('button','Nur dieser Aufruf')
+  exactBtn.type='button'
+  exactBtn.onclick=()=>{exact=true;syncScope()}
+  if(req.supportsExact)choices.append(exactBtn)
+  picker.append(el('div','Welche Aufrufe dürfen künftig ohne Rückfrage laufen?'),choices,hint)
   form.append(picker)
 
   const cancel=el('button','Ablehnen')
@@ -4770,9 +4776,12 @@ function renderScriptQuestion(form,p,q,agent){
 
   function syncScope(){
     picker.hidden=scope==='once'
+    exactBtn.setAttribute('aria-pressed',String(exact))
     buttons.forEach((button,index)=>button.setAttribute('aria-pressed',
-      String(index===0?prefixLength===0:index<=prefixLength)))
-    hint.textContent=prefixLength
+      String(!exact&&(index===0?prefixLength===0:index<=prefixLength))))
+    hint.textContent=exact
+      ? (args.length?'Nur mit genau diesen Argumenten in dieser Reihenfolge.':'Nur ohne Argumente.')
+      : prefixLength
       ? 'Ohne Rückfrage für '+req.name+' mit '+JSON.stringify(args.slice(0,prefixLength))+' und beliebigen weiteren Argumenten.'
       : 'Ohne Rückfrage für alle Aufrufe von '+req.name+', auch mit anderen Argumenten.'
     onceBtn.setAttribute('aria-pressed',String(scope==='once'))
@@ -4798,7 +4807,7 @@ function renderScriptQuestion(form,p,q,agent){
         id:q.id,
         chatId:q.chatId,
         action,
-        content:action==='accept'?{autoApprove:scope!=='once',scope,...(scope!=='once'&&args.length?{prefixLength}:{})}:{}
+        content:action==='accept'?{autoApprove:scope!=='once',scope,...(scope==='once'?{}:exact?{exact:true}:args.length?{prefixLength}:{})}:{}
       })
       refresh()
     }catch(e){

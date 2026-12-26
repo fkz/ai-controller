@@ -2060,7 +2060,9 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
                 for invalid in (-1, 3, True, "1"):
                     with self.assertRaises(ValueError):
                         api.answer_question(pid, dict(body, content=dict(scope=scope, prefixLength=invalid)))
-                api.answer_question(pid, dict(body, content=dict(scope=scope, prefixLength=1)))
+                self.assertTrue(form["scriptRequest"]["supportsExact"])
+                options = {"exact": True} if exact else {"prefixLength": 1}
+                api.answer_question(pid, dict(body, content=dict(scope=scope, **options)))
             return reply
 
         def run(cid, args, ask=False):
@@ -2072,6 +2074,24 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
              patch.object(api, "wait_for_answer", side_effect=answer):
             api.enable_project_script(pid, name)
             for scope in ("chat", "project"):
+                exact = True
+                for args in ([], ["read", "a"]):
+                    self.assertEqual(run("main", args, True), "completed")
+                    self.assertEqual(run("main", args), "completed")
+                    self.assertEqual(run(other, args), "completed" if scope == "project" else "denied")
+                    for changed in (args + [""], args + ["extra"], ["a", "read"], ["read"]):
+                        self.assertEqual(run("main", changed), "denied")
+                    view = self.call(f"/{pid}/scripts?chatId={other}")
+                    body = dict(action="remove_exact", name=name, prefix=args)
+                    if scope == "chat":
+                        body["chatId"] = "main"
+                        self.assertEqual(view["exactArgsByChat"]["main"][name], [args])
+                    else:
+                        self.assertEqual(view["enabled"][0]["exactArgs"], [args])
+                    self.call(f"/{pid}/scripts", body)
+                    self.assertEqual(run("main", args), "denied")
+
+                exact = False
                 self.assertEqual(run("main", ["read", "a"], True), "completed")
                 self.assertEqual(run("main", ["read", "b"]), "completed")
                 for args in ([], ["reader"], ["write", "read"]):

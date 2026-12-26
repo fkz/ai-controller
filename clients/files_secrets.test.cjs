@@ -431,7 +431,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
     {
       id:'sq1',
       chatId:'c1',
-      scriptRequest:{name:'deploy-site',description:'Deploy',reason:'Push build',target:'controller',secrets:[],args:['read','file']},
+      scriptRequest:{name:'deploy-site',description:'Deploy',reason:'Push build',target:'controller',secrets:[],supportsExact:true,args:['read','file']},
     },
     'Antigravity'
   )
@@ -448,6 +448,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
   assert.equal(projBtn.attrs['aria-pressed'],'false')
   assert.equal(submitBtn.textContent,'Ausführen & für Chat erlauben')
 
+  assert.equal(qBtns.find(b=>b.textContent==='Nur dieser Aufruf').attrs['aria-pressed'],'true')
   const first=qBtns.find(b=>b.textContent==='"read"')
   first.onclick()
   assert.equal(first.attrs['aria-pressed'],'true')
@@ -462,6 +463,15 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
       content:{autoApprove:true,scope:'chat',prefixLength:1},
     },
   }])
+
+  const empty=makeEl('form')
+  ctx.renderScriptQuestion(empty,{id:'p1'},{id:'sq2',chatId:'c1',
+    scriptRequest:{name:'status',supportsExact:true,args:[]}},'Codex')
+  findButtons(empty).find(b=>b.textContent==='Ganzes Projekt').onclick()
+  assert.match(collectText(empty),/Nur ohne Argumente/)
+  await empty.onsubmit({preventDefault(){}})
+  assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1).body.content)),
+    {autoApprove:true,scope:'project',exact:true})
 
   // 2) Scripts tab renders per-chat badges, other-chat overrides, and triggers chat_approval
   sent.length=0

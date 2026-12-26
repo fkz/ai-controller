@@ -2396,6 +2396,10 @@ def answer_question(pid, body):
                 auto_approve = bool(vals.get("autoApprove"))
                 auto_scope = "project" if auto_approve else "once"
             content = {"autoApprove": auto_approve, "scope": auto_scope}
+            if "exact" in vals:
+                if vals["exact"] is not True or not auto_approve or "prefixLength" in vals:
+                    raise ValueError("Ungültige exakte Freigabe.")
+                content["exact"] = True
             if "prefixLength" in vals:
                 length = vals["prefixLength"]
                 args = form["scriptRequest"].get("args") or []
@@ -2838,18 +2842,20 @@ def _chat_scripts_map(p):
     return result
 
 
-def update_script_prefix(pid, cid, name, prefix, *, remove=False):
+def update_script_prefix(pid, cid, name, prefix, *, remove=False, exact=False):
+    if not isinstance(prefix, list):
+        raise ValueError("Argumentliste fehlt.")
     prefix = scripts_store.validate_args(prefix)
-    if not prefix:
+    if not prefix and not exact:
         raise ValueError("Leeres Präfix.")
     with writer(pid):
         p = projects()[pid]
         cfg = p["scripts"][name]
         if cid is None:
-            rules = cfg.setdefault("prefixes", [])
+            rules = cfg.setdefault("exactArgs" if exact else "prefixes", [])
         else:
             cid = _validate_project_chat_id(p, cid)
-            rules = cfg.setdefault("chatPrefixes", {}).setdefault(cid, [])
+            rules = cfg.setdefault("chatExactArgs" if exact else "chatPrefixes", {}).setdefault(cid, [])
         if remove:
             rules.remove(prefix)
         elif prefix not in rules:
@@ -2864,10 +2870,12 @@ def script_auto_approve_info(p, cid, name, args=None):
     effective = proj_default if override is None else bool(override)
     if args is not None and not effective:
         cfg = enabled.get(name) or {}
+        exact = cfg.get("chatExactArgs", {}).get(cid, [])
         rules = cfg.get("chatPrefixes", {}).get(cid, [])
         if override is None:
+            exact = exact + cfg.get("exactArgs", [])
             rules = rules + cfg.get("prefixes", [])
-        effective = any(prefix and args[:len(prefix)] == prefix for prefix in rules)
+        effective = args in exact or any(prefix and args[:len(prefix)] == prefix for prefix in rules)
     return effective, override, proj_default
 
 
@@ -2884,6 +2892,8 @@ def _enabled_scripts_list(p, cid=None):
             entry["effectiveAutoApprove"] = proj_default if override is None else override
             if v.get("chatPrefixes", {}).get(cid):
                 entry["chatPrefixes"] = v["chatPrefixes"][cid]
+        if v.get("exactArgs"):
+            entry["exactArgs"] = v["exactArgs"]
         if v.get("prefixes"):
             entry["prefixes"] = v["prefixes"]
         out.append(entry)
@@ -2902,6 +2912,7 @@ def set_chat_script_auto_approve(pid, cid, name, auto_approve):
             raise ValueError(f"Skript „{name}“ ist für dieses Projekt nicht aktiviert.")
         proj_default = bool((enabled.get(name) or {}).get("autoApprove", False))
         enabled[name].get("chatPrefixes", {}).pop(cid, None)
+        enabled[name].get("chatExactArgs", {}).pop(cid, None)
         chat_map = dict(p.get("chatScripts") or {})
         entries = dict(chat_map.get(cid) or {})
         if auto_approve is None or auto_approve == proj_default:
@@ -2931,6 +2942,7 @@ def enable_project_script(pid, name, auto_approve=False):
         cfg = enabled.setdefault(name, {})
         cfg["autoApprove"] = flag
         cfg.pop("prefixes", None)
+        cfg.pop("exactArgs", None)
         p["scripts"] = enabled
         chat_map = _chat_scripts_map(p)
         if chat_map:
@@ -3867,6 +3879,7 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
                 "id": uuid.uuid4().hex,
                 "chatId": cid,
                 "scriptRequest": {
+                    "supportsExact": True,
                     "name": name,
                     "description": script["description"],
                     "reason": reason,
@@ -3886,7 +3899,9 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
             if reply_content.get("autoApprove"):
                 length = reply_content.get("prefixLength", 0)
                 chat_scope = reply_content.get("scope") == "chat"
-                if length:
+                if reply_content.get("exact"):
+                    update_script_prefix(pid, cid if chat_scope else None, name, clean_args, exact=True)
+                elif length:
                     update_script_prefix(pid, cid if chat_scope else None, name, clean_args[:length])
                 elif chat_scope:
                     set_chat_script_auto_approve(pid, cid, name, True)
@@ -6092,6 +6107,7 @@ def move_chat(source_pid, cid, target_pid):
                     src.pop("chatSecrets", None)
             for cfg in src.get("scripts", {}).values():
                 cfg.get("chatPrefixes", {}).pop(cid, None)
+                cfg.get("chatExactArgs", {}).pop(cid, None)
             src_chat_scripts = src.get("chatScripts")
             if isinstance(src_chat_scripts, dict) and cid in src_chat_scripts:
                 src_chat_scripts = dict(src_chat_scripts)
@@ -7620,6 +7636,14 @@ class Handler(BaseHTTPRequestHandler):
                                 }
                                 for chat in chats_list
                             },
+                            "exactArgsByChat": {
+                                chat["id"]: {
+                                    name: cfg["chatExactArgs"][chat["id"]]
+                                    for name, cfg in p.get("scripts", {}).items()
+                                    if cfg.get("chatExactArgs", {}).get(chat["id"])
+                                }
+                                for chat in chats_list
+                            },
                             "available": scripts_store.list_metadata(include_content=True),
                             "vmRunning": p["status"] == "running",
                             "chats": chats_list,
@@ -7764,10 +7788,10 @@ class Handler(BaseHTTPRequestHandler):
             if action == "scripts":
                 act = body.get("action")
                 try:
-                    if act == "remove_prefix":
+                    if act in ("remove_prefix", "remove_exact"):
                         cid = _validate_project_chat_id(p, body["chatId"]) if "chatId" in body else None
                         update_script_prefix(pid, cid, scripts_store.validate_name(body.get("name")),
-                                             body.get("prefix"), remove=True)
+                                             body.get("prefix"), remove=True, exact=act == "remove_exact")
                         return self.reply(200, {"ok": True})
                     if act == "chat_approval":
                         target_cid = _validate_project_chat_id(p, body.get("chatId"))
