@@ -127,13 +127,13 @@ test('renderTree places drafts at the very top and newly started chats at the to
   ctx.renderTree()
   assert.equal($('list').children[0].children[0].children[0].children[2].text,'Beta')
 
-  // Status view: Entwürfe first, then Neu, then Aufmerksamkeit (with .waiting), then Aktiv/Für später/Weitere.
+  // Status view: Entwürfe first, then Neu, then Aufmerksamkeit (with .waiting), then Aktiv/Für später.
   $('prompt').value=''
   draftUpdatedAt.delete('p2/b_main')
   vm.runInContext('byStatus=true;renderTree()',ctx)
   const summaryButtons=$('summary').children
   assert.deepEqual(summaryButtons.map(b=>b.text),[
-    '1 · Entwürfe','1 · Neu','1 · Aufmerksamkeit','0 · Aktiv','0 · Für später','2 · Weitere'
+    '1 · Entwürfe','1 · Neu','1 · Aufmerksamkeit','0 · Aktiv','0 · Für später'
   ])
   assert.equal(summaryButtons[0].cls,'draft')
   assert.equal(summaryButtons[2].cls,'waiting')
@@ -148,7 +148,7 @@ test('renderTree places drafts at the very top and newly started chats at the to
   assert.deepEqual(archived,['p1','c_new'])
   assert.equal(sections[2].children[1].children[0].text,'Alpha · Offen')
 
-  assert.deepEqual(summaryButtons.map(b=>b.children[0]?.text),['1 × Alpha','1 × Alpha','1 × Alpha',undefined,undefined,'1 × Beta · 1 × Alpha'])
+  assert.deepEqual(summaryButtons.map(b=>b.children[0]?.text),['1 × Alpha','1 × Alpha','1 × Alpha',undefined,undefined])
   projects[1].chats.push({id:'question',progress:{question:true}},{id:'reply',completedAt:now})
   ctx.renderTree()
   assert.equal($('summary').children[2].children[0].text,'2 × Beta · 1 × Alpha')
@@ -159,7 +159,7 @@ test('renderTree places drafts at the very top and newly started chats at the to
   projects[0].chats=projects[0].chats.filter(c=>c.id!=='c_new')
   ctx.renderTree()
   assert.deepEqual($('summary').children.map(b=>b.text),[
-    '1 · Aufmerksamkeit','0 · Aktiv','0 · Für später','3 · Weitere'
+    '1 · Aufmerksamkeit','0 · Aktiv','0 · Für später'
   ])
 })
 
@@ -572,18 +572,24 @@ test('read chats older than 1 day are hidden by default, kept when important or 
   const searchArchived=ctx.visibleProjects(projects,'alt archiviert',false,null,false,now)
   assert.equal(searchArchived.length,0)
 
-  // Status view: hides older read chats from Weitere, shows summary hint and inline toggle button.
+  // Weitere is only in the list and stays expanded across filter updates.
   vm.runInContext('byStatus=true;renderTree()',ctx)
-  const weitereJump=$('summary').children.find(b=>b.text.endsWith('Weitere'))
-  assert.equal(weitereJump.text,'1 · Weitere')
-  assert.ok(weitereJump.title.includes('4 ältere ausgeblendet'))
-  const weitereSection=$('list').children[$('list').children.length-1]
-  const statusToggle=weitereSection.children.find(c=>c.cls==='older-toggle')
+  assert.ok(!$('summary').children.some(b=>b.text.endsWith('Weitere')))
+  const more=()=>$('list').children.at(-1).children
+  const [toggle,content]=more()
+  assert.equal(toggle.text,'1 · Weitere')
+  assert.equal(toggle.attrs['aria-expanded'],'false')
+  assert.equal(content.children.length,0)
+  toggle.onclick()
+  assert.equal(content.hidden,false)
+  const statusToggle=content.children.at(-1)
   assert.equal(statusToggle.text,'4 ältere Chats anzeigen')
   statusToggle.onclick()
-  const weitereJumpOpen=$('summary').children.find(b=>b.text.endsWith('Weitere'))
-  assert.equal(weitereJumpOpen.text,'5 · Weitere')
-  const statusHide=$('list').children[$('list').children.length-1].children.find(c=>c.cls==='older-toggle')
+  assert.equal(more()[0].text,'5 · Weitere')
+  assert.equal(more()[0].attrs['aria-expanded'],'true')
+  const statusHide=more()[1].children.at(-1)
+  more()[0].onclick()
+  assert.equal(more()[1].hidden,true)
   assert.equal(statusHide.text,'Ältere Chats ausblenden')
 })
 

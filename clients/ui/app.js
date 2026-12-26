@@ -832,6 +832,7 @@ function renderQuestion(p){
 }
 
 let byStatus=false
+let moreChatsOpen=false
 function syncSearchButton(){
   const btn=$('toggleSearch')
   const filtered=!!$('chatSearch').value.trim()||$('showArchived').checked||Boolean($('showOlder')?.checked)
@@ -1150,29 +1151,41 @@ function renderTree(){
     for(const {rank,title,optional,cls} of specs){
       const matches=rows.filter(row=>row.rank===rank)
       if(optional&&!matches.length)continue
+      const heading=matches.length+' · '+title
+      const section=el('div','','children')
+      if(rank===5){
+        const older=query?null:olderToggleButton(totalHiddenOlder,totalOlder,showOlder)
+        if(!matches.length&&!older)continue
+        const toggle=el('button',heading,'more-chats')
+        const content=el('div','')
+        const update=()=>{
+          toggle.setAttribute('aria-expanded',String(moreChatsOpen))
+          content.hidden=!moreChatsOpen
+          if(moreChatsOpen&&!content.children.length){
+            content.append(...matches.map(renderChatButton))
+            if(older)content.append(older)
+          }
+        }
+        toggle.onclick=()=>{moreChatsOpen=!moreChatsOpen;update()}
+        update()
+        section.append(toggle,content)
+        sections.push(section)
+        continue
+      }
       const counts=new Map()
       for(const {p} of matches)counts.set(p,(counts.get(p)||0)+1)
-      const heading=matches.length+' · '+title
       const jump=el('button',heading,cls||'')
-      const section=el('div','','children')
-      if(!matches.length&&!(rank===5&&!query&&(totalHiddenOlder||totalOlder))){
+      if(!matches.length){
         jump.className+=' empty-status'
         section.className+=' empty-status'
       }
       const parts=Array.from(counts,([p,n])=>n+' × '+p.name)
-      if(rank===5&&!query&&!showOlder&&totalHiddenOlder>0){
-        parts.push(totalHiddenOlder===1?'1 älterer ausgeblendet':totalHiddenOlder+' ältere ausgeblendet')
-      }
       const detail=parts.join(' · ')
       if(detail)jump.append(el('span',detail))
       jump.title=detail
       jump.onclick=()=>section.scrollIntoView({block:'start'})
       summary.append(jump)
       section.append(el('h3',heading),...matches.map(renderChatButton))
-      if(rank===5&&!query){
-        const toggle=olderToggleButton(totalHiddenOlder,totalOlder,showOlder)
-        if(toggle)section.append(toggle)
-      }
       sections.push(section)
     }
     list.replaceChildren(...sections)
