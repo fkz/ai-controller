@@ -158,7 +158,6 @@ def _vibe_env(vibe_home, api_key=None):
         if k in os.environ
     }
     env["HOME"] = str(vibe_home)
-    env["VIBE_MODELS"] = worker.VIBE_MODELS
     env["VIBE_HOME"] = str(vibe_home)
     env["VIBE_TOKEN_STORE"] = "memory" if api_key is not None else "file"
     env["VIBE_TEST_DISABLE_KEYRING"] = "1"

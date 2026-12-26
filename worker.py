@@ -53,12 +53,6 @@ ANTIGRAVITY_SETUP = """    apt-get install -y curl
     chmod 755 /usr/local/bin/agy
     rm /root/agy.tar.gz"""
 # Loaded under the installation lock before Vibe ACP starts on Ubuntu workers.
-# Merge with Vibe's built-in models without rewriting per-chat config.toml.
-VIBE_MODELS = json.dumps({
-    name: {"name": name, "provider": "mistral", "alias": name}
-    for name in ("mistral-5-flash", "mistral-5-nano")
-})
-
 VIBE_SETUP = """set -eu
 if [ ! -x /usr/local/bin/vibe-acp ]; then
     export DEBIAN_FRONTEND=noninteractive
@@ -1161,8 +1155,7 @@ def connect(p, access=None, chat_id="main"):
         setup = "flock /run/vibe-install.lock sh -c " + shlex.quote(VIBE_SETUP)
         subprocess.run(ssh(p, setup), check=True, timeout=300)
         script = (
-            "export VIBE_MODELS=" + shlex.quote(VIBE_MODELS) + "\n"
-            + "export VIBE_HOME="
+            "export VIBE_HOME="
             + shlex.quote("/home/runner/.vibe-chats/" + chat_id)
             + """
         export VIBE_TEST_DISABLE_KEYRING=1

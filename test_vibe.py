@@ -379,13 +379,8 @@ class VibeWorkerTests(unittest.TestCase):
                 self.assertIn("MISTRAL_API_KEY", cmd2)
                 self.assertIn("VIBE_TOKEN_STORE=memory", cmd2)
                 for command, key in ((cmd, None), (cmd2, "dummy")):
-                    models = vibe_login._vibe_env(sec, api_key=key)["VIBE_MODELS"]
-                    self.assertIn("export VIBE_MODELS=", command)
-                    self.assertIn(models, command)
-                    for name in ("mistral-5-flash", "mistral-5-nano"):
-                        self.assertEqual(json.loads(models)[name], {
-                            "name": name, "alias": name, "provider": "mistral",
-                        })
+                    self.assertNotIn("VIBE_MODELS", command)
+                    self.assertNotIn("VIBE_MODELS", vibe_login._vibe_env(sec, api_key=key))
                 self.assertEqual(stdin_writes[-1], "sk-mistral-xyz\n")
 
     def test_prepare_copy_vibe_profile_excludes_credentials_and_copies_db(self):
