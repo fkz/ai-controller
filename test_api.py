@@ -3002,7 +3002,8 @@ class ImageTests(unittest.TestCase):
 
         calls2 = [json.loads(line) for line in proc2.stdin.getvalue().splitlines()]
         prompt2 = next(c["params"]["prompt"] for c in calls2 if c.get("method") == "session/prompt")
-        self.assertEqual(len(prompt2), 1)
+        self.assertEqual(len(prompt2), 2)
+        self.assertIn("![Beschreibung](bilder/plot.png)", prompt2[1]["text"])
         self.assertEqual(prompt2[0]["type"], "image")
         self.assertEqual(prompt2[0]["mimeType"], "image/jpeg")
         self.assertEqual(base64.b64decode(prompt2[0]["data"]), self.JPEG)

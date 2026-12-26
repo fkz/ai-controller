@@ -6821,8 +6821,15 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 record(dict(usageCall=True, purpose=turn_purpose, auth=auth, model=thread["model"]))
             prompt_text = handoff_prefix + text if handoff_prefix else text
             handoff_prefix = ""
+            blocks = prompt_blocks(pid, prompt_text, turn_images)
+            if user_message:
+                blocks.append(dict(type="text", text=(
+                    "\n\n[Hinweis der Chat-App] Wenn du ein lokales Bild zeigen möchtest, "
+                    "verwende Markdown wie ![Beschreibung](bilder/plot.png) mit dem echten "
+                    "Pfad relativ zum Arbeitsverzeichnis des Chats. Kodiere Leerzeichen als %20."
+                )))
             result = rpc(turn_id, "session/prompt", dict(
-                sessionId=thread["session"], prompt=prompt_blocks(pid, prompt_text, turn_images)))
+                sessionId=thread["session"], prompt=blocks))
             record(result)
             if (
                 not turn_had_usage_update

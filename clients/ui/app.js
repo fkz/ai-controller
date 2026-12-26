@@ -1757,6 +1757,7 @@ function historyNodes(data,feed,opts=null){
   function message(text,cls,time,images){
     const node=el('article',text||'',cls)
     if(text)renderMessage(node)
+    if(cls==='agent'&&typeof showChatImages==='function')showChatImages(node,current,chatId())
     if(images?.length){
       const strip=el('div','','message-images')
       for(const img of images){

@@ -1,5 +1,5 @@
 'use strict'
-// Local markdown-it 15.2.0 browser bundle. Never load images from chat content.
+// Local markdown-it 15.2.0 browser bundle. Keep browser image loading disabled.
 const markdown=markdownit({html:false,breaks:true,linkify:true}).disable('image')
 // Worker paths are labels only. Never hand a file URL to the client device.
 markdown.core.ruler.push('worker_files',state=>{
@@ -9,11 +9,13 @@ markdown.core.ruler.push('worker_files',state=>{
     for(const token of block.children){
       if(token.type==='link_open'){
         const href=token.attrGet('href')||''
-        file=/^file:/i.test(href)
+        file=!/^https?:/i.test(href)
         if(file){
+          const prev=block.children[block.children.indexOf(token)-1]
+          if(prev?.type==='text'&&prev.content.endsWith('!'))prev.content=prev.content.slice(0,-1)
           token.type='worker_file_open'
           token.tag='span'
-          token.attrs=[['class','worker-file'],['title',markdown.normalizeLinkText(href)]]
+          token.attrs=[['class','worker-file'],['data-path',href],['title',markdown.normalizeLinkText(href)]]
         }
       }else if(token.type==='link_close'&&file){
         token.type='worker_file_close'
@@ -23,7 +25,51 @@ markdown.core.ruler.push('worker_files',state=>{
     }
   }
 })
-markdown.validateLink=url=>/^(?:file|https?):\/\//i.test(url)
+const imagePath=/\.(?:png|jpe?g|gif|webp|bmp|ico)$/i
+markdown.validateLink=url=>/^(?:file|https?):\/\//i.test(url)||
+  (imagePath.test(url)&&(!/^[^/]*:/.test(url)||url.startsWith('sandbox:/')))
+
+function chatImagePath(href,cid){
+  let path
+  try{path=decodeURIComponent(href)}catch{return null}
+  path=path.replace(/^file:\/\/(?=\/)|^sandbox:(?=\/)/i,'')
+  const root=cid==='main'?'/home/runner/workspace/':'/home/runner/worktrees/'+cid+'/'
+  if(path.startsWith(root))path=path.slice(root.length)
+  else if(path.startsWith('/'))return null
+  path=path.replace(/^\.\//,'')
+  if(!imagePath.test(path)||/[\\:\x00-\x1f?#]/.test(path)||path.startsWith('worktrees/')||
+    path.split('/').some(part=>!part||part==='.'||part==='..'))return null
+  return cid==='main'?path:'worktrees/'+cid+'/'+path
+}
+
+function showChatImages(article,pid,cid){
+  for(const label of article.querySelectorAll('.worker-file[data-path]')){
+    const path=chatImagePath(label.dataset.path,cid)
+    if(!path)continue
+    const name=label.textContent||path.split('/').pop()
+    label.textContent=name
+    const observer=new IntersectionObserver(async entries=>{
+      if(!entries.some(entry=>entry.isIntersecting))return
+      observer.disconnect()
+      try{
+        const data=await request('/'+pid+'/file?path='+encodeURIComponent(path))
+        if(data.kind!=='image'||!/^image\/(png|jpeg|gif|webp|bmp|x-icon)$/.test(data.mime))throw Error()
+        const img=document.createElement('img')
+        img.alt=name
+        img.src='data:'+data.mime+';base64,'+data.content
+        await img.decode()
+        const button=document.createElement('button')
+        button.type='button'
+        button.className='worktree-image'
+        button.title=name
+        button.append(img)
+        button.onclick=()=>openImageLightbox(img.src,name)
+        label.replaceWith(button)
+      }catch{label.textContent=name+' (Vorschau nicht verfügbar)'}
+    })
+    observer.observe(label)
+  }
+}
 
 const markdownCache=new Map()
 function renderMessage(article){

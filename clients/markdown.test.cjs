@@ -18,7 +18,18 @@ assert.doesNotMatch(render('<script>x</script> ![x](https://example.org/img) [x]
 
 const fileLink='[app.js](file:///home/runner/worktrees/98a26386f089412ea64710ee9a67ddba/ai-controller/clients/ui/app.js)'
 const mixed=render(fileLink+' und [Doku](https://example.org)')
-assert.match(mixed,/<span class="worker-file" title="[^"]+">app\.js<\/span> und <a href="https:\/\/example.org"/)
+assert.match(mixed,/<span class="worker-file" data-path="[^"]+" title="[^"]+">app\.js<\/span> und <a href="https:\/\/example.org"/)
 assert.doesNotMatch(mixed,/href="file:|\[app\.js\]/)
 assert.match(render('`'+fileLink+'`'),/<code>\[app\.js\]/)
 assert.doesNotMatch(render('[**Test**](FILE:///tmp/a%22%20onclick=%22x)'),/href=| onclick="/)
+for(const href of ['plot.png','./plot.png','/home/runner/worktrees/abc/plot.png','sandbox:/home/runner/worktrees/abc/plot.png','file:///home/runner/worktrees/abc/plot.png']){
+  assert.equal(context.chatImagePath(href,'abc'),'worktrees/abc/plot.png')
+  for(const prefix of ['','!']){
+    const html=render(prefix+'[Plot]('+href+')')
+    assert.match(html,/^<p><span class="worker-file".*>Plot<\/span>/)
+  }
+}
+assert.equal(context.chatImagePath('/home/runner/workspace/a%20b.png','main'),'a b.png')
+for(const href of ['../x.png','%2e%2e/x.png','/home/runner/worktrees/xyz/x.png','https://example.org/a.png','worktrees/xyz/x.png','file:///tmp/x.png']){
+  assert.equal(context.chatImagePath(href,'abc'),null)
+}
