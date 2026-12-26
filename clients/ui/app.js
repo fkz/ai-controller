@@ -1097,6 +1097,23 @@ function olderToggleButton(hiddenOlder,olderCount,showOlder){
   }
   return null
 }
+function idleStart(){
+  const panel=el('section','','idle-start')
+  const check=el('div','','idle-check')
+  check.setAttribute('aria-hidden','true')
+  const actions=el('div','','idle-actions')
+  for(const [id,label,cls] of [['newVoiceChat','Aufnehmen','primary'],['newProject','Neuer Chat','idle-text']]){
+    const source=$(id)
+    if(source.hidden)continue
+    const button=el('button','',cls)
+    button.type='button'
+    button.append(source.querySelector('svg').cloneNode(true),el('span',label))
+    button.onclick=()=>source.click()
+    actions.append(button)
+  }
+  panel.append(check,el('h3','Alles erledigt'),el('p','Keine offenen Chats.'),actions)
+  return panel
+}
 function renderTree(){
   const list=$('list'), summary=$('summary')
   const query=$('chatSearch').value.trim().toLowerCase(), showArchived=$('showArchived').checked, showOlder=Boolean($('showOlder')?.checked)
@@ -1107,7 +1124,7 @@ function renderTree(){
   const groups=ordered.map(p=>p.chats
     .map(c=>chatRow(p,c)).sort(compareChats))
   const matchFor=(p,c)=>activeMatches?.get(p.id+'/'+c.id)||null
-  const signature=JSON.stringify([byStatus,query,showArchived,showOlder,searching,current,chatId(),[...expanded],[...actions.keys()],
+  const signature=JSON.stringify([byStatus,$('newVoiceChat')?.hidden,query,showArchived,showOlder,searching,current,chatId(),[...expanded],[...actions.keys()],
     ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,p.hiddenOlder||0,p.olderCount||0,groups[i].map(({c,rank,label,draft,attention,active})=>{
       const m=matchFor(p,c)
       return [c.id,c.name,c.agent,c.lastReplyAt,rank,label,draft,attention,active,m?.count||0,m?.snippet||'']
@@ -1147,8 +1164,14 @@ function renderTree(){
       {rank:5,title:'Weitere'}
     ]
     if(showArchived)specs.push({rank:6,title:'Archiviert'})
+    const idle=!query&&!showArchived&&rows.every(row=>row.rank===5)
     const sections=[]
+    if(idle){
+      summary.hidden=true
+      sections.push(idleStart())
+    }
     for(const {rank,title,optional,cls} of specs){
+      if(idle&&rank!==5)continue
       const matches=rows.filter(row=>row.rank===rank)
       if(optional&&!matches.length)continue
       const heading=matches.length+' · '+title
@@ -1162,7 +1185,8 @@ function renderTree(){
           byProject.get(row.p).push(row)
         }
         const groups=[...byProject].sort(([a],[b])=>a.name.localeCompare(b.name,'de',{numeric:true}))
-        const toggle=el('button',heading,'more-chats')
+        const readLabel=matches.length===1?'1 gelesener Chat':matches.length+' gelesene Chats'
+        const toggle=el('button',idle?(matches.length?readLabel:'Ältere Chats'):heading,'more-chats')
         const detail=groups.map(([p,chats])=>chats.length+' × '+p.name).join(' · ')
         if(detail)toggle.append(el('span',detail))
         const content=el('div','')

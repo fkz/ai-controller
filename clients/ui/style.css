@@ -626,3 +626,22 @@ nav .children button.more-chats{display:grid;grid-template-columns:minmax(0,1fr)
 .more-chats[aria-expanded=true]::after{transform:rotate(90deg)}
 article .worktree-image{display:block;max-width:100%;margin:.5em 0;padding:0;border:0;background:transparent;cursor:zoom-in}
 article .worktree-image img{display:block;max-width:100%;max-height:55vh;border-radius:8px}
+
+.idle-start{text-align:center;padding:24px 6px;max-width:480px;margin:auto}
+.idle-check{display:grid;place-items:center;margin:auto;width:64px;height:64px;background:#dff5ec;border-radius:50%;box-shadow:0 0 0 9px #f1faf6}
+.idle-check::before{content:'';width:24px;height:12px;border:solid var(--accent);border-width:0 0 4px 4px;transform:translateY(-3px) rotate(-45deg)}
+.idle-start h3{margin:20px 0 0;font-size:24px;letter-spacing:-.03em}
+.idle-start p{margin:2px 0 22px;color:var(--mute)}
+.idle-actions{display:flex;gap:12px;justify-content:center}
+.idle-actions button{flex:1;min-width:0;max-width:220px;flex-direction:column;justify-content:center;min-height:100px;border-radius:16px;margin:0;padding:12px 4px}
+.idle-actions svg{width:32px;height:32px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.idle-actions .idle-text{border:1px solid #a7d6c6;background:#edf8f4;color:var(--accent)}
+.overview .idle-start{padding-block:clamp(36px,9dvh,100px)}
+@media(max-height:600px){
+  .overview .idle-start{padding-block:16px}
+  .idle-check{display:none}
+  .idle-start h3{margin:0;font-size:21px}
+  .idle-start p{margin-bottom:12px}
+  .idle-actions button{min-height:60px;flex-direction:row}
+  .idle-actions svg{width:24px;height:24px}
+}

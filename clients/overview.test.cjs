@@ -169,6 +169,27 @@ test('renderTree places drafts at the very top and newly started chats at the to
   assert.deepEqual($('summary').children.map(b=>b.text),[
     '1 · Aufmerksamkeit','0 · Aktiv','0 · Für später'
   ])
+  const clicks=[]
+  for(const id of ['newProject','newVoiceChat']){
+    $(id).querySelector=()=>({cloneNode:()=>makeEl('svg')})
+    $(id).click=()=>clicks.push(id)
+  }
+  projects[0].chats=projects[0].chats.filter(c=>c.id!=='c_unread')
+  ctx.renderTree()
+  assert.equal($('summary').hidden,true)
+  const [start,read]=$('list').children
+  assert.equal(start.children[1].text,'Alles erledigt')
+  for(const button of start.children.at(-1).children)button.onclick()
+  assert.deepEqual(clicks,['newVoiceChat','newProject'])
+  assert.equal(read.children[0].text,'3 gelesene Chats')
+  read.children[0].onclick()
+  assert.equal(read.children[1].hidden,false)
+  $('newVoiceChat').hidden=true
+  ctx.renderTree()
+  assert.equal($('list').children[0].children.at(-1).children.length,1)
+  $('chatSearch').value='alt'
+  ctx.renderTree()
+  assert.equal($('list').children.some(c=>c.cls==='idle-start'),false)
 })
 
 test('chatButton puts agent name and reply time in one muted meta line',()=>{
