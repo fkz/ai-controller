@@ -867,11 +867,12 @@ $('chatSearch').onkeydown=e=>{
 }
 if($('showOlder'))$('showOlder').onchange=()=>{syncSearchButton();renderTree()}
 $('showArchived').onchange=()=>{syncSearchButton();renderTree()}
-$('archiveChat').onclick=async()=>{
-  const chat=selectedChat(), id=current, origin=config
+$('archiveChat').onclick=()=>toggleArchive(current,selectedChat(),$('archiveChat'))
+async function toggleArchive(id,chat,control){
   if(!chat)return
+  const origin=config
   const archived=!chat.archived
-  $('archiveChat').disabled=true
+  control.disabled=true
   try{
     await request('/'+id+'/archive',{chatId:chat.id,archived})
     if(config!==origin)return
@@ -880,7 +881,7 @@ $('archiveChat').onclick=async()=>{
     if(archived&&current===id&&chatId()===chat.id)select()
     else render()
   }catch{render()}
-  finally{$('archiveChat').disabled=false;refreshList()}
+  finally{control.disabled=false;refreshList()}
 }
 $('markRead').onclick=()=>setReplyStatus('read')
 $('saveLater').onclick=()=>setReplyStatus('later')
@@ -1120,7 +1121,18 @@ function renderTree(){
     list.replaceChildren(el('p',searching?'Suche in Nachrichten …':'Keine Chats gefunden.'))
     return
   }
-  const renderChatButton=row=>chatButton(row,matchFor(row.p,row.c),query)
+  const renderChatButton=row=>{
+    const {p,c}=row
+    const button=chatButton(row,matchFor(p,c),query)
+    if(row.rank!==1)return button
+    const wrapper=el('div','','fresh-chat')
+    const remove=el('button','Entfernen')
+    remove.title='Ins Archiv verschieben'
+    remove.setAttribute('aria-label',p.name+' · '+c.name+' entfernen und archivieren')
+    remove.onclick=()=>toggleArchive(p.id,c,remove)
+    wrapper.append(button,remove)
+    return wrapper
+  }
   if(byStatus){
     const rows=groups.flat().sort(compareChats)
     const totalHiddenOlder=ordered.reduce((sum,p)=>sum+(p.hiddenOlder||0),0)
@@ -1143,6 +1155,10 @@ function renderTree(){
       const heading=matches.length+' · '+title
       const jump=el('button',heading,cls||'')
       const section=el('div','','children')
+      if(!matches.length&&!(rank===5&&!query&&(totalHiddenOlder||totalOlder))){
+        jump.className+=' empty-status'
+        section.className+=' empty-status'
+      }
       const parts=Array.from(counts,([p,n])=>n+' × '+p.name)
       if(rank===5&&!query&&!showOlder&&totalHiddenOlder>0){
         parts.push(totalHiddenOlder===1?'1 älterer ausgeblendet':totalHiddenOlder+' ältere ausgeblendet')

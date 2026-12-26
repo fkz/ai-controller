@@ -593,3 +593,29 @@ article.you .message-images:first-child{margin-top:0}
 .prefix-choices{flex-wrap:wrap}
 .prefix-choices button,.prefix-revoke{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
 .prefix-choices button{flex:0 1 auto}
+
+nav .fresh-chat{display:flex;align-items:center;gap:4px}
+nav .fresh-chat button:first-child{min-width:0;flex:1}
+nav .fresh-chat button:last-child{width:auto;min-height:44px;color:var(--mute);font-size:13px;border:1px solid var(--stroke)}
+@media(max-width:740px){
+  aside{gap:8px;padding-block:10px}
+  #summary:not([hidden]){flex-flow:row wrap}
+  #summary button{flex:1 1 135px;text-align:center;min-height:40px;padding:6px 8px}
+  #summary .empty-status,nav .empty-status{display:none}
+  .overview nav>div.children{margin:0 0 8px;padding:4px 6px}
+}
+@media(max-width:480px){
+  .overview aside{padding-inline:10px;gap:6px}
+  .overview .aside-head .brand span{display:none}
+  .overview .aside-actions{flex:1}
+  .overview .aside-actions button{flex:1;min-width:36px;height:40px}
+  .overview #summary:not([hidden]){display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .overview #summary button{padding-inline:3px;overflow-wrap:anywhere}
+  .overview nav .children button{padding:6px}
+  .overview nav .children .meta,.overview nav .children button>time{display:inline}
+  .overview nav .children button>time{margin-left:8px}
+}
+@media(max-width:740px){
+  #summary:not([hidden]){flex-shrink:0;max-height:34dvh;overflow:auto}
+  #summary span{white-space:normal;overflow-wrap:anywhere;line-height:1.3;margin-top:2px}
+}

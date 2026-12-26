@@ -118,7 +118,7 @@ test('renderTree places drafts at the very top and newly started chats at the to
   assert.ok(firstProjHeader.children.some(ch=>ch.text==='1 Entwurf'&&ch.cls==='draft'))
   assert.ok(firstProjHeader.children.some(ch=>ch.text==='1 offen'&&ch.cls==='waiting'))
 
-  const alphaChats=projGroups[0].children[1].children.slice(0,-1).map(btn=>btn.children[0].text)
+  const alphaChats=projGroups[0].children[1].children.slice(0,-1).map(btn=>btn.cls==='fresh-chat'?btn.children[0].children[0].text:btn.children[0].text)
   assert.deepEqual(alphaChats,['Mit Entwurf','Neuer Chat','Offen','Alt'])
 
   // Typing live into the currently selected chat promotes it (and its project) immediately.
@@ -139,8 +139,20 @@ test('renderTree places drafts at the very top and newly started chats at the to
   assert.equal(summaryButtons[2].cls,'waiting')
   const sections=$('list').children
   assert.equal(sections[0].children[1].children[0].text,'Alpha · Mit Entwurf')
-  assert.equal(sections[1].children[1].children[0].text,'Alpha · Neuer Chat')
+  const fresh=sections[1].children[1]
+  assert.equal(fresh.children[0].children[0].text,'Alpha · Neuer Chat')
+  assert.equal(fresh.children[1].text,'Entfernen')
+  let archived
+  ctx.toggleArchive=(project,chat)=>{archived=[project,chat.id]}
+  fresh.children[1].onclick()
+  assert.deepEqual(archived,['p1','c_new'])
   assert.equal(sections[2].children[1].children[0].text,'Alpha · Offen')
+
+  assert.deepEqual(summaryButtons.map(b=>b.children[0]?.text),['1 × Alpha','1 × Alpha','1 × Alpha',undefined,undefined,'1 × Beta · 1 × Alpha'])
+  projects[1].chats.push({id:'question',progress:{question:true}},{id:'reply',completedAt:now})
+  ctx.renderTree()
+  assert.equal($('summary').children[2].children[0].text,'2 × Beta · 1 × Alpha')
+  projects[1].chats.splice(1)
 
   // When no drafts and no empty chats exist, Entwürfe and Neu sections are omitted.
   drafts.clear()
@@ -527,7 +539,7 @@ test('read chats older than 1 day are hidden by default, kept when important or 
   assert.deepEqual(groups.map(g=>g.children[0].children[0].children[2].text),['Alpha','Beta','Gamma'])
 
   const alphaChildren=groups[0].children[1].children
-  const alphaNames=alphaChildren.filter(c=>c.cls!=='older-toggle'&&c.cls!=='add').map(b=>b.children[0].text)
+  const alphaNames=alphaChildren.filter(c=>c.cls!=='older-toggle'&&c.cls!=='add').map(b=>b.cls==='fresh-chat'?b.children[0].children[0].text:b.children[0].text)
   assert.deepEqual(alphaNames,['Alt mit Entwurf','Alt leer','Alt ungelesen','Alt aktiv','Alt für später','Heute gelesen'])
   const alphaToggle=alphaChildren.find(c=>c.cls==='older-toggle')
   assert.equal(alphaToggle.text,'2 ältere Chats anzeigen')
