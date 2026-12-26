@@ -6144,7 +6144,8 @@ function setupMobileChat(){
   const reset=()=>{close();reveal()}
   mobile.addEventListener('change',reset)
   $('prompt').addEventListener('focus',reveal)
-  $('prompt').addEventListener('pointerdown',reveal)
+  // Moving the field on pointerdown can redirect the tap before it receives focus.
+  $('prompt').addEventListener('click',reveal)
   $('menu').addEventListener('click',reset)
   new MutationObserver(reset).observe(feed,{attributes:true,attributeFilter:['data-reading-view']})
   let distance=0, lastY=0
