@@ -1388,13 +1388,16 @@ function render(){
     moveBtn.hidden=!canShowMove
     moveBtn.disabled=moveBusy
   }
-  $('title').textContent=p&&inChat&&chat?chat.name+' · '+p.name:p?.name||'Projekte'
+  $('title').textContent=p&&inChat&&chat?chat.name:p?.name||'Projekte'
   $('tabs').hidden=$('toggle').hidden=!p
   $('feed').dataset.agent=chat?.agent||p?.agent||'codex'
   $('feed').classList.toggle('files-mode',!!p&&files)
   renderQuestion(p)
   $('composer').hidden=!p||!inChat||!$('questionForm').hidden
-  $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',stopping:'Fährt herunter',deleting:'Löschen ausstehend'})[vmStatus]:''
+  const statusLabel=({off:'Aus',running:'Aktiv',starting:'Startet',stopping:'Fährt herunter',deleting:'Löschen ausstehend'})[vmStatus]||''
+  const projectName=p&&inChat&&chat?p.name:''
+  $('status').textContent=[statusLabel,projectName].filter(Boolean).join(' · ')
+  $('status').title=projectName
   $('warning').textContent=p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':account.state==='error'?'ChatGPT-Anmeldung prüfen und erneut verbinden.':''
   if(p?.idle_error&&p.status==='running'&&p.vm){
     const discard=el('button','VM ohne Sicherung löschen')
@@ -5376,6 +5379,7 @@ function renderQuickNewChat(){
   $('title').textContent='Neuer Chat'
   $('tabs').hidden=$('toggle').hidden=true
   $('status').textContent=''
+  $('status').title=''
   $('questionForm').hidden=true
   $('turnActions').hidden=true
   if($('contextUsage'))$('contextUsage').hidden=true
