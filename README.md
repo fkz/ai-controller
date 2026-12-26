@@ -249,7 +249,43 @@ Die Verzeichnisse trennen Dateiänderungen. Alle Chats verwenden denselben Unix-
 
 Beim Stop beendet der Worker verbleibende Prozesse des Agenten und archiviert `/home/runner/workspace`, `/home/runner/worktrees` sowie `.codex`, `.gemini`, `.agy-chats` und `.vibe-chats` ohne `.codex/auth.json`, `antigravity-oauth-token*`, `.vibe-chats/*/.env*`, `oidc_tokens*`, `mcp_oauth_tokens*` und `auth_mechanism.json`. Dateien aus zusätzlichen Chats erscheinen unter `worktrees/<Chat-ID>/` in den Downloads. Die API schreibt pro Stop ein neues Verzeichnis mit `state.tgz`, `manifest.json` (inklusive Historie, Session-ID und Dateizuordnung) und regulären Workspace-Dateien unter ihrem SHA-256-Wert. Git-Interna und Symlinks bleiben im Archiv. Über SFTP kann man Dateien direkt unter `BOX_DIR/Projekt-ID/Snapshot-ID/SHA256` abrufen. Der HTTP-Download liest die gewählte Datei über den Controller von der Box und prüft sie vor der Ausgabe.
 
-Der Controller liest alle Uploads zur Prüfung zurück und speichert den letzten geprüften Stand in SQLite, bevor er die VM löscht. Bei einem Sicherungsfehler bleibt die VM bestehen. Der nächste Start prüft und entpackt das Archiv am selben Pfad. Der Client ruft ACP v1 `session/load` mit der bisherigen ID auf. Bei einem Ladefehler wird kein neuer Chat angelegt.
+Der Controller liest alle Uploads zur Prüfung zurück und speichert den letzten geprüften Stand in SQLite, bevor er die VM löscht. Bei einem Sicherungsfehler bleibt die VM bestehen. Der nächste Start prüft und entpackt das Archiv am selben Pfad. Der Client ruft ACP v1 `session/load` mit der bisherigen ID auf. Bei einem Ladefehler wird kein neuer Chat angelegt. Bei einem Codex-Ladefehler bietet die App an, die Nachricht mit einer neuen Sitzung im selben Chat erneut zu senden. Erst nach Bestätigung sendet sie den Sitzungsfingerabdruck als `recoverSession`. Der Controller übergibt einen begrenzten Textauszug aus der Verlaufsdatenbank. Dateien, Bildinhalte und interner Modellzustand werden dabei nicht rekonstruiert. Die bisherige Sitzungs-ID bleibt bis zur erfolgreichen Antwort aktiv und wird danach intern aufbewahrt.
+
+Vor dem Archivieren fordert der Worker die Prozesse von runner mit SIGTERM zum Beenden auf. Nach einer kurzen Wartezeit beendet er verbliebene Prozesse mit SIGKILL. Kann er das Prozessende nicht bestätigen, schlägt die Sicherung fehl und die VM bleibt bestehen.
+
+#### Codex-Sitzung nach einem Ladefehler prüfen
+
+Bei `session/load` zeigt die API die ersten zwölf Hexzeichen des SHA-256-Hashes der angeforderten Sitzungs-ID und, wenn erkennbar, eine Fehlerkategorie. Freitext aus dem Adapter bleibt vertraulich. Der Fingerabdruck gehört zur Agentensitzung, die Chat-ID bezeichnet den Verlauf im Controller.
+
+1. Vor Änderungen den Verlauf über `GET /projects/{id}/history?chatId=…` sichern und den vorhandenen Snapshot separat aufbewahren. Einen erneuten VM-Stopp vermeiden, bis die bisherige Sicherung geschützt ist.
+2. Auf dem Worker als runner die Kennung aus der Meldung mit dem lokalen Codex-Index und den Sitzungsdateien vergleichen. Der folgende Aufruf liest nur und gilt für das Schema mit `state_5.sqlite`.
+
+```sh
+python3 - 0123456789ab <<'PYCODE'
+import hashlib, json, sqlite3, sys
+from pathlib import Path
+root = Path.home() / ".codex"
+def matches(sid):
+    return hashlib.sha256(sid.encode()).hexdigest()[:12] == sys.argv[1]
+db = sqlite3.connect((root / "state_5.sqlite").as_uri() + "?mode=ro", uri=True)
+for sid, path, cwd in db.execute("SELECT id, rollout_path, cwd FROM threads"):
+    if matches(sid):
+        print("Index", path, "Arbeitsverzeichnis", cwd)
+for path in (root / "sessions").rglob("rollout-*.jsonl"):
+    if matches(path.stem[-36:]):
+        print("Datei", path)
+        with path.open() as f:
+            if not matches(json.loads(next(f))["payload"]["id"]):
+                raise ValueError("Abweichende Sitzungs-ID")
+            for line in f:
+                json.loads(line)
+        print("JSONL lesbar")
+PYCODE
+```
+
+3. Bei fehlenden oder beschädigten Daten eine Kopie des gesicherten Worker-Archivs isoliert unter denselben Pfaden prüfen. Index, Sitzungsdatei und Arbeitsverzeichnis zusammen prüfen und die vollständige ID mit dem Controller abgleichen. Zuerst dort `session/load` testen. Keine laufende SQLite-Datenbank überschreiben und die gespeicherte ID nicht löschen.
+4. Falls die Originaldaten fehlen, kann ein anderer verfügbarer Agent im selben Chat mit einer kompakten Übergabe weiterarbeiten. Der sichtbare Verlauf bleibt erhalten. Die Übergabe rekonstruiert den internen Codex-Zustand nur teilweise.
+
 
 - Der Stand auf der Box entspricht dem letzten erfolgreichen Stop. Die SQLite-Daten und den Worker-Schlüssel separat sichern. Es gibt keinen automatischen Reimport bei Verlust der Controller-Datenbank.
 - Für temporäre Kopien Platz für etwa das Doppelte aus Archivgröße plus entpackten Dateien vorhalten. Snapshots und unvollständige Uploads werden nicht automatisch bereinigt.

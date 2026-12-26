@@ -143,6 +143,23 @@ test('accepted prompts are not restored into the composer after a failed chat re
   await third
   context.show([{event:{role:'user',text:'Zweiter Text',requestId:secondId}}],{id:'p',name:'Demo'})
   assert.equal($('prompt').value,'Nicht angekommen')
+
+  const failure=new Error('HTTP 502 codex · session/load · ACP-Fehler -32603 · Sitzung (SHA-256) 0682c5f2076f · Datei fehlt')
+  const calls=[]
+  context.request=async(path,body)=>{
+    calls.push(body)
+    if(!body.recoverSession)throw failure
+  }
+  context.confirm=()=>false
+  await context.action('chat',{prompt:'Abbruch'})
+  assert.equal(calls.length,1)
+  assert.equal($('prompt').value,'Abbruch')
+  context.confirm=message=>message.includes('Datei fehlt')
+  await context.action('chat',{prompt:'Weiter'})
+  assert.equal(calls.length,3)
+  assert.equal(calls[2].recoverSession,'0682c5f2076f')
+  assert.equal(calls[2].requestId,calls[1].requestId)
+  assert.equal(calls[2].prompt,'Weiter')
 })
 
 test('user messages with images render attachment buttons',()=>{

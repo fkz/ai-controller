@@ -264,6 +264,53 @@ class Lifecycle(unittest.TestCase):
         subprocess.run(["/bin/sh", "-c", script], input=data + "rpc\n", text=True, check=True)
         self.assertFalse(list(root.rglob("antigravity-oauth-token*")))
 
+    def test_codex_load_error_preserves_session(self):
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = "/" + pid
+        failed = adapter("unused", "")
+        failed.stdout = io.StringIO('{"id":1,"result":{}}\n'
+            '{"id":2,"error":{"code":-32603,"message":"Internal error",'
+            '"data":{"message":"no rollout found for thread id private"}}}\n')
+        retry = adapter("original", "again")
+        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "connect", side_effect=[adapter("original", "hello"), failed, retry]):
+            self.call(path + "/chat", {"prompt": "Hi"})
+            history = self.call(path + "/history")
+            error = self.call(path + "/chat", {"prompt": "next"}, 502)["error"]
+            self.assertIn("session/load · ACP-Fehler -32603", error)
+            self.assertIn("0682c5f2076f", error)
+            self.assertIn("Sitzungsdatei nicht gefunden", error)
+            self.assertNotIn("private", error)
+            self.assertNotIn("original", error)
+            self.assertNotIn("session/new", failed.stdin.getvalue())
+            self.assertEqual(self.call(path + "/history")[:len(history)], history)
+            self.call(path + "/chat", {"prompt": "retry"})
+            load = json.loads(retry.stdin.getvalue().splitlines()[1])
+            self.assertEqual(load["method"], "session/load")
+            self.assertEqual(load["params"]["sessionId"], "original")
+
+    def test_codex_recovery_from_controller_history(self):
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = "/" + pid
+        restored = adapter("replacement", "done")
+        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "connect", side_effect=[
+                    adapter("original", "hello"), adapter("unused", ""), restored]):
+            self.call(path + "/chat", {"prompt": "previous question"})
+            history = self.call(path + "/history")
+            self.call(path + "/chat", {"prompt": "next", "recoverSession": "stale"}, 409)
+            self.assertEqual(api.projects()[pid]["session"], "original")
+            self.call(path + "/chat", {"prompt": "next", "recoverSession": "0682c5f2076f"})
+            calls = list(map(json.loads, restored.stdin.getvalue().splitlines()))
+            self.assertEqual(calls[1]["method"], "session/new")
+            prompt = calls[-1]["params"]["prompt"][0]["text"]
+            self.assertIn("previous question", prompt)
+            self.assertIn("Wiederherstellung", prompt)
+            self.assertTrue(prompt.endswith("next"))
+            self.assertEqual(self.call(path + "/history")[:len(history)], history)
+            self.assertEqual(api.projects()[pid]["session"], "replacement")
+            self.assertEqual(api.projects()[pid]["previousCodexSessions"], ["original"])
+
     def test_google_auth_error(self):
         p = self.call("", {"name": "google", "auth": "google"}, 201)
         proc = adapter("test", "unused")

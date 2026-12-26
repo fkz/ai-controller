@@ -2125,6 +2125,42 @@ class AgentError(Exception):
     """Only locally generated diagnostics, never raw agent messages."""
 
 
+def _session_fingerprint(sid):
+    return hashlib.sha256(sid.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _acp_error_hint(error, method, params):
+    # Only emit fixed labels. Adapter messages and data can contain credentials.
+    data = error.get("data")
+    fields = [error.get("message"), data]
+    if isinstance(data, dict):
+        fields.extend(data.get(key) for key in ("message", "details", "error", "cause"))
+    detail = " ".join(v[:4096].lower() for v in fields if isinstance(v, str))
+    hints = []
+    if method == "session/load":
+        sid = params.get("sessionId")
+        if isinstance(sid, str) and sid:
+            fingerprint = _session_fingerprint(sid)
+            hints.append(f"Sitzung (SHA-256) {fingerprint}")
+    for pattern, label in (
+        (r"permission denied|access denied", "Zugriff verweigert"),
+        (r"no space left|disk full", "Speicherplatz erschöpft"),
+        (r"database is locked|database is busy", "Datenbank gesperrt"),
+        (r"no such file|file not found", "Datei oder Verzeichnis fehlt"),
+        (r"no rollout found|unknown (session|thread)|(thread|session|rollout).{0,100}not found", "Sitzung oder Sitzungsdatei nicht gefunden"),
+        (r"invalid json|failed to parse|deserialize", "Daten nicht lesbar"),
+        (r"timed out|timeout", "Zeitüberschreitung"),
+        (r"unauthorized|authentication required|not logged in", "Anmeldung erforderlich"),
+    ):
+        if re.search(pattern, detail):
+            hints.append(label)
+            break
+    else:
+        if method == "session/load":
+            hints.append("Ursache unbekannt. Sitzungsdatei und Index prüfen")
+    return "".join(" · " + hint for hint in hints)
+
+
 def transcribe(audio):
     """Codex ChatGPT dictation. Keep credentials and temporary WAV data on the controller."""
     if not isinstance(audio, str):
@@ -5434,7 +5470,7 @@ def _agent_display_name(agent):
     return "Codex"
 
 
-def build_handoff_context(pid, cid, after_seq, target_agent, resumed=False, fallback_agent=None):
+def build_handoff_context(pid, cid, after_seq, target_agent, resumed=False, fallback_agent=None, recovery=False):
     with db_lock:
         rows = db.execute(
             "SELECT seq, body FROM events WHERE project=? AND chat=? AND seq>? ORDER BY seq",
@@ -5527,6 +5563,13 @@ def build_handoff_context(pid, cid, after_seq, target_agent, resumed=False, fall
             "Seit deiner letzten Antwort in dieser Sitzung wurde dieser Chat im selben "
             "Arbeitsverzeichnis mit einem anderen Agenten fortgesetzt. "
             "Hier die zwischenzeitlichen Nachrichten:"
+        )
+    elif recovery:
+        header = (
+            "[Wiederherstellung aus dem gespeicherten Chatverlauf]\n"
+            "Die vorherige Codex-Sitzung konnte nicht geladen werden. "
+            "Es folgt ein möglicherweise gekürzter Auszug als Kontext. "
+            "Prüfe den aktuellen Arbeitsstand, bevor du frühere Schritte wiederholst."
         )
     elif moved_info:
         from_name = moved_info.get("fromProjectName") or moved_info.get("fromProjectId") or "einem anderen Projekt"
@@ -6136,7 +6179,7 @@ def move_chat(source_pid, cid, target_pid):
                     src["chatScripts"] = src_chat_scripts
                 else:
                     src.pop("chatScripts", None)
-            for field in ("session", "sessions", "fork"):
+            for field in ("session", "sessions", "previousCodexSessions", "fork"):
                 thread.pop(field, None)
             thread["setup"] = worker.specs.get(target_pid, {}).get("newChat", "worktree")
             thread["movedFrom"] = {"projectId": source_pid, "projectName": src["name"]}
@@ -6236,7 +6279,7 @@ def configure_mode(session, session_id, preference, rpc, *, agent="antigravity")
     return target
 
 
-def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None, mode="auto", images=None):
+def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None, mode="auto", images=None, recover_session=None):
 
     def record(body):
         event(p, body, chat_id)
@@ -6263,6 +6306,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     thread = p if chat_id == "main" else p["chats"][chat_id]
 
     def persist():
+        # Keep the original session linked until the recovery prompt succeeds.
+        if recover_session is not None:
+            return
         # Merge only this session into the latest project, including newly added chats.
         with writer(pid):
             latest = projects()[pid]
@@ -6270,6 +6316,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             for field in (
                 "session",
                 "sessions",
+                "previousCodexSessions",
                 "lastAgent",
                 "lastAuth",
                 "model",
@@ -6609,7 +6656,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 continue
             if msg.get("id") == i:
                 if "error" in msg:
-                    code = msg["error"].get("code")
+                    error = msg["error"] if isinstance(msg["error"], dict) else {}
+                    code = error.get("code")
                     if code == -32000 and auth == "google":
                         raise account.LoginRequired(
                             "Antigravity verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
@@ -6621,7 +6669,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                             "Mistral abmelden und erneut anmelden."
                         )
                     number = code if type(code) is int else "?"
-                    raise AgentError(f"{AGENTS[auth]} · {method} · ACP-Fehler {number}")
+                    hint = _acp_error_hint(error, method, params)
+                    raise AgentError(f"{AGENTS[auth]} · {method} · ACP-Fehler {number}{hint}")
                 return msg["result"]
         raise AgentError(f"{AGENTS[auth]} · Verbindung bei {method} unterbrochen")
 
@@ -6673,7 +6722,20 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         )
         resumed_session = False
         handoff_prefix = ""
-        if saved_session_id:
+        if recover_session is not None:
+            if (current_agent != "codex" or not saved_session_id
+                    or recover_session != _session_fingerprint(saved_session_id)):
+                raise Conflict("Die Sitzung hat sich geändert. Bitte den Chat erneut öffnen.")
+            handoff_prefix = build_handoff_context(
+                pid, chat_id, 0, current_agent, fallback_agent=prev_agent, recovery=True
+            )
+            if not handoff_prefix:
+                raise Conflict("Kein gespeicherter Gesprächsverlauf für die Wiederherstellung.")
+            session = rpc(2, "session/new", params)
+            thread["session"] = session["sessionId"]
+            thread.setdefault("previousCodexSessions", []).append(saved_session_id)
+            can_use_fork = False
+        elif saved_session_id:
             session = rpc(2, "session/load", dict(params, sessionId=saved_session_id))
             thread["session"] = saved_session_id
             resumed_session = True
@@ -6850,6 +6912,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 )))
             result = rpc(turn_id, "session/prompt", dict(
                 sessionId=thread["session"], prompt=blocks))
+            recover_session = None
             record(result)
             if (
                 not turn_had_usage_update
@@ -7146,7 +7209,7 @@ def public(p, catalog_cache=None, all_projects=None):
         ):
             preview = latest_reply_preview(p, chat_info["id"])
         chat_info["lastReplyPreview"] = preview or None
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "chatSecrets", "chatScripts", "session", "sessions", "lastAgent", "lastAuth", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "chatSecrets", "chatScripts", "session", "sessions", "previousCodexSessions", "lastAgent", "lastAuth", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
         "description": p.get("description") or "",
         "chats": chats,
         "models": chats[0]["models"],
@@ -8156,7 +8219,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
                     completed = None
                     try:
-                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode, turn_images)
+                        result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode, turn_images, recover_session=body.get("recoverSession"))
                         completed = cid
                     finally:
                         invalidate_limits_cache()

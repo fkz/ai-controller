@@ -787,7 +787,22 @@ fi"""
 def backup(p, folder):
     # Stop leftover user processes before copying SQLite journals and workspace.
     cmd = """set -e
-pkill -KILL -u runner || true
+# Allow writers to flush before forcing termination. Never archive live writers.
+wait_for_exit() {
+    for attempt in 1 2 3 4 5; do
+        pgrep -u runner >/dev/null || {
+            [ "$?" = 1 ] && return 0
+            return 1
+        }
+        sleep 1
+    done
+    return 1
+}
+pkill -TERM -u runner || true
+if ! wait_for_exit; then
+    pkill -KILL -u runner || true
+    wait_for_exit || { echo "Worker processes still active" >&2; exit 1; }
+fi
 cd /home/runner
 runuser -u runner -- mkdir -p worktrees .gemini .agy-chats .vibe-chats
 runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' --exclude='antigravity-oauth-token*' --exclude='.vibe-chats/*/.env*' --exclude='oidc_tokens*' --exclude='mcp_oauth_tokens*' --exclude='auth_mechanism.json' -czf - workspace worktrees .codex .gemini .agy-chats .vibe-chats"""

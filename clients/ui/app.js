@@ -5908,7 +5908,18 @@ async function action(method,body={},localImages=[]){
     if(isChat&&localImages.length){
       body.images=await uploadDraftImages(p.id,localImages)
     }
-    await request('/'+p.id+'/'+method,body)
+    try{
+      await request('/'+p.id+'/'+method,body)
+    }catch(error){
+      const match=/codex · session\/load · ACP-Fehler .+? · Sitzung \(SHA-256\) ([a-f0-9]{12})(?: · ([^\n]+))?/i.exec(error.message)
+      if(!isChat||!match||task.accepted||key!==draftKey()||!confirm(
+        'Codex konnte die Sitzung nicht laden. Der Chatverlauf bleibt erhalten.\n'+
+        (match[2]?match[2]+'\n\n':'\n')+
+        'Neue Codex-Sitzung mit einem gekürzten Verlauf aus der Datenbank starten und diese Nachricht erneut senden? '+
+        'Interner Sitzungszustand und Dateien werden dadurch nicht wiederhergestellt.'
+      ))throw error
+      await request('/'+p.id+'/chat',{...body,recoverSession:match[1]})
+    }
     if(isChat){choices.delete(key);modeChoices.delete(key)}
   }
   catch{
