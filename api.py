@@ -2501,6 +2501,8 @@ def answer_question(pid, body):
                 )
             else:
                 raise ValueError
+            if minutes := secret_duration(values):
+                result["content"]["durationMinutes"] = minutes
         elif form.get("scriptRequest"):
             values = body.get("content")
             if body.get("action") != "accept":
@@ -2562,11 +2564,83 @@ def _validate_project_chat_id(p, cid):
     return cid
 
 
+def secret_duration(payload):
+    minutes = payload.get("durationMinutes", 0)
+    if type(minutes) is not int or minutes not in (0, 15, 60, 240, 1440):
+        raise ValueError("Ungültige Freigabedauer.")
+    return minutes
+
+
+def _set_expiry(p, scope, name, minutes=0):
+    deadlines = p.setdefault("secretExpiries", {})
+    entries = deadlines.setdefault(scope, {})
+    if minutes:
+        entries[name] = time.time() + minutes * 60
+    else:
+        entries.pop(name, None)
+    if not entries:
+        deadlines.pop(scope)
+    if not deadlines:
+        p.pop("secretExpiries")
+
+
+def _active_names(p, scope, names):
+    deadlines = p.get("secretExpiries", {}).get(scope, {})
+    now = time.time()
+    return [n for n in names if isinstance(n, str) and
+            (n not in deadlines or deadlines[n] > now)]
+
+
+def project_secret_names(p):
+    return _active_names(p, "project", p.get("secrets", []))
+
+
+def expire_secrets():
+    for pid, p in projects().items():
+        for scope, entries in p.get("secretExpiries", {}).items():
+            due = {n: t for n, t in entries.items() if t <= time.time()}
+            if not due:
+                continue
+            # Keep deadlines until VM cleanup succeeds so failed syncs retry.
+            try:
+                if scope == "project":
+                    sync_project_secrets(p)
+                else:
+                    cid = scope.removeprefix("chat:")
+                    if cid in ("main", *(p.get("chats") or {})):
+                        sync_chat_secrets(p, cid, clear=not _is_chat_active(pid, cid))
+            except Exception:
+                print("Secret cleanup failed", pid, scope, flush=True)
+                continue
+            with writer(pid):
+                latest = projects().get(pid)
+                if not latest:
+                    continue
+                grants = latest if scope == "project" else latest.get("chatSecrets", {})
+                key = "secrets" if scope == "project" else cid
+                for name, deadline in due.items():
+                    if latest.get("secretExpiries", {}).get(scope, {}).get(name) != deadline:
+                        continue
+                    _set_expiry(latest, scope, name)
+                    if name in grants.get(key, []):
+                        grants[key].remove(name)
+                save(latest, latest["status"])
+
+
+def secret_expiry_monitor():
+    while True:
+        try:
+            expire_secrets()
+        except Exception as exc:
+            print("Secret expiry check failed", type(exc).__name__, flush=True)
+        time.sleep(2)
+
+
 def _chat_secrets_map(p):
     raw = p.get("chatSecrets")
     if not isinstance(raw, dict):
         return {}
-    project_set = set(p.get("secrets", []))
+    project_set = set(project_secret_names(p))
     valid_chats = {"main", *(p.get("chats") or {}).keys()}
     result = {}
     for cid, names in raw.items():
@@ -2575,8 +2649,8 @@ def _chat_secrets_map(p):
         cleaned = sorted(
             {
                 n
-                for n in names
-                if isinstance(n, str) and n and n not in project_set
+                for n in _active_names(p, "chat:" + cid, names)
+                if n and n not in project_set
             }
         )
         if cleaned:
@@ -2594,7 +2668,7 @@ def sync_project_secrets(p):
         latest = projects().get(pid)
         if not latest or latest["status"] != "running":
             return
-        granted = secrets_store.granted_map(latest.get("secrets", []))
+        granted = secrets_store.granted_map(project_secret_names(latest))
         worker.sync_secrets(latest, granted)
 
 
@@ -2621,7 +2695,7 @@ def _chat_has_vm_secrets(pid, cid):
         return (pid, cid) in active_chat_secret_dirs
 
 
-def grant_project_secret(pid, name):
+def grant_project_secret(pid, name, *, minutes=0):
     name = secrets_store.validate_name(name)
     if not secrets_store.exists(name):
         raise KeyError(name)
@@ -2630,6 +2704,7 @@ def grant_project_secret(pid, name):
         p = projects()[pid]
         current = set(p.get("secrets", []))
         current.add(name)
+        _set_expiry(p, "project", name, minutes)
         p["secrets"] = sorted(current)
         chat_map = p.get("chatSecrets")
         if isinstance(chat_map, dict):
@@ -2639,6 +2714,7 @@ def grant_project_secret(pid, name):
                     continue
                 if name in names:
                     affected_chats.append(cid)
+                    _set_expiry(p, "chat:" + cid, name)
                 remaining = sorted({n for n in names if isinstance(n, str) and n != name})
                 if remaining:
                     updated[cid] = remaining
@@ -2652,7 +2728,7 @@ def grant_project_secret(pid, name):
         for cid in affected_chats:
             if _is_chat_active(pid, cid) or _chat_has_vm_secrets(pid, cid):
                 sync_chat_secrets(p, cid)
-    return p["secrets"]
+    return project_secret_names(p)
 
 
 def revoke_project_secret(pid, name):
@@ -2661,21 +2737,23 @@ def revoke_project_secret(pid, name):
         p = projects()[pid]
         current = set(p.get("secrets", []))
         current.discard(name)
+        _set_expiry(p, "project", name)
         p["secrets"] = sorted(current)
         save(p, p["status"])
     if p["status"] == "running":
         sync_project_secrets(p)
-    return p["secrets"]
+    return project_secret_names(p)
 
 
-def grant_chat_secret(pid, cid, name, *, force_sync=False):
+def grant_chat_secret(pid, cid, name, *, minutes=0, force_sync=False):
     name = secrets_store.validate_name(name)
     if not secrets_store.exists(name):
         raise KeyError(name)
     with writer(pid):
         p = projects()[pid]
         cid = _validate_project_chat_id(p, cid)
-        if name not in p.get("secrets", []):
+        if name not in project_secret_names(p):
+            _set_expiry(p, "chat:" + cid, name, minutes)
             chat_map = dict(p.get("chatSecrets") or {})
             current = set(chat_map.get(cid) or [])
             current.add(name)
@@ -2696,6 +2774,7 @@ def revoke_chat_secret(pid, cid, name):
         chat_map = dict(p.get("chatSecrets") or {})
         current = set(chat_map.get(cid) or [])
         current.discard(name)
+        _set_expiry(p, "chat:" + cid, name)
         if current:
             chat_map[cid] = sorted(current)
         else:
@@ -2769,7 +2848,7 @@ def list_server_secrets_public():
     usage_by_secret = {}
     chat_usage_by_secret = {}
     for pid, p in all_projects.items():
-        for name in p.get("secrets", []):
+        for name in project_secret_names(p):
             usage_by_secret.setdefault(name, []).append(
                 {"id": pid, "name": p["name"]}
             )
@@ -2799,7 +2878,7 @@ def list_server_secrets_public():
 
 def mcp_list_secrets(pid, cid="main"):
     p = projects()[pid]
-    project_set = set(p.get("secrets", []))
+    project_set = set(project_secret_names(p))
     chat_set = set(chat_secret_names(p, cid))
     chat_dir = secrets_store.chat_secrets_dir(cid)
     items = secrets_store.list_metadata()
@@ -2850,7 +2929,7 @@ def mcp_request_secret(pid, cid, forms, name, reason):
     reason = " ".join(reason.split())[:500]
     with secret_prompt_locks.setdefault((pid, cid), threading.Lock()):
         p = projects()[pid]
-        project_set = set(p.get("secrets", []))
+        project_set = set(project_secret_names(p))
         chat_set = set(chat_secret_names(p, cid))
         chat_dir = secrets_store.chat_secrets_dir(cid)
         if name in project_set and secrets_store.exists(name):
@@ -2919,10 +2998,10 @@ def mcp_request_secret(pid, cid, forms, name, reason):
         else:
             chosen_name = choice["name"]
         if scope == "project":
-            grant_project_secret(pid, chosen_name)
+            grant_project_secret(pid, chosen_name, minutes=secret_duration(choice))
             target_path = f"{secrets_store.VM_SECRETS_DIR}/{chosen_name}"
         else:
-            grant_chat_secret(pid, cid, chosen_name, force_sync=True)
+            grant_chat_secret(pid, cid, chosen_name, minutes=secret_duration(choice), force_sync=True)
             target_path = f"{chat_dir}/{chosen_name}"
         event(
             p,
@@ -7311,12 +7390,12 @@ def public(p, catalog_cache=None, all_projects=None):
         ):
             preview = latest_reply_preview(p, chat_info["id"])
         chat_info["lastReplyPreview"] = preview or None
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "chatSecrets", "chatScripts", "session", "sessions", "previousCodexSessions", "lastAgent", "lastAuth", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "secretExpiries", "chatSecrets", "chatScripts", "session", "sessions", "previousCodexSessions", "lastAgent", "lastAuth", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
         "description": p.get("description") or "",
         "chats": chats,
         "models": chats[0]["models"],
         "efforts": chats[0]["efforts"],
-        "secrets": sorted(p.get("secrets", [])),
+        "secrets": sorted(project_secret_names(p)),
         "scripts": sorted((p.get("scripts") or {}).keys()),
         "permissionGrants": list(p.get("permissionGrants") or []),
         **({"status": "stopping"} if stopping else {}),
@@ -7791,8 +7870,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(
                         200,
                         {
-                            "granted": sorted(p.get("secrets", [])),
+                            "granted": sorted(project_secret_names(p)),
                             "chatId": req_cid,
+                            "secretExpiries": p.get("secretExpiries", {}),
                             "chatGranted": list(chat_grants.get(req_cid, [])),
                             "chatGrants": chat_grants,
                             "chats": chats_list,
@@ -7892,21 +7972,22 @@ class Handler(BaseHTTPRequestHandler):
                         target_cid = _validate_project_chat_id(p, raw_cid)
                     else:
                         target_cid = None
+                    minutes = secret_duration(body)
                     if act == "grant":
                         if use_chat:
-                            chat_granted = grant_chat_secret(pid, target_cid, body.get("name"))
+                            chat_granted = grant_chat_secret(pid, target_cid, body.get("name"), minutes=minutes)
                             latest_p = projects()[pid]
                             return self.reply(
                                 200,
                                 {
-                                    "granted": sorted(latest_p.get("secrets", [])),
+                                    "granted": sorted(project_secret_names(latest_p)),
                                     "chatId": target_cid,
                                     "chatGranted": chat_granted,
                                     "chatGrants": _chat_secrets_map(latest_p),
                                     "scope": "chat",
                                 },
                             )
-                        granted = grant_project_secret(pid, body.get("name"))
+                        granted = grant_project_secret(pid, body.get("name"), minutes=minutes)
                         latest_p = projects()[pid]
                         return self.reply(
                             200,
@@ -7923,7 +8004,7 @@ class Handler(BaseHTTPRequestHandler):
                             return self.reply(
                                 200,
                                 {
-                                    "granted": sorted(latest_p.get("secrets", [])),
+                                    "granted": sorted(project_secret_names(latest_p)),
                                     "chatId": target_cid,
                                     "chatGranted": chat_granted,
                                     "chatGrants": _chat_secrets_map(latest_p),
@@ -7949,13 +8030,13 @@ class Handler(BaseHTTPRequestHandler):
                         secrets_store.set_secret(name, data, desc)
                         del data
                         if use_chat:
-                            chat_granted = grant_chat_secret(pid, target_cid, name)
+                            chat_granted = grant_chat_secret(pid, target_cid, name, minutes=minutes)
                             sync_running_projects_for_secret(name)
                             latest_p = projects()[pid]
                             return self.reply(
                                 201,
                                 {
-                                    "granted": sorted(latest_p.get("secrets", [])),
+                                    "granted": sorted(project_secret_names(latest_p)),
                                     "chatId": target_cid,
                                     "chatGranted": chat_granted,
                                     "chatGrants": _chat_secrets_map(latest_p),
@@ -7963,7 +8044,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "scope": "chat",
                                 },
                             )
-                        granted = grant_project_secret(pid, name)
+                        granted = grant_project_secret(pid, name, minutes=minutes)
                         sync_running_projects_for_secret(name)
                         latest_p = projects()[pid]
                         return self.reply(
@@ -8402,4 +8483,5 @@ if __name__ == "__main__":
     server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
     threading.Thread(target=monitor, daemon=True).start()
     threading.Thread(target=cron_monitor, daemon=True).start()
+    threading.Thread(target=secret_expiry_monitor, daemon=True).start()
     server.serve_forever()

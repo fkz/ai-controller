@@ -232,7 +232,7 @@ test('formatServerSecretMeta and secret views display associated projects and sc
     lastView:'',
   })
   vm.runInContext(part('function formatBytes','let fileBrowser='),ctx)
-  vm.runInContext(part('function renderProjectSecretsView','function renderSecretQuestion'),ctx)
+  vm.runInContext(part('function secretDuration','function renderSecretQuestion'),ctx)
   vm.runInContext(part('let serverSecrets=','async function loadServerSecrets'),ctx)
 
   assert.equal(
@@ -332,7 +332,7 @@ test('renderSecretQuestion defaults to chat scope and toggles between chat and p
     request:async(path,body)=>{sent.push({path,body});return {}},
     refresh(){},
   })
-  vm.runInContext(part('function renderSecretQuestion','function scriptSecretEnvName'),ctx)
+  vm.runInContext(part('function secretDuration','function scriptSecretEnvName'),ctx)
 
   const form=makeEl('form')
   ctx.renderSecretQuestion(
@@ -370,7 +370,9 @@ test('renderSecretQuestion defaults to chat scope and toggles between chat and p
   assert.equal(submitBtn.textContent,'Für dieses Projekt freigeben')
   assert.match(collectText(form),/\/home\/runner\/\.secrets\/api-key/)
 
-  // Submitting sends chosen scope
+  const duration=form.children.find(c=>c.textContent==='Freigabedauer ').lastChild
+  assert.match(collectText(duration),/1 Stunde/)
+  duration.value='60'
   await form.onsubmit({preventDefault(){}})
   assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{
     path:'/p1/answer',
@@ -378,7 +380,7 @@ test('renderSecretQuestion defaults to chat scope and toggles between chat and p
       id:'q1',
       chatId:'c9',
       action:'accept',
-      content:{mode:'grant_existing',name:'api-key',scope:'project'},
+      content:{mode:'grant_existing',name:'api-key',scope:'project',durationMinutes:60},
     },
   }])
 })

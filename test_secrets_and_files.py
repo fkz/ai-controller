@@ -168,6 +168,31 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.call("/secrets", {"action": "delete", "name": "signing.p12"})
             self.assertFalse(secrets_store.exists("signing.p12"))
 
+    def test_timed_secrets(self):
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = f"/{pid}/secrets"
+        for scope in ("project", "chat"):
+            payload = dict(action="create_and_grant", name=scope, scope=scope,
+                           chatId="main", content="value", durationMinutes=60)
+            self.call(path, payload, 201)
+        self.call(path, dict(action="grant", name="chat", durationMinutes=-1), 400)
+        view = self.call(path)
+        self.assertEqual(view["chatGranted"], ["chat"])
+        self.assertEqual(view["granted"], ["project"])
+        p = api.projects()[pid]
+        api.save(p, "running")
+        with patch.object(api.time, "time", return_value=time.time()+3601), \
+                patch.object(worker, "sync_secrets") as project, \
+                patch.object(worker, "sync_chat_secrets") as chat:
+            self.assertEqual(api.chat_secret_names(p, "main"), [])
+            self.assertEqual(api.project_secret_names(p), [])
+            api.expire_secrets()
+            self.assertEqual(project.call_args.args[-1], {})
+            self.assertEqual(chat.call_args.args[-1], {})
+        self.assertNotIn("secretExpiries", api.projects()[pid])
+        self.assertEqual(self.call(path)["chatGranted"], [])
+        self.assertEqual(self.call(path)["granted"], [])
+
     def test_project_secret_grant_revoke_and_sync(self):
         p = self.call("", {"name": "demo"}, 201)
         pid = p["id"]

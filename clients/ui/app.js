@@ -3658,6 +3658,19 @@ function paintFilesView(p,feed){
   if(focused){search.focus();if(pos!=null)search.setSelectionRange(pos,pos)}
 }
 
+function secretDuration(parent){
+  const label=el('label','Freigabedauer ')
+  const select=el('select','')
+  for(const [minutes,text] of [[0,'Unbefristet'],[15,'15 Minuten'],[60,'1 Stunde'],[240,'4 Stunden'],[1440,'24 Stunden']]){
+    const option=el('option',text)
+    option.value=String(minutes)
+    select.append(option)
+  }
+  label.append(select)
+  parent.append(label)
+  return ()=>select.value && select.value!=='0'?{durationMinutes:Number(select.value)}:{}
+}
+
 function renderProjectSecretsView(data,p,feed){
   const wrap=el('div','','secrets-view')
   const dir=data.directory||'/home/runner/.secrets'
@@ -3683,6 +3696,11 @@ function renderProjectSecretsView(data,p,feed){
   )
   const pill=el('span',data.vmRunning?'VM aktiv · Sofort synchronisiert':'VM aus · Übertragung beim Start','source-badge'+(data.vmRunning?' live':''))
   banner.append(info,pill)
+  const duration=secretDuration(banner)
+  function showExpiry(title,scope,name){
+    const until=data.secretExpiries?.[scope]?.[name]
+    if(until)title.append(el('span','Bis '+new Date(until*1000).toLocaleString('de-DE'),'secret-pill'))
+  }
   wrap.append(banner)
 
   const chatSec=el('section','','secrets-section')
@@ -3696,6 +3714,7 @@ function renderProjectSecretsView(data,p,feed){
       const col=el('div','','secret-info')
       const title=el('div','','secret-title')
       title.append(el('strong',name),el('span','Nur dieser Chat','secret-pill chat-scope'))
+      showExpiry(title,'chat:'+activeChatId,name)
       if(item?.readonly)title.append(el('span','Server','secret-pill'))
       col.append(title)
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
@@ -3722,7 +3741,7 @@ function renderProjectSecretsView(data,p,feed){
       promote.onclick=async()=>{
         promote.disabled=true
         try{
-          await request('/'+p.id+'/secrets',{action:'grant',scope:'project',name})
+          await request('/'+p.id+'/secrets',{action:'grant',...duration(),scope:'project',name})
           lastView=''
           refresh()
         }catch{promote.disabled=false}
@@ -3755,6 +3774,7 @@ function renderProjectSecretsView(data,p,feed){
       const col=el('div','','secret-info')
       const title=el('div','','secret-title')
       title.append(el('strong',name),el('span','Ganzes Projekt','secret-pill granted'))
+      showExpiry(title,'project',name)
       if(item?.readonly)title.append(el('span','Server','secret-pill'))
       col.append(title)
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
@@ -3810,6 +3830,7 @@ function renderProjectSecretsView(data,p,feed){
       const col=el('div','','secret-info')
       const title=el('div','','secret-title')
       title.append(el('strong',entry.name),el('span','Chat: '+entry.cname,'secret-pill chat-scope'))
+      showExpiry(title,'chat:'+entry.cid,entry.name)
       col.append(title)
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
       const acts=el('div','','secret-actions')
@@ -3855,7 +3876,7 @@ function renderProjectSecretsView(data,p,feed){
       grantChat.onclick=async()=>{
         grantChat.disabled=true
         try{
-          await request('/'+p.id+'/secrets',{action:'grant',scope:'chat',chatId:activeChatId,name:item.name})
+          await request('/'+p.id+'/secrets',{action:'grant',...duration(),scope:'chat',chatId:activeChatId,name:item.name})
           lastView=''
           refresh()
         }catch{grantChat.disabled=false}
@@ -3865,7 +3886,7 @@ function renderProjectSecretsView(data,p,feed){
       grantProj.onclick=async()=>{
         grantProj.disabled=true
         try{
-          await request('/'+p.id+'/secrets',{action:'grant',scope:'project',name:item.name})
+          await request('/'+p.id+'/secrets',{action:'grant',...duration(),scope:'project',name:item.name})
           lastView=''
           refresh()
         }catch{grantProj.disabled=false}
@@ -3990,7 +4011,7 @@ function renderProjectSecretsView(data,p,feed){
         content=valArea.value
         if(!content)throw Error('Bitte einen Wert eingeben.')
       }
-      const payload={action:'create_and_grant',scope:createScope,name,description,content,encoding}
+      const payload={action:'create_and_grant',...duration(),scope:createScope,name,description,content,encoding}
       if(createScope==='chat')payload.chatId=activeChatId
       await request('/'+p.id+'/secrets',payload)
       valArea.value=''
@@ -4149,6 +4170,7 @@ function renderSecretQuestion(form,p,q,agent){
   }
 
   syncScopeUI()
+  const duration=secretDuration(form)
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
   form.append(warning,cancel,submit)
@@ -4160,7 +4182,7 @@ function renderSecretQuestion(form,p,q,agent){
     if(action==='accept'){
       try{
         if(mode==='grant_existing'){
-          content={mode:'grant_existing',name:existingSelect?existingSelect.value:req.name,scope}
+          content={...duration(),mode:'grant_existing',name:existingSelect?existingSelect.value:req.name,scope}
         }else{
           const name=nameInput.value.trim()
           if(!name)throw Error('Bitte einen Secret-Namen angeben.')
@@ -4173,7 +4195,7 @@ function renderSecretQuestion(form,p,q,agent){
             value=valArea.value
             if(!value)throw Error('Bitte einen Secret-Wert eingeben.')
           }
-          content={mode:'create_and_grant',name,description,content:value,encoding,scope}
+          content={...duration(),mode:'create_and_grant',name,description,content:value,encoding,scope}
         }
       }catch(e){
         warning.textContent=e.message
