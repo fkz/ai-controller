@@ -226,7 +226,7 @@ function renderModels(p,busy){
   const key=JSON.stringify([menu.value,levels,label])
   if(level.dataset.list!==key){
     level.dataset.list=key
-    level.replaceChildren(new Option(menu.value?label:'Modell wählen',''),
+    level.replaceChildren(new Option(menu.value?label:'Denken: Standard',''),
       ...levels.map(v=>new Option('Denken: '+(effortNames[v]||v),v)))
   }
   const effort=choices.get(draftKey())?.effort??p.effort

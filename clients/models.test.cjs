@@ -53,7 +53,7 @@ test('new Antigravity chat loads Antigravity model catalog and unlocks model and
   assert.equal($('model').disabled,true)
   assert.equal($('model').options[0].text,'Modelle werden geladen …')
   assert.equal($('effort').disabled,true)
-  assert.equal($('effort').options[0].text,'Modell wählen')
+  assert.equal($('effort').options[0].text,'Denken: Standard')
 
   resolveAgy({
     'gemini-4-neon':['low','high','xhigh'],
@@ -68,7 +68,7 @@ test('new Antigravity chat loads Antigravity model catalog and unlocks model and
   assert.deepEqual($('model').options.map(o=>o.value),['','gemini-4-neon','gemini-4-hydrogen'])
   assert.equal($('model').options[0].text,'Standard')
   assert.equal($('effort').disabled,true)
-  assert.equal($('effort').options[0].text,'Modell wählen')
+  assert.equal($('effort').options[0].text,'Denken: Standard')
 
   // Selecting a model unlocks the thought-level selector immediately.
   $('model').value='gemini-4-neon'
