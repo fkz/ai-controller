@@ -319,10 +319,32 @@ header #chatActions button,header #editChat,header #regenTitle,header #moveChat{
 header #regenTitle,header #moveChat{display:grid;place-items:center}
 header #regenTitle svg,header #moveChat svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
 header #regenTitle.spinning svg{animation:spin 1s linear infinite}
+.header-name,.header-actions{display:contents}
+#moreChat{display:none}
+header #status{order:1}
+header #toggle{order:2}
+@media(max-width:740px){
+  header{position:relative;gap:6px;padding:5px 7px;min-height:54px;flex-shrink:0}
+  header #menu,#moreChat{padding:0;width:36px;height:36px}
+  .header-name{display:block;flex:1;min-width:0}
+  header h2{font-size:15px}
+  header #status{display:block;line-height:16px}
+  header #status:not(:empty)::before{content:'';display:inline-block;background:currentColor;width:7px;height:7px;border-radius:50%;margin-right:5px}
+  header #status.active::before{background:var(--accent)}
+  header #toggle{order:0;padding:6px;min-height:36px;max-width:none;white-space:nowrap;font-size:12px}
+  header:has(#editChat:not([hidden])) #moreChat{display:block;font-size:23px;line-height:1}
+  #moreChat[aria-expanded=true]{background:#e4f4ee;color:var(--accent)}
+  .header-actions{display:none;position:absolute;z-index:4;right:7px;top:calc(100% - 4px);max-height:calc(100dvh - 65px);overflow:auto;background:var(--bg);border:1px solid var(--stroke);border-radius:14px;padding:5px;box-shadow:0 6px 24px #17243126}
+  #moreChat[aria-expanded=true]+.header-actions{display:block}
+  header #headerActions button{display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 12px;width:100%;height:44px;background:transparent;border:0;font-size:14px}
+  header #headerActions button:is(:hover,:focus-visible){background:var(--panel)}
+  header #chatActions span{display:inline}
+  header #headerActions button:not(#chatActions button)::after{content:attr(aria-label)}
+  header #headerActions #editChat{font-size:18px}
+  header #editChat::after{font-size:14px}
+  .reading-chat #tabs,.reading-chat #composer .options{display:none}
+}
 @media(max-width:520px){
-  header{gap:4px;padding-inline:6px;flex-wrap:wrap}
-  header h2{min-width:60px}
-  header #toggle{padding-inline:6px}
   #replyStatus{padding-inline:10px;gap:5px}
   #replyStatus button{padding:6px 3px;font-size:13px}
 }
@@ -531,8 +553,10 @@ nav{min-height:110px}
 
 .message-images{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 article.you .message-images:first-child{margin-top:0}
-.chat-image{padding:0;border:1px solid #a8d5c6;border-radius:10px;overflow:hidden;background:#d4eae2;max-width:220px;min-width:72px;min-height:52px;display:grid;place-items:center}
-.chat-image img{display:block;max-width:220px;max-height:220px;object-fit:cover}
+.chat-image,article .worktree-image{display:inline-grid;place-items:center;vertical-align:middle;padding:0;border:1px solid var(--stroke);border-radius:10px;overflow:hidden;background:var(--panel);width:min(164px,46vw);max-width:100%;height:128px;cursor:zoom-in;font-size:12px;color:var(--mute);overflow-wrap:anywhere;grid-template:100% / 100%}
+.message-images{max-width:100%}
+.message-images .chat-image:not(:only-child),.message-images .worktree-image:not(:only-child){width:min(112px,28vw);height:min(112px,28vw)}
+.chat-image img,article .worktree-image img{display:block;width:100%;height:100%;object-fit:contain}
 .chat-image-label{font-size:12px;color:var(--mute);padding:8px 10px;overflow-wrap:anywhere}
 
 #imagePicker,#shareTarget{width:min(94%,620px);max-height:calc(100dvh - 32px);overflow:auto}
@@ -622,8 +646,6 @@ nav .children button.more-chats{display:grid;grid-template-columns:minmax(0,1fr)
 .more-project{overflow-wrap:anywhere;color:var(--accent)}
 .more-chats::after{grid-column:2;grid-row:1/3;align-self:center;content:'❯';color:var(--mute)}
 .more-chats[aria-expanded=true]::after{transform:rotate(90deg)}
-article .worktree-image{display:block;max-width:100%;margin:.5em 0;padding:0;border:0;background:transparent;cursor:zoom-in}
-article .worktree-image img{display:block;max-width:100%;max-height:55vh;border-radius:8px}
 
 .idle-start{text-align:center;padding:24px 6px;max-width:480px;margin:auto}
 .idle-check{display:grid;place-items:center;margin:auto;width:64px;height:64px;background:#dff5ec;border-radius:50%;box-shadow:0 0 0 9px #f1faf6}

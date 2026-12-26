@@ -47,7 +47,13 @@ function showChatImages(article,pid,cid){
     const path=chatImagePath(label.dataset.path,cid)
     if(!path)continue
     const name=label.textContent||path.split('/').pop()
-    label.textContent=name
+    const button=document.createElement('button')
+    button.type='button'
+    button.className='worktree-image'
+    button.title=name
+    button.textContent=name
+    button.disabled=true
+    label.replaceWith(button)
     const observer=new IntersectionObserver(async entries=>{
       if(!entries.some(entry=>entry.isIntersecting))return
       observer.disconnect()
@@ -58,16 +64,23 @@ function showChatImages(article,pid,cid){
         img.alt=name
         img.src='data:'+data.mime+';base64,'+data.content
         await img.decode()
-        const button=document.createElement('button')
-        button.type='button'
-        button.className='worktree-image'
-        button.title=name
-        button.append(img)
+        button.replaceChildren(img)
+        button.disabled=false
         button.onclick=()=>openImageLightbox(img.src,name)
-        label.replaceWith(button)
-      }catch{label.textContent=name+' (Vorschau nicht verfügbar)'}
+      }catch{button.textContent=name+' (Vorschau nicht verfügbar)'}
     })
-    observer.observe(label)
+    observer.observe(button)
+  }
+  // Combine consecutive image-only paragraphs without moving captions or prose.
+  for(const p of article.querySelectorAll('p')){
+    if(!p.querySelector('.worktree-image'))continue
+    if([...p.childNodes].some(n=>n.nodeType===3?n.textContent.trim():!n.matches('br,.worktree-image')))continue
+    const previous=p.previousElementSibling
+    const group=previous?.classList.contains('message-images')?previous:p
+    group.classList.add('message-images')
+    group.append(...p.querySelectorAll('.worktree-image'))
+    if(group!==p)p.remove()
+    else for(const br of p.querySelectorAll('br'))br.remove()
   }
 }
 

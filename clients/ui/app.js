@@ -1364,6 +1364,9 @@ function render(){
     return
   }
   const inChat=!files&&!usage&&!secretsTab&&!scriptsTab
+  const readingView=inChat&&chat?current+'/'+chat.id:''
+  if($('feed').dataset.readingView!==readingView)$('feed').dataset.readingView=readingView
+  $('status').classList.toggle('active',p?.status==='running')
   renderChatActions(chat,!inChat||!chat||!!progress||actions.has(draftKey()))
   $('editChat').hidden=!chat||!inChat
   const regen=$('regenTitle')
@@ -5352,6 +5355,7 @@ function openQuickNewChat({voice=false}={}){
   }
 }
 function renderQuickNewChat(){
+  if($('feed').dataset)delete $('feed').dataset.readingView
   renderChatActions(null,true)
   $('editChat').hidden=true
   if($('regenTitle'))$('regenTitle').hidden=true
@@ -6117,6 +6121,55 @@ $('serverSecretForm').onsubmit=async e=>{
     $('secretsSettingsError').hidden=false
   }finally{$('serverSecretSubmit').disabled=false}
 }
+
+// React to reading gestures only. Rendering a reply can also scroll the feed.
+function setupMobileChat(){
+  const more=$('moreChat'), panel=$('headerActions'), feed=$('feed')
+  const mobile=matchMedia('(max-width:740px)')
+  const close=()=>more.setAttribute('aria-expanded','false')
+  more.onclick=()=>more.setAttribute('aria-expanded',String(more.getAttribute('aria-expanded')!=='true'))
+  document.addEventListener('click',e=>{
+    if(!more.contains(e.target))close()
+  })
+  document.addEventListener('focusin',e=>{
+    if(e.target!==more&&!panel.contains(e.target))close()
+  })
+  document.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&more.getAttribute('aria-expanded')==='true'){
+      close()
+      more.focus()
+    }
+  })
+  const reveal=()=>document.body.classList.remove('reading-chat')
+  const reset=()=>{close();reveal()}
+  mobile.addEventListener('change',reset)
+  $('prompt').addEventListener('focus',reveal)
+  $('prompt').addEventListener('pointerdown',reveal)
+  $('menu').addEventListener('click',reset)
+  new MutationObserver(reset).observe(feed,{attributes:true,attributeFilter:['data-reading-view']})
+  let distance=0, lastY=0
+  function move(delta){
+    if(!mobile.matches||!feed.dataset.readingView||!delta)return
+    if(distance*delta<0)distance=0
+    distance+=delta
+    if(Math.abs(distance)<14)return
+    distance=0
+    if(delta<0)reveal()
+    else if(feed.scrollHeight>feed.clientHeight){
+      close()
+      document.body.classList.add('reading-chat')
+    }
+  }
+  feed.addEventListener('touchstart',e=>{lastY=e.touches[0].clientY;distance=0},{passive:true})
+  feed.addEventListener('touchmove',e=>{
+    if(e.touches.length!==1)return
+    const y=e.touches[0].clientY
+    move(lastY-y)
+    lastY=y
+  },{passive:true})
+  feed.addEventListener('wheel',e=>{if(!e.ctrlKey)move(e.deltaY)},{passive:true})
+}
+if($('moreChat'))setupMobileChat()
 
 if(window.Android || window.desktop){
   const mic=$('dictate'), field=$('prompt'), bar=$('speechBar'), status=$('speechStatus')
