@@ -109,7 +109,9 @@ FAKE_VIBE_ACP = textwrap.dedent(
                 }},
             }})
         elif method == "authenticate":
-            if params.get("methodId") == "browser-auth-delegated" and params.get("action") == "start":
+            auth_meta = params.get("_meta") or {{}}
+            action = auth_meta.get("action")
+            if params.get("methodId") == "browser-auth-delegated" and action == "start":
                 meta = {{
                     "attemptId": "att-123",
                     "signInUrl": "https://console.mistral.ai/sign-in?attempt=att-123",
@@ -118,7 +120,13 @@ FAKE_VIBE_ACP = textwrap.dedent(
                     meta["flow"] = "device"
                     meta["userCode"] = "MIST-4242"
                 write({{"jsonrpc": "2.0", "id": mid, "result": {{"_meta": {{"browser-auth-delegated": meta}}}}}})
-            elif params.get("methodId") == "browser-auth-delegated" and params.get("action") == "complete":
+            elif (
+                params.get("methodId") == "browser-auth-delegated"
+                and action == "complete"
+                and auth_meta.get("attemptId") == "att-123"
+            ):
+                assert os.environ.get("VIBE_TEST_DISABLE_KEYRING") == "1"
+                assert os.environ.get("PYTHON_KEYRING_BACKEND") == "keyring.backends.fail.Keyring"
                 vibe_home.mkdir(parents=True, exist_ok=True)
                 if mode == "oidc":
                     (vibe_home / "oidc_tokens.json").write_text(
@@ -357,6 +365,8 @@ class VibeWorkerTests(unittest.TestCase):
                 worker.connect({"id": "p1", "auth": "mistral", "chats": {}}, access=bundle, chat_id="abc1")
                 cmd = popen_mock.call_args[0][0][0]
                 self.assertIn("/home/runner/.vibe-chats/abc1", cmd)
+                self.assertIn("VIBE_TEST_DISABLE_KEYRING=1", cmd)
+                self.assertIn("PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring", cmd)
                 self.assertIn("VIBE_TOKEN_STORE=file", cmd)
                 self.assertIn("/usr/local/bin/vibe-acp", cmd)
                 self.assertIn("rm -f --", cmd)
@@ -481,7 +491,6 @@ class VibeApiIntegrationTests(unittest.TestCase):
                         "agentCapabilities": {
                             "loadSession": True,
                             "promptCapabilities": {"image": self.support_images},
-                            "mcpCapabilities": {"http": True},
                             "sessionCapabilities": {"fork": {}},
                         },
                     }
@@ -647,7 +656,7 @@ class VibeApiIntegrationTests(unittest.TestCase):
                 events_seen,
             )
 
-            # Fork chat & verify v2 load-before-fork fallback succeeds.
+            # Fork chat & verify v2 load-before-fork fallback succeeds and messageId is in _meta.
             forked = self.call("/" + p["id"] + "/fork", {"chatId": "main"}, 201)
             agent_impl.loaded.clear()
             res2 = self.call("/" + p["id"] + "/chat", {"chatId": forked["id"], "prompt": "Fork prompt"})
@@ -655,6 +664,13 @@ class VibeApiIntegrationTests(unittest.TestCase):
             fork_calls = [m for m, _ in events_seen if m in ("session/load", "session/fork")]
             self.assertIn("session/load", fork_calls)
             self.assertIn("session/fork", fork_calls)
+            fork_payloads = [pr for m, pr in events_seen if m == "session/fork"]
+            self.assertTrue(fork_payloads)
+            self.assertEqual(fork_payloads[-1].get("_meta"), {"messageId": "m-vibe-1"})
+            self.assertNotIn("messageId", fork_payloads[-1])
+            new_payloads = [pr for m, pr in events_seen if m == "session/new"]
+            self.assertTrue(new_payloads and new_payloads[0]["mcpServers"])
+            self.assertEqual(new_payloads[0]["mcpServers"][0]["type"], "http")
 
             # When promptCapabilities.image is False (v2.x), image prompt gets a clear 409 error.
             agent_impl.support_images = False

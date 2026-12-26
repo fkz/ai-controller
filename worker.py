@@ -1158,6 +1158,8 @@ def connect(p, access=None, chat_id="main"):
             "export VIBE_HOME="
             + shlex.quote("/home/runner/.vibe-chats/" + chat_id)
             + """
+        export VIBE_TEST_DISABLE_KEYRING=1
+        export PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring
         export VIBE_ENABLE_TELEMETRY=false
         export VIBE_ENABLE_UPDATE_CHECKS=false
         export VIBE_ENABLE_AUTO_UPDATE=false

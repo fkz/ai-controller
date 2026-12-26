@@ -160,6 +160,8 @@ def _vibe_env(vibe_home, api_key=None):
     env["HOME"] = str(vibe_home)
     env["VIBE_HOME"] = str(vibe_home)
     env["VIBE_TOKEN_STORE"] = "memory" if api_key is not None else "file"
+    env["VIBE_TEST_DISABLE_KEYRING"] = "1"
+    env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
     env["VIBE_ENABLE_TELEMETRY"] = "false"
     env["VIBE_ENABLE_UPDATE_CHECKS"] = "false"
     env["VIBE_ENABLE_AUTO_UPDATE"] = "false"
@@ -259,19 +261,40 @@ def _complete_login(proc, attempt_id, timer):
     global pending, failure
     ok = False
     try:
-        _acp_rpc(
+        res = _acp_rpc(
             proc,
             3,
             "authenticate",
             {
                 "methodId": "browser-auth-delegated",
-                "action": "complete",
-                "attemptId": attempt_id,
+                "_meta": {
+                    "action": "complete",
+                    "attemptId": attempt_id,
+                },
             },
         )
-        ok = is_connected()
+        meta = (res.get("_meta") or {}).get("browser-auth-delegated") or {}
+        status_val = meta.get("status")
+        ok = (
+            status_val in (None, "completed")
+            and not meta.get("signInUrl")
+            and is_connected()
+        )
+        if not ok:
+            print(
+                "Mistral Vibe login incomplete",
+                status_val,
+                meta.get("persistResult"),
+                is_connected(),
+                flush=True,
+            )
     except Exception as exc:
-        print("Mistral Vibe login failed", type(exc).__name__, flush=True)
+        print(
+            "Mistral Vibe login failed",
+            type(exc).__name__,
+            getattr(exc, "code", None),
+            flush=True,
+        )
     finally:
         timer.cancel()
         with lock:
@@ -332,12 +355,21 @@ def manage(action):
                     proc,
                     2,
                     "authenticate",
-                    {"methodId": "browser-auth-delegated", "action": "start"},
+                    {
+                        "methodId": "browser-auth-delegated",
+                        "_meta": {"action": "start"},
+                    },
                 )
-            except Exception:
+            except Exception as exc:
                 init_timer.cancel()
                 _close_acp(proc)
                 failure = True
+                print(
+                    "Mistral Vibe login start failed",
+                    type(exc).__name__,
+                    getattr(exc, "code", None),
+                    flush=True,
+                )
                 raise account.LoginRequired(
                     "Mistral-Anmeldung konnte nicht gestartet werden."
                 ) from None

@@ -5035,7 +5035,7 @@ def _scan_chat_turns(pid, cid):
             e = json.loads(body)
         except ValueError:
             continue
-        if not isinstance(e, dict) or e.get("vmEvent"):
+        if not isinstance(e, dict) or e.get("vmEvent") or e.get("usageCall"):
             continue
         if e.get("sessionUpdate") == "agent_message_chunk":
             content = e.get("content")
@@ -5386,7 +5386,7 @@ def build_handoff_context(pid, cid, after_seq, target_agent, resumed=False, fall
             e = json.loads(body)
         except ValueError:
             continue
-        if not isinstance(e, dict) or e.get("vmEvent"):
+        if not isinstance(e, dict) or e.get("vmEvent") or e.get("usageCall"):
             continue
         mv = e.get("projectMove")
         if isinstance(mv, dict) and mv.get("toProjectName"):
@@ -6555,7 +6555,11 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         agent_caps = (init_result or {}).get("agentCapabilities") or {}
         prompt_caps = agent_caps.get("promptCapabilities") or agent_caps.get("prompt_capabilities") or {}
         supports_images = prompt_caps.get("image") is not False
+        current_agent = AGENTS[auth]
         mcp_caps = agent_caps.get("mcpCapabilities") or agent_caps.get("mcp_capabilities") or {}
+        supports_http_mcp = bool(mcp_caps.get("http")) or (
+            current_agent == "vibe" and mcp_caps.get("http") is not False
+        )
         mcp_servers = (
             [{
                 "type": "http",
@@ -6563,12 +6567,11 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 "url": f"http://127.0.0.1:{mcp_remote_port}/mcp",
                 "headers": [{"name": "Authorization", "value": f"Bearer {mcp_token}"}],
             }]
-            if mcp_caps.get("http")
+            if supports_http_mcp
             else []
         )
         params = dict(cwd=worker.directory(chat_id), mcpServers=mcp_servers)
         phase(p, "session")
-        current_agent = AGENTS[auth]
         sessions = _ensure_agent_sessions(p, chat_id)
         prior_max_seq = _chat_max_seq(pid, chat_id)
         prev_agent = thread.get("lastAgent")
@@ -6613,7 +6616,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             air_fork = build_air_fork_meta(p, fork_info, auth)
             if current_agent == "vibe":
                 if isinstance(fork_info.get("messageId"), str) and fork_info["messageId"].strip():
-                    fork_params["messageId"] = fork_info["messageId"].strip()
+                    fork_params["_meta"] = {"messageId": fork_info["messageId"].strip()}
                 try:
                     session = rpc(2, "session/fork", fork_params)
                 except AgentError:
