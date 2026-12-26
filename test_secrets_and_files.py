@@ -364,7 +364,7 @@ class SecretsAndFilesTests(unittest.TestCase):
             servers = captured_session_params.get("mcpServers", [])
             self.assertEqual(len(servers), 1)
             self.assertEqual(servers[0]["type"], "http")
-            self.assertEqual(servers[0]["name"], "secrets")
+            self.assertEqual(servers[0]["name"], "ai_controller")
             auth_header = servers[0]["headers"][0]["value"]
             mcp_token = auth_header.removeprefix("Bearer ")
             _, local_port = captured_tunnel["value"]
@@ -379,6 +379,8 @@ class SecretsAndFilesTests(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
             )
             self.assertEqual(init_res["result"]["protocolVersion"], "2025-03-26")
+            self.assertEqual(init_res["result"]["serverInfo"]["name"], "ai_controller")
+            self.assertIn("list_scripts", init_res["result"]["instructions"])
             self.assertIn("Mcp-Session-Id", headers)
 
             tools_res, _ = self.mcp_call(

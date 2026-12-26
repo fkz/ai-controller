@@ -678,6 +678,7 @@ class VibeApiIntegrationTests(unittest.TestCase):
             new_payloads = [pr for m, pr in events_seen if m == "session/new"]
             self.assertTrue(new_payloads and new_payloads[0]["mcpServers"])
             self.assertEqual(new_payloads[0]["mcpServers"][0]["type"], "http")
+            self.assertEqual(new_payloads[0]["mcpServers"][0]["name"], "ai_controller")
 
             # When promptCapabilities.image is False (v2.x), image prompt gets a clear 409 error.
             agent_impl.support_images = False

@@ -233,6 +233,12 @@ if allow is None:
 elif not isinstance(allow, list):
     sys.exit(0)
 changed = False
+# Replace controller MCP rules persisted by older Antigravity profiles.
+if 'mcp(ai_controller/*)' in rules:
+    legacy = [item for item in allow if isinstance(item, str) and item.startswith('mcp(secrets/')]
+    if legacy:
+        allow[:] = [item for item in allow if item not in legacy]
+        changed = True
 for rule in rules:
     if rule not in allow:
         allow.append(rule)
@@ -1125,7 +1131,7 @@ def connect(p, access=None, chat_id="main"):
         subprocess.run(ssh(p, setup), check=True, timeout=300)
         extra_allow = []
         if p.get("mcp_tunnel"):
-            extra_allow.append("mcp(secrets/*)")
+            extra_allow.append("mcp(ai_controller/*)")
         for rule in p.get("agyAllowRules") or []:
             if isinstance(rule, str) and rule and rule not in extra_allow:
                 extra_allow.append(rule)

@@ -1,10 +1,16 @@
-"""Loopback Streamable HTTP MCP server exposing list_secrets and request_secret to VMs over SSH -R."""
+"""Loopback Streamable HTTP MCP server exposing project scripts and secrets to VMs over SSH -R."""
 
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import secrets as pysecrets
 import threading
+
+SERVER_NAME = "ai_controller"
+SCRIPT_HINT = (
+    "For project scripts, deployments or automation managed by the controller, "
+    "call list_scripts on ai_controller first. These scripts are stored outside the workspace."
+)
 
 TOOLS = [
     {
@@ -54,7 +60,8 @@ TOOLS = [
     {
         "name": "list_scripts",
         "description": (
-            "List controller-managed scripts enabled for this project (such as deploy scripts). "
+            "Find scripts enabled for this project, including deployment and automation scripts. "
+            "Call this before run_script. Controller scripts are stored outside the workspace. "
             "Scripts run with their own isolated secrets that are never exposed to the workspace "
             "or agent. Never returns script source code or secret values."
         ),
@@ -296,8 +303,9 @@ class SecretsMcpServer:
                     "result": {
                         "protocolVersion": proto,
                         "capabilities": {"tools": {}},
+                        "instructions": "This server provides project scripts and secrets. " + SCRIPT_HINT,
                         "serverInfo": {
-                            "name": "ai-controller-secrets",
+                            "name": SERVER_NAME,
                             "version": self.version,
                         },
                     },

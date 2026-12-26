@@ -120,6 +120,29 @@ class Lifecycle(unittest.TestCase):
         notify.assert_called_once()
         configure.assert_not_called()
 
+    def test_migrate_mcp_server_grants(self):
+        api.save({
+            "id": "legacy",
+            "permissionGrants": [
+                {"kind": "mcp", "server": "secrets", "tool": "list_secrets",
+                 "label": "MCP „secrets/list_secrets“"},
+                {"kind": "command_prefix", "prefix": "git fetch",
+                 "label": "Befehle „git fetch …“"},
+            ],
+            "agyAllowRules": ["mcp(secrets/list_secrets)", "command(git fetch)"],
+            "secrets": ["deploy-token"],
+        }, "off")
+        api._migrate_mcp_server_grants()
+        p = api.projects()["legacy"]
+        self.assertEqual(p["permissionGrants"][0]["server"], "ai_controller")
+        self.assertEqual(p["permissionGrants"][0]["label"], "MCP „ai_controller/list_secrets“")
+        self.assertEqual(p["permissionGrants"][1]["prefix"], "git fetch")
+        self.assertEqual(p["agyAllowRules"], ["mcp(ai_controller/list_secrets)", "command(git fetch)"])
+        self.assertEqual(p["secrets"], ["deploy-token"])
+        # Idempotent: a second run changes nothing.
+        api._migrate_mcp_server_grants()
+        self.assertEqual(api.projects()["legacy"], p)
+
     def test_failed_install_removes_only_new_vm(self):
         pid = self.call("", {"name": "new"}, 201)["id"]
         server = dict(id=42, public_net={"ipv4": {"ip": "1.1.1.1"}, "ipv6": None})
@@ -4365,7 +4388,7 @@ class ChatForkTests(unittest.TestCase):
         wait_mock.assert_called_once()
         self.assertEqual(scope3, "cancelled")
 
-        # GET /permissions & worker.connect() syncs mcp(secrets/*) + project rule into settings.json.
+        # GET /permissions & worker.connect() syncs mcp(ai_controller/*) + project rule into settings.json.
         listed = self.call(f"/{pid}/permissions")
         self.assertEqual(len(listed["grants"]), 1)
         self.assertEqual(listed["rules"], ["command(git fetch)"])
@@ -4396,11 +4419,16 @@ class ChatForkTests(unittest.TestCase):
                 f'"$dir/settings.json" {shlex.quote(str(ws))} {shlex.quote(str(ws))} {shlex.quote(str(missing_nix))}',
             )
             test_script = test_script.replace("/usr/local/bin/agy acp", "read -r line; test \"$line\" = rpc")
-            subprocess.run(["/bin/sh", "-c", test_script], input="unified dGVzdA==\nrpc\n", text=True, check=True)
             settings_file = chat_root / "abc2/.gemini/antigravity-cli/settings.json"
+            settings_file.parent.mkdir(parents=True, exist_ok=True)
+            settings_file.write_text(
+                '{"permissions":{"allow":["mcp(secrets/*)","mcp(secrets/list_secrets)","mcp(other/*)"]}}',
+                encoding="utf-8",
+            )
+            subprocess.run(["/bin/sh", "-c", test_script], input="unified dGVzdA==\nrpc\n", text=True, check=True)
             self.assertEqual(
                 json.loads(settings_file.read_text(encoding="utf-8")),
-                {"permissions": {"allow": ["mcp(secrets/*)", "command(git fetch)"]}},
+                {"permissions": {"allow": ["mcp(other/*)", "mcp(ai_controller/*)", "command(git fetch)"]}},
             )
 
         # Removing and clearing project grants via POST /permissions.

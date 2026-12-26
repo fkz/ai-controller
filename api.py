@@ -1338,6 +1338,42 @@ REPLY_FILTER = """
 """
 
 
+def _migrate_mcp_server_grants():
+    """Rename the controller MCP server in persisted project grants (secrets -> ai_controller)."""
+    old, new = "secrets", mcp_secrets.SERVER_NAME
+    rule_prefix = f"mcp({old}/"
+    with db_lock, db:
+        for pid, body in db.execute("SELECT id, body FROM projects").fetchall():
+            try:
+                p = json.loads(body)
+            except ValueError:
+                continue
+            if not isinstance(p, dict):
+                continue
+            changed = False
+            grants = p.get("permissionGrants")
+            if isinstance(grants, list):
+                for grant in grants:
+                    if isinstance(grant, dict) and grant.get("kind") == "mcp" and grant.get("server") == old:
+                        grant["server"] = new
+                        if isinstance(grant.get("label"), str):
+                            grant["label"] = grant["label"].replace(f"„{old}/", f"„{new}/")
+                        changed = True
+            rules = p.get("agyAllowRules")
+            if isinstance(rules, list):
+                migrated = [
+                    f"mcp({new}/" + rule[len(rule_prefix):]
+                    if isinstance(rule, str) and rule.startswith(rule_prefix)
+                    else rule
+                    for rule in rules
+                ]
+                if migrated != rules:
+                    p["agyAllowRules"] = migrated
+                    changed = True
+            if changed:
+                db.execute("UPDATE projects SET body=? WHERE id=?", (json.dumps(p), pid))
+
+
 def init():
     global db, token, lock_file
     with active_chat_secret_lock:
@@ -1491,6 +1527,7 @@ def init():
     db.execute("CREATE INDEX IF NOT EXISTS by_project_chat_seq ON events(project, chat, seq)")
     db.execute("CREATE INDEX IF NOT EXISTS events_by_ts ON events(ts)")
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
+    _migrate_mcp_server_grants()
     with db_lock:
         sync_usage_index()
     _load_persisted_limits()
@@ -6740,7 +6777,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         mcp_servers = (
             [{
                 "type": "http",
-                "name": "secrets",
+                "name": mcp_secrets.SERVER_NAME,
                 "url": f"http://127.0.0.1:{mcp_remote_port}/mcp",
                 "headers": [{"name": "Authorization", "value": f"Bearer {mcp_token}"}],
             }]
@@ -6960,6 +6997,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             handoff_prefix = ""
             blocks = prompt_blocks(pid, prompt_text, turn_images)
             if user_message:
+                if mcp_servers and p.get("scripts"):
+                    blocks.append(dict(type="text", text="\n\n[Hinweis der Chat-App] " + mcp_secrets.SCRIPT_HINT))
                 blocks.append(dict(type="text", text=(
                     "\n\n[Hinweis der Chat-App] Wenn du ein lokales Bild zeigen möchtest, "
                     "verwende Markdown wie ![Beschreibung](bilder/plot.png) mit dem echten "
