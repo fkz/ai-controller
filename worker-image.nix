@@ -1,4 +1,4 @@
-{ pkgs, agy, modules }:
+{ pkgs, agy, mistral_vibe, modules }:
 let
   cli = pkgs.importNpmLock.buildNodeModules {
     npmRoot = ./worker-cli;
@@ -34,7 +34,10 @@ let
         users.users.runner.isNormalUser = true;
         environment.systemPackages = with pkgs; [
           git python3 util-linux procps gnutar gzip nodejs_22 cli agy
-        ] ++ [ mistral-vibe ];
+        ] ++ [ mistral_vibe (pkgs.runCommand "vibe-cli" {} ''
+          mkdir -p "$out/bin"
+          ln -s ${pkgs.mistral-vibe}/bin/vibe "$out/bin/vibe"
+        '') ];
         systemd.tmpfiles.rules = [
           "d /home/runner/workspace 0750 runner users -"
           "d /home/runner/.codex 0700 runner users -"

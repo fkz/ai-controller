@@ -17,11 +17,19 @@ let
     version = "3.2.9";
     src = pkgs.fetchurl {
       url = "https://github.com/mistralai/mistral-vibe/releases/download/v3.2.9/vibe-acp-linux-x86_64-3.2.9.tar.gz";
-      hash = "sha512-619ea9a75a613fb7f6abe999d910b440763cadd99cee206ce888079de9e67877b2311290c4020dde3665975bb4502ee5df49e97b42bcd86b39870130248c4ffe";
+      hash = "sha256-Q3S+UWELkefSius433iP7jgvMtQIHaMsUODbSoAT+tI=";
     };
-    nativeBuildInputs = [ pkgs.autoPatchelfHook ];
     sourceRoot = ".";
-    installPhase = "install -Dm755 vibe-acp $out/bin/vibe-acp";
+    dontFixup = true;
+    installPhase = ''
+      mkdir -p "$out/libexec" "$out/bin"
+      cp -a vibe-acp _internal "$out/libexec/"
+      makeWrapper "${pkgs.stdenv.cc.bintools.dynamicLinker}" "$out/bin/vibe-acp" \
+        --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ pkgs.zlib pkgs.stdenv.cc.cc.lib ]}" \
+        --add-flags "$out/libexec/vibe-acp"
+      HOME="$TMPDIR" "$out/bin/vibe-acp" --version
+    '';
+    nativeBuildInputs = [ pkgs.makeWrapper ];
     meta.platforms = [ "x86_64-linux" ];
   };
   cfg = config.services.ai-controller;
