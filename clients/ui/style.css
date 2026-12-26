@@ -536,7 +536,7 @@ article.you .message-images:first-child{margin-top:0}
 .chat-image-label{font-size:12px;color:var(--mute);padding:8px 10px;overflow-wrap:anywhere}
 
 #imagePicker,#shareTarget{width:min(94%,620px);max-height:calc(100dvh - 32px);overflow:auto}
-#imagePickerError,#shareError{color:#b91c1c;font-size:13px;margin:0 0 10px}
+#imagePickerError{color:#b91c1c;font-size:13px;margin:0 0 10px}
 .image-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:10px;max-height:52dvh;overflow:auto;padding:2px}
 .image-empty{grid-column:1/-1;text-align:center;color:var(--mute);margin:20px 0}
 .image-card{position:relative;border-radius:12px;border:2px solid var(--stroke);background:var(--bg);overflow:hidden}
@@ -557,12 +557,10 @@ article.you .message-images:first-child{margin-top:0}
 .share-preview{display:flex;gap:8px;overflow-x:auto;margin-bottom:12px}
 .share-thumb{width:64px;height:64px;border-radius:10px;overflow:hidden;border:1px solid var(--stroke);background:var(--panel);flex:none;display:grid;place-items:center}
 .share-thumb img{width:100%;height:100%;object-fit:cover}
-#shareSearch{margin:0 0 12px;font-size:14px}
-.share-list{display:flex;flex-direction:column;gap:12px;max-height:48dvh;overflow:auto}
-.share-group{background:var(--panel);border:1px solid var(--stroke);border-radius:12px;padding:10px}
-.share-group-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
-.share-group-head strong{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.share-new{padding:5px 10px;font-size:12px;color:var(--accent);background:var(--bg)}
+.share-actions{display:grid;gap:8px}
+.share-actions button{min-height:44px}
+.share-list:not(:empty){border-top:1px solid var(--stroke);margin-top:16px;padding-top:8px}
+.share-chat span,.share-chat small{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .share-chat{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;text-align:left;padding:8px 10px;margin-top:4px;background:var(--bg)}
 .share-chat small{margin:0;letter-spacing:0;font-weight:400}
 

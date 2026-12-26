@@ -247,13 +247,14 @@
 </footer>
 </dialog>
 <dialog id="shareTarget" aria-labelledby="shareTargetTitle">
-<h1 id="shareTargetTitle">Chat auswählen</h1>
+<h1 id="shareTargetTitle">Bilder teilen</h1>
 <p id="shareTargetHint"></p>
 <div id="sharePreview" class="share-preview"></div>
-<div id="shareError" role="alert"></div>
-<input id="shareSearch" type="search" placeholder="Chats und Projekte suchen" aria-label="Chats und Projekte suchen">
+<div class="share-actions">
+<button type="button" class="primary" id="shareNew">+ Neuer Chat</button>
+<button type="button" id="keepSharedInApp">Nur im App-Bereich behalten</button>
+</div>
 <div id="shareList" class="share-list"></div>
-<footer><button type="button" id="keepSharedInApp">Nur im App-Bereich behalten</button></footer>
 </dialog>
 <dialog id="imagePreview" aria-label="Bildvorschau">
 <div class="image-preview-head"><span id="imagePreviewName"></span><button type="button" id="closeImagePreview" aria-label="Schließen">×</button></div>

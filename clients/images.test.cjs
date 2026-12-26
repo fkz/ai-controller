@@ -95,16 +95,18 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
     $,el:makeNode,
     config:null,
     current:'p1',
-    projects:[{id:'p1',name:'Alpha',auth:'chatgpt',chats:[{id:'main',name:'Hauptchat',agent:'codex',lastReplyAt:10}]}],
+    projects:[{id:'p1',name:'Alpha',auth:'chatgpt',chats:[{id:'main',name:'Hauptchat',agent:'codex',lastReplyAt:10},{id:'read',name:'Alt'}]}],
     actions:new Map(),
-    draftKey:()=>ctx.current+'/'+ctx.cid,
+    quickNewChat:{routing:false},
+    openQuickNewChat(){ctx.current=null;ctx.composingNewChat=true},
+    draftKey:()=>ctx.current?ctx.current+'/'+ctx.cid:'__new__',
     cid:'main',
     select(pid,cid){selectedCalls.push([pid,cid]);ctx.current=pid;ctx.cid=cid},
     updateTurnActions(){turnUpdates++},
     render(){},
     visibleProjects:(ps,q)=>ps.filter(p=>p.name.toLowerCase().includes(q)),
     latestReply:p=>p.chats[0]?.lastReplyAt||0,
-    chatRow:(p,c)=>({p,c,rank:3,label:''}),
+    chatRow:(p,c)=>({p,c,attention:c.id==='main',label:'Ungelesen'}),
     compareChats:()=>0,
     transport:async input=>{
       if(input.images==='pendingShared'){const out=pendingShared;pendingShared=[];return out}
@@ -126,8 +128,8 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
   assert.match($('shareTargetHint').textContent,/1 Bild wurde im App-Bereich gespeichert/)
 
   // Click the chat in shareTarget -> selects chat & attaches shared image
-  const shareGroup=$('shareList').children[0]
-  const shareChatBtn=shareGroup.children[1]
+  assert.equal($('shareList').children.length,1)
+  const shareChatBtn=$('shareList').children[0]
   shareChatBtn.onclick()
   assert.equal($('shareTarget').open,false)
   assert.deepEqual(selectedCalls,[['p1','main']])
@@ -148,4 +150,10 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
   await $('imageGrid').children[0].children[1].onclick({stopPropagation(){}})
   assert.deepEqual(Array.from(ctx.currentDraftImages(),i=>i.id),['2'.repeat(32)])
   assert.ok(turnUpdates>0)
+  pendingShared=[stored[0]]
+  await ctx.window.checkSharedImages()
+  $('shareNew').onclick()
+  assert.equal($('shareTarget').open,false)
+  assert.equal(ctx.draftKey(),'__new__')
+  assert.equal(ctx.currentDraftImages()[0].id,stored[0].id)
 })

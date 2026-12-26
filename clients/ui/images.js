@@ -7,7 +7,7 @@ const remoteImageLoads=new Map()
 let appImages=[]
 let pickerSelected=new Set()
 let incomingShared=[]
-let shareBusy=false
+
 
 function currentDraftImages(){
   return (current||(typeof composingNewChat!=='undefined'&&composingNewChat))?(draftImages.get(draftKey())||[]):[]
@@ -221,8 +221,8 @@ function renderShareTarget(){
   if(!$('shareTarget').open)return
   const count=incomingShared.length
   $('shareTargetHint').textContent=count===1
-    ?'1 Bild wurde im App-Bereich gespeichert. Wähle einen Chat zum Anhängen aus.'
-    :count+' Bilder wurden im App-Bereich gespeichert. Wähle einen Chat zum Anhängen aus.'
+    ?'1 Bild wurde im App-Bereich gespeichert.'
+    :count+' Bilder wurden im App-Bereich gespeichert.'
   $('sharePreview').replaceChildren(...incomingShared.map(item=>{
     const wrap=el('div','','share-thumb')
     if(item.thumb){
@@ -233,57 +233,17 @@ function renderShareTarget(){
     }else wrap.append(el('span',item.name||'Bild'))
     return wrap
   }))
-  const query=$('shareSearch').value.trim().toLowerCase()
-  const ordered=visibleProjects(projects,query,false)
-    .sort((a,b)=>latestReply(b)-latestReply(a))
-  const list=$('shareList')
-  if(!projects.length){
-    list.replaceChildren(el('p','Noch kein Projekt vorhanden. Die Bilder bleiben im App-Bereich gespeichert und können später über ＋ im Chat ausgewählt werden.','image-empty'))
-    return
-  }
-  if(query&&!ordered.length){
-    list.replaceChildren(el('p','Keine Chats gefunden.','image-empty'))
-    return
-  }
-  list.replaceChildren(...ordered.map(p=>{
-    const group=el('div','','share-group')
-    const head=el('div','','share-group-head')
-    head.append(el('strong',p.name))
-    const add=el('button','＋ Neuer Chat','share-new')
-    add.type='button'
-    add.disabled=shareBusy||!!(p.exclusive||actions.has(p.id))
-    add.onclick=async()=>{
-      if(shareBusy)return
-      shareBusy=true
-      $('shareError').textContent=''
-      renderShareTarget()
-      try{
-        const auth=typeof defaultAuthFor==='function'?defaultAuthFor(p):p.auth
-        const chat=await request('/'+p.id+'/chats',{auth})
-        const target=projects.find(item=>item.id===p.id)
-        if(target&&!target.chats.some(c=>c.id===chat.id))target.chats.push(chat)
-        attachSharedToChat(p.id,chat.id)
-      }catch(err){
-        $('shareError').textContent=err.message
-      }finally{
-        shareBusy=false
-        renderShareTarget()
-      }
-    }
-    head.append(add)
-    group.append(head)
-    const chats=(p.chats||[]).map(c=>chatRow(p,c)).sort(compareChats)
-    for(const {c,label} of chats){
-      const btn=el('button','','share-chat')
-      btn.type='button'
-      btn.disabled=shareBusy
-      btn.append(el('span',c.name))
-      const meta=el('small',(c.agent==='antigravity'?'Antigravity':'Codex')+(label?' · '+label:''))
-      btn.append(meta)
-      btn.onclick=()=>attachSharedToChat(p.id,c.id)
-      group.append(btn)
-    }
-    return group
+  $('shareNew').disabled=!projects.length||quickNewChat.routing
+  const suggestions=visibleProjects(projects,'',false)
+    .flatMap(p=>p.chats.map(c=>chatRow(p,c)))
+    .filter(row=>row.attention||row.c.savedForLater)
+    .sort(compareChats).slice(0,5)
+  $('shareList').replaceChildren(...suggestions.map(({p,c,label})=>{
+    const btn=el('button','','share-chat')
+    btn.type='button'
+    btn.append(el('span',c.name),el('small',p.name+' · '+label))
+    btn.onclick=()=>attachSharedToChat(p.id,c.id)
+    return btn
   }))
 }
 
@@ -291,8 +251,9 @@ function attachSharedToChat(pid,cid){
   const shared=[...incomingShared]
   incomingShared=[]
   $('shareTarget').close()
-  select(pid,cid)
-  appendDraftImages(pid+'/'+cid,shared)
+  if(pid)select(pid,cid)
+  else openQuickNewChat()
+  appendDraftImages(draftKey(),shared)
   renderAttachments()
   updateTurnActions()
   $('prompt').focus()
@@ -300,9 +261,7 @@ function attachSharedToChat(pid,cid){
 
 function showShareTargetIfReady(){
   if(!config||!incomingShared.length)return
-  $('shareError').textContent=''
   if(!$('shareTarget').open){
-    $('shareSearch').value=''
     $('shareTarget').showModal()
   }
   renderShareTarget()
@@ -384,7 +343,7 @@ if(window.Android||window.desktop){
       btn.disabled=false
     }
   }
-  $('shareSearch').oninput=renderShareTarget
+  $('shareNew').onclick=()=>attachSharedToChat()
   $('keepSharedInApp').onclick=()=>{
     incomingShared=[]
     $('shareTarget').close()
