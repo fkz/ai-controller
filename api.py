@@ -6464,6 +6464,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             phase(p, "tool", progress_ctx["plan_detail"])
 
     def rpc(i, method, params):
+        setting_model = method == "session/set_config_option" and params.get("configId") == "model"
         send(dict(id=i, method=method, params=params))
         nonlocal progress
         cancelled = False
@@ -6668,6 +6669,12 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                             "Mistral Vibe verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
                             "Mistral abmelden und erneut anmelden."
                         )
+                    if (code == -32602 and AGENTS[auth] == "vibe"
+                            and setting_model):
+                        raise Conflict(
+                            f"Vibe konnte {selected} nicht auswählen. Auf dem Worker verfügbar: "
+                            + (", ".join(choices) or "keine Modelle gemeldet")
+                        )
                     number = code if type(code) is int else "?"
                     hint = _acp_error_hint(error, method, params)
                     raise AgentError(f"{AGENTS[auth]} · {method} · ACP-Fehler {number}{hint}")
@@ -6795,7 +6802,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         thread["models"] = choices
         selected = model
         persist()
-        if selected and selected not in choices:
+        # Vibe can return before its native catalog has loaded. Let its
+        # model setter validate the selection.
+        if selected and selected not in choices and current_agent != "vibe":
             raise Conflict(
                 "Modell nicht verfügbar. Bitte ein anderes Modell auswählen."
             )
@@ -6806,10 +6815,11 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 dict(sessionId=thread["session"], configId="model", value=selected),
             )
             session = changed
-            if not any(
-                o["id"] == "model" and o["currentValue"] == selected
-                for o in changed["configOptions"]
-            ):
+            confirmed = next((o for o in changed["configOptions"] if o["id"] == "model"), {})
+            if current_agent == "vibe":
+                if confirmed.get("options"):
+                    choices = thread["models"] = [item["value"] for item in confirmed["options"]]
+            if confirmed.get("currentValue") != selected:
                 raise Conflict("Modellwechsel fehlgeschlagen")
         actual_model = selected or option.get("currentValue")
         effort_id = (

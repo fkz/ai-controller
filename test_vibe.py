@@ -517,7 +517,7 @@ class VibeApiIntegrationTests(unittest.TestCase):
                                 "currentValue": self.model,
                                 "options": [
                                     {"value": "devstral-2", "name": "Devstral 2"},
-                                    {"value": "devstral-small", "name": "Devstral Small"},
+                                    # The native catalog is still loading at session/new.
                                 ],
                             },
                             {
@@ -533,11 +533,11 @@ class VibeApiIntegrationTests(unittest.TestCase):
                     }
                 if method == "session/load":
                     self.loaded.add(params["sessionId"])
-                    return {"configOptions": [{"id": "model", "currentValue": self.model, "options": [{"value": "devstral-2"}, {"value": "devstral-small"}]}, {"id": "thinking", "currentValue": self.thinking, "options": [{"value": "off"}, {"value": "low"}, {"value": "high"}]}]}
+                    return {"configOptions": [{"id": "model", "currentValue": self.model, "options": [{"value": "devstral-2"}, {"value": "mistral-5-0-flash"}]}, {"id": "thinking", "currentValue": self.thinking, "options": [{"value": "off"}, {"value": "low"}, {"value": "high"}]}]}
                 if method == "session/fork":
                     if self.require_load_before_fork and params["sessionId"] not in self.loaded:
                         return {"__error__": {"code": -32002, "message": "Session not found"}}
-                    return {"sessionId": "vibe-fork-2", "configOptions": [{"id": "model", "currentValue": self.model, "options": [{"value": "devstral-2"}, {"value": "devstral-small"}]}, {"id": "thinking", "currentValue": self.thinking, "options": [{"value": "off"}, {"value": "low"}, {"value": "high"}]}]}
+                    return {"sessionId": "vibe-fork-2", "configOptions": [{"id": "model", "currentValue": self.model, "options": [{"value": "devstral-2"}, {"value": "mistral-5-0-flash"}]}, {"id": "thinking", "currentValue": self.thinking, "options": [{"value": "off"}, {"value": "low"}, {"value": "high"}]}]}
                 if method == "session/set_mode":
                     self.mode = params["modeId"]
                     return {}
@@ -546,7 +546,7 @@ class VibeApiIntegrationTests(unittest.TestCase):
                         self.model = params["value"]
                     elif params["configId"] == "thinking":
                         self.thinking = params["value"]
-                    return {"configOptions": [{"id": "model", "currentValue": self.model, "options": [{"value": "devstral-2"}, {"value": "devstral-small"}]}, {"id": "thinking", "currentValue": self.thinking, "options": [{"value": "off"}, {"value": "low"}, {"value": "high"}]}]}
+                    return {"configOptions": [{"id": "model", "currentValue": self.model, "options": [{"value": "devstral-2"}, {"value": "mistral-5-0-flash"}]}, {"id": "thinking", "currentValue": self.thinking, "options": [{"value": "off"}, {"value": "low"}, {"value": "high"}]}]}
                 if method == "session/prompt":
                     return {
                         "__updates__": [
@@ -650,9 +650,13 @@ class VibeApiIntegrationTests(unittest.TestCase):
             self.assertEqual(p["auth"], "mistral-api-key")
             res = self.call(
                 "/" + p["id"] + "/chat",
-                {"prompt": "Hallo Vibe", "model": "devstral-small", "effort": "low", "permissionMode": "bypass"},
+                {"prompt": "Hallo Vibe", "model": "mistral-5-0-flash", "effort": "low", "permissionMode": "bypass"},
             )
             self.assertEqual(res["stopReason"], "end_turn")
+            self.assertIn(
+                ("session/set_config_option", {"sessionId": "vibe-1", "configId": "model", "value": "mistral-5-0-flash"}),
+                events_seen,
+            )
             self.assertIn(("session/set_mode", {"sessionId": "vibe-1", "modeId": "auto-approve"}), events_seen)
             self.assertIn(
                 ("session/set_config_option", {"sessionId": "vibe-1", "configId": "thinking", "value": "low"}),
