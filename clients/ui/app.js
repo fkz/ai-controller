@@ -1956,7 +1956,7 @@ function historyNodes(data,feed,opts=null){
           bypass:'Ohne Rückfrage erlaubt (VM)'+(e.permissionSummary?': '+e.permissionSummary:''),
           auto_review:'Automatisch freigegeben (Prüfung)',
           allow_always:'Dauerfreigabe an '+(turnAgent==='vibe'?'Mistral Vibe':turnAgent==='codex'?'Codex':'Antigravity')+' gesendet',
-          cancelled:'Berechtigungsanfrage abgelehnt'
+          cancelled:'Berechtigungsanfrage abgelehnt'+(e.reason?' – '+e.reason:'')
         }
         pushCall(el('div',label[scope]||'Freigabe gesendet','tool'),seq,'permission')
       }
@@ -1975,13 +1975,13 @@ function historyNodes(data,feed,opts=null){
           label='Secret „'+name+'“ freigegeben (/home/runner/.secrets/'+name+')'
         }
       }else{
-        label='Secret-Anfrage für „'+name+'“ abgelehnt'
+        label='Secret-Anfrage für „'+name+'“ abgelehnt'+(e.reason?' – '+e.reason:'')
       }
       pushCall(el('div',label,'tool'),seq,'permission')
     }else if(e.scriptDecision){
       flush()
       const name=e.scriptName||''
-      pushCall(el('div','Skript-Ausführung für „'+name+'“ abgelehnt','tool'),seq,'permission')
+      pushCall(el('div','Skript-Ausführung für „'+name+'“ abgelehnt'+(e.reason?' – '+e.reason:''),'tool'),seq,'permission')
     }else if(e.scriptRun){
       flush()
       const r=e.scriptRun
@@ -4028,6 +4028,21 @@ function renderProjectSecretsView(data,p,feed){
   feed.replaceChildren(wrap)
 }
 
+function appendRejectionField(form,permission){
+  const field=el('textarea')
+  field.rows=2
+  field.maxLength=1000
+  field.placeholder='Ablehnungsgrund (optional)'
+  field.setAttribute('aria-label',field.placeholder)
+  form.append(field,el('small',permission
+    ? 'Bei Ablehnung geht der Grund nach der laufenden Antwort an den Agenten.'
+    : 'Bei Ablehnung erhält der Agent den Grund. Keine Zugangsdaten eingeben.'))
+  return action=>{
+    const reason=action==='cancel' ? field.value.trim() : ''
+    return reason ? {reason} : {}
+  }
+}
+
 function renderSecretQuestion(form,p,q,agent){
   const req=q.secretRequest
   let scope=req.defaultScope==='project'?'project':'chat'
@@ -4173,6 +4188,7 @@ function renderSecretQuestion(form,p,q,agent){
   const duration=secretDuration(form)
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
+  const rejection=appendRejectionField(form,!!q.permission)
   form.append(warning,cancel,submit)
 
   async function respond(action){
@@ -4204,7 +4220,7 @@ function renderSecretQuestion(form,p,q,agent){
     }
     cancel.disabled=submit.disabled=true
     try{
-      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content})
+      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content,...rejection(action)})
       if(valArea)valArea.value=''
       refresh()
     }catch(e){
@@ -4783,6 +4799,7 @@ function renderPermissionQuestion(form,p,q,agent){
   const submit=el('button','Freigabe bestätigen','primary')
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
+  const rejection=appendRejectionField(form,!!q.permission)
   form.append(warning,cancel,submit)
 
   async function respond(action){
@@ -4799,7 +4816,7 @@ function renderPermissionQuestion(form,p,q,agent){
     }
     cancel.disabled=submit.disabled=true
     try{
-      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content})
+      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content,...rejection(action)})
       refresh()
     }catch(e){
       warning.textContent=e.message
@@ -4869,6 +4886,7 @@ function renderScriptQuestion(form,p,q,agent){
   const submit=el('button','Ausführen','primary')
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
+  const rejection=appendRejectionField(form,!!q.permission)
   form.append(warning,cancel,submit)
 
   function syncScope(){
@@ -4904,6 +4922,7 @@ function renderScriptQuestion(form,p,q,agent){
         id:q.id,
         chatId:q.chatId,
         action,
+        ...rejection(action),
         content:action==='accept'?{autoApprove:scope!=='once',scope,...(scope==='once'?{}:exact?{exact:true}:args.length?{prefixLength}:{})}:{}
       })
       refresh()

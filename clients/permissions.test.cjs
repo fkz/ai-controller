@@ -43,6 +43,7 @@ test('renderPermissionQuestion renders structured card without raw JSON dump and
     refresh:()=>{refreshed++}
   })
   const start=source.indexOf('function renderPermissionQuestion')
+  vm.runInContext(source.slice(source.indexOf('function appendRejectionField'),source.indexOf('function renderSecretQuestion')),context)
   const end=source.indexOf('function renderScriptQuestion',start)
   vm.runInContext(source.slice(start,end),context)
 
@@ -102,9 +103,18 @@ test('renderPermissionQuestion renders structured card without raw JSON dump and
   assert.equal(radios[0].checked,true)
   assert.equal(radios[1].checked,false)
 
+  collect(form,n=>n.tag==='textarea')[0].value='  Bitte lokal bleiben. '
+  await collect(form,n=>n.text==='Ablehnen')[0].onclick()
+  assert.deepEqual(JSON.parse(JSON.stringify(calls.pop().body)),{
+    id:'perm-1',chatId:'main',action:'cancel',content:{},reason:'Bitte lokal bleiben.'
+  })
+  refreshed=0
+  context.renderPermissionQuestion(form,{id:'p1'},q,'Antigravity')
+  collect(form,n=>n.tag==='textarea')[0].value='Nicht mitsenden'
+  const updated=collect(form,n=>n.type==='radio')
   // Switch to project scope and submit.
-  radios[0].checked=false
-  radios[1].checked=true
+  updated[0].checked=false
+  updated[1].checked=true
   form.onsubmit({preventDefault(){}})
   await new Promise(r=>setImmediate(r))
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{
