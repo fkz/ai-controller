@@ -308,6 +308,9 @@ class Lifecycle(unittest.TestCase):
             self.assertIn("Wiederherstellung", prompt)
             self.assertTrue(prompt.endswith("next"))
             self.assertEqual(self.call(path + "/history")[:len(history)], history)
+            markers = [row for row in self.call(path + "/history") if row["event"].get("sessionRecovered")]
+            self.assertEqual(len(markers), 1)
+            self.assertGreater(markers[0]["time"], 0)
             self.assertEqual(api.projects()[pid]["session"], "replacement")
             self.assertEqual(api.projects()[pid]["previousCodexSessions"], ["original"])
 

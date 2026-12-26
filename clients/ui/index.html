@@ -39,6 +39,14 @@
 <div id="loading" hidden role="status"><progress aria-label="Ansicht wird geladen"></progress><span id="loadingText"></span><time id="loadingElapsed"></time></div>
 <div id="feed"></div>
 <form id="questionForm" hidden aria-label="Rückfrage"></form>
+<section id="sessionRecovery" hidden aria-labelledby="recoveryTitle">
+<strong id="recoveryTitle">Codex konnte die Sitzung nicht laden</strong>
+<p id="recoveryReason" role="status"></p>
+<p>Du kannst die bisherige Sitzung erneut laden oder mit einem Auszug aus dem gespeicherten Chat neu starten. Beides sendet deine Nachricht erneut. Der Verlauf bleibt erhalten. Dateien und interner Sitzungszustand werden beim Neustart nicht wiederhergestellt.</p>
+<div><button id="retrySession">Erneut versuchen</button>
+<button id="recoverSession" class="primary">Aus Chatverlauf wiederherstellen</button>
+<button id="editRecoveryDraft">Zurück zur Eingabe</button></div>
+</section>
 <form id="composer" hidden>
 <div id="progress" hidden><span id="step" role="status"></span><time id="elapsed"></time></div>
 <div id="progressSteps" hidden></div>

@@ -669,3 +669,9 @@ nav .children button.more-chats{display:grid;grid-template-columns:minmax(0,1fr)
 
 header #status.stopping::before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
 header #status.stopping::before,i.stopping{background:#e5ad19}
+#sessionRecovery{width:min(100%,910px);margin:0 auto;padding:16px 5%;max-height:55dvh;overflow:auto;border-top:1px solid var(--stroke)}
+#sessionRecovery p{margin:5px 0;color:var(--mute);font-size:14px}
+#sessionRecovery div{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+#sessionRecovery button{font-size:14px;padding:9px 12px}
+#editRecoveryDraft{background:transparent;border-color:transparent}
+.agent-switch-divider time{white-space:nowrap}

@@ -1656,6 +1656,7 @@ def _is_ui_event(e):
         or e.get("scriptRun")
         or e.get("cronTrigger")
         or e.get("forkedFrom")
+        or e.get("sessionRecovered")
         or e.get("projectMove")
         or e.get("agentSwitch")
         or e.get("stopReason")
@@ -1799,6 +1800,7 @@ def _is_message_boundary(e):
         or e.get("scriptRun")
         or e.get("cronTrigger")
         or e.get("forkedFrom")
+        or e.get("sessionRecovered")
         or e.get("projectMove")
         or e.get("agentSwitch")
     )
@@ -6965,8 +6967,10 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 )))
             result = rpc(turn_id, "session/prompt", dict(
                 sessionId=thread["session"], prompt=blocks))
-            recover_session = None
             record(result)
+            if recover_session is not None:
+                record({"sessionRecovered": {"agent": "codex"}})
+                recover_session = None
             if (
                 not turn_had_usage_update
                 and not turn_tool_calls

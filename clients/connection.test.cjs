@@ -22,7 +22,7 @@ test('save, restart, retry offline, change server and forget',async()=>{
         if(offline)throw Error('offline')
         return path?{}:[]
       },
-      drafts:new Map(),restored:new Map(),selectedChats:new Map(),expanded:new Set(),choices:new Map(),modeChoices,loadModels(){},select(){},config:null})
+      sessionFailures:new Map(),drafts:new Map(),restored:new Map(),selectedChats:new Map(),expanded:new Set(),choices:new Map(),modeChoices,loadModels(){},select(){},config:null})
     const part=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)))
     await vm.runInContext(part('let saved',"$('newProject').onclick")+
       part('async function restore()', 'function poll()'),context)

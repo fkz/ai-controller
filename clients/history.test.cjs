@@ -112,7 +112,7 @@ test('accepted prompts are not restored into the composer after a failed chat re
   })
   const part=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)))
   require('vm').runInContext(
-    part('function show(data,p)','const tabName=')+part('async function action(method','$(\'toggle\').onclick'),
+    part('function show(data,p)','const tabName=')+part('function draftTextFor','function setDraft(')+part('const sessionFailures=','$(\'toggle\').onclick'),
     context)
 
   // Case 1: History confirms requestId before the HTTP call drops -> never restore.
@@ -150,12 +150,18 @@ test('accepted prompts are not restored into the composer after a failed chat re
     calls.push(body)
     if(!body.recoverSession)throw failure
   }
-  context.confirm=()=>false
+  $('prompt').focus=()=>{}
   await context.action('chat',{prompt:'Abbruch'})
   assert.equal(calls.length,1)
+  assert.equal(context.renderSessionRecovery('p/other'),false)
+  assert.equal(context.renderSessionRecovery('p/main'),true)
+  assert.equal($('recoveryReason').textContent,'Datei fehlt')
+  $('editRecoveryDraft').onclick()
+  assert.equal(context.renderSessionRecovery('p/main'),false)
   assert.equal($('prompt').value,'Abbruch')
-  context.confirm=message=>message.includes('Datei fehlt')
   await context.action('chat',{prompt:'Weiter'})
+  assert.equal(context.renderSessionRecovery('p/main'),true)
+  await $('recoverSession').onclick()
   assert.equal(calls.length,3)
   assert.equal(calls[2].recoverSession,'0682c5f2076f')
   assert.equal(calls[2].requestId,calls[1].requestId)
@@ -362,4 +368,11 @@ test('agentSwitch renders a divider and per-turn agent labels stay accurate acro
   assert.equal(dividers.length,2)
   assert.equal(dividers[0].children[0].text,'Wechsel zu Antigravity · Kontext übergeben')
   assert.equal(dividers[1].children[0].text,'Wechsel zu Codex · Sitzung fortgesetzt · Kontext übergeben')
+})
+
+test('successful session recovery has a timestamped divider',()=>{
+  const [bar]=ctx.historyNodes([{event:{sessionRecovered:{agent:'codex'}},time:123,seq:7}],{querySelectorAll:()=>[]})
+  assert.equal(bar.cls,'agent-switch-divider')
+  assert.match(bar.children[0].text,/wiederhergestellt/)
+  assert.equal(bar.children[1].dataset.seconds,123)
 })

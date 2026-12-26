@@ -1359,6 +1359,7 @@ function render(){
   renderTree()
   if(typeof renderShareTarget==='function')renderShareTarget()
   if(typeof renderAttachments==='function')renderAttachments()
+  $('sessionRecovery').hidden=true
   if(composingNewChat&&!p){
     renderQuickNewChat()
     return
@@ -1393,11 +1394,12 @@ function render(){
   $('feed').dataset.agent=chat?.agent||p?.agent||'codex'
   $('feed').classList.toggle('files-mode',!!p&&files)
   renderQuestion(p)
-  $('composer').hidden=!p||!inChat||!$('questionForm').hidden
   const statusLabel=({off:'Aus',running:'Aktiv',starting:'Startet',stopping:'Fährt herunter',deleting:'Löschen ausstehend'})[vmStatus]||''
   const projectName=p&&inChat&&chat?p.name:''
   $('status').textContent=[statusLabel,projectName].filter(Boolean).join(' · ')
   $('status').title=projectName
+  const showInput=p&&inChat&&$('questionForm').hidden
+  $('composer').hidden=!showInput||renderSessionRecovery(draftKey())
   $('warning').textContent=p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':account.state==='error'?'ChatGPT-Anmeldung prüfen und erneut verbinden.':''
   if(p?.idle_error&&p.status==='running'&&p.vm){
     const discard=el('button','VM ohne Sicherung löschen')
@@ -2011,6 +2013,12 @@ function historyNodes(data,feed,opts=null){
         ?'Ausgelöst durch Cron-Job „'+t.job+'“ (Skript „'+(t.script||'')+'“)'
         :'Ausgelöst durch Skript „'+(t.script||'')+'“'
       nodes.push(el('div',label,'tool'))
+    }else if(e.sessionRecovered){
+      flush()
+      const box=el('div','','agent-switch-divider')
+      box.append(el('span','Codex-Sitzung aus dem Chatverlauf wiederhergestellt'))
+      stamp(box,time)
+      nodes.push(box)
     }else if(e.projectMove){
       flush()
       const mv=e.projectMove
@@ -5273,6 +5281,7 @@ async function connect(credentials){
     if(typeof newChatSettings!=='undefined')newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null}
     if(typeof resolvedRouter!=='undefined')resolvedRouter=null
     if(typeof recentRouteNotices!=='undefined')recentRouteNotices.clear()
+    sessionFailures.clear()
     drafts.clear()
     if(typeof draftUpdatedAt!=='undefined')draftUpdatedAt.clear()
     if(typeof localCreatedAt!=='undefined')localCreatedAt.clear()
@@ -5870,7 +5879,30 @@ if($('newChatSettingsForm'))$('newChatSettingsForm').onsubmit=async e=>{
     }
   }finally{$('saveDefaultsBtn').disabled=false}
 }
-async function action(method,body={},localImages=[]){
+const sessionFailures=new Map()
+function renderSessionRecovery(key){
+  const failure=sessionFailures.get(key)
+  if(!failure||actions.has(key))return false
+  $('sessionRecovery').hidden=false
+  $('recoveryReason').textContent=failure.reason
+  function resolve(choice){
+    if(key!==draftKey()||sessionFailures.get(key)!==failure||actions.has(key))return
+    sessionFailures.delete(key)
+    if(choice==='edit'){
+      render()
+      $('prompt').focus()
+      return
+    }
+    const body={...failure.body}
+    if(choice==='recover')body.recoverSession=failure.fingerprint
+    return action('chat',body,failure.localImages,true)
+  }
+  $('retrySession').onclick=()=>resolve('retry')
+  $('recoverSession').onclick=()=>resolve('recover')
+  $('editRecoveryDraft').onclick=()=>resolve('edit')
+  return true
+}
+async function action(method,body={},localImages=[],retry=false){
   const p=project()
   if(!p)return
   const isChat=method==='chat'
@@ -5885,7 +5917,7 @@ async function action(method,body={},localImages=[]){
     else drafts.delete(key)
     restored.delete(key)
     if(typeof setDraftImages==='function')setDraftImages(key,[])
-    body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
+    if(!retry)body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
     Object.assign(task,body,{previewImages:localImages})
     $('prompt').value=''
     const feed=$('feed')
@@ -5912,25 +5944,18 @@ async function action(method,body={},localImages=[]){
   setTimeout(refresh,350)
   render()
   try{
-    if(isChat&&localImages.length){
+    if(isChat&&localImages.length&&!retry){
       body.images=await uploadDraftImages(p.id,localImages)
     }
-    try{
-      await request('/'+p.id+'/'+method,body)
-    }catch(error){
-      const match=/codex · session\/load · ACP-Fehler .+? · Sitzung \(SHA-256\) ([a-f0-9]{12})(?: · ([^\n]+))?/i.exec(error.message)
-      if(!isChat||!match||task.accepted||key!==draftKey()||!confirm(
-        'Codex konnte die Sitzung nicht laden. Der Chatverlauf bleibt erhalten.\n'+
-        (match[2]?match[2]+'\n\n':'\n')+
-        'Neue Codex-Sitzung mit einem gekürzten Verlauf aus der Datenbank starten und diese Nachricht erneut senden? '+
-        'Interner Sitzungszustand und Dateien werden dadurch nicht wiederhergestellt.'
-      ))throw error
-      await request('/'+p.id+'/chat',{...body,recoverSession:match[1]})
-    }
+    await request('/'+p.id+'/'+method,body)
     if(isChat){choices.delete(key);modeChoices.delete(key)}
   }
-  catch{
+  catch(error){
     if(isChat&&!task.accepted){
+      const match=/codex · session\/load · ACP-Fehler .+? · Sitzung \(SHA-256\) ([a-f0-9]{12})(?: · ([^\n]+))?/i.exec(error.message)
+      if(match&&!draftTextFor(key)&&!hasDraftImagesFor(key)){
+        sessionFailures.set(key,{body,localImages,fingerprint:match[1],reason:match[2]||'Die gespeicherte Sitzung ist nicht verfügbar.'})
+      }
       let saved=false
       if(body.prompt){
         if(key!==draftKey()&&!drafts.get(key)){
