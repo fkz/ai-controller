@@ -16,7 +16,7 @@ function resetAntigravityModels(){
   agyModelFetchedAt.clear()
 }
 const steps={
-  sending:'Nachricht wird gesendet',auth:'Anmeldung wird geprüft',restore:'Sicherung wird geladen',
+  shutdown:'Nachricht angenommen – VM startet nach dem Herunterfahren neu',sending:'Nachricht wird gesendet',auth:'Anmeldung wird geprüft',restore:'Sicherung wird geladen',
   start:'VM startet',setup:'Arbeitsumgebung wird eingerichtet',
   bootstrap:'Bootstrap-VM startet',installer:'NixOS-Installer startet',
   image:'Systemimage wird geschrieben',boot:'NixOS startet',
@@ -1366,7 +1366,9 @@ function render(){
   const inChat=!files&&!usage&&!secretsTab&&!scriptsTab
   const readingView=inChat&&chat?current+'/'+chat.id:''
   if($('feed').dataset.readingView!==readingView)$('feed').dataset.readingView=readingView
-  $('status').classList.toggle('active',p?.status==='running')
+  const vmStatus=p&&actions.has('stop:'+p.id)?'stopping':p?.status
+  $('status').classList.toggle('stopping',vmStatus==='stopping')
+  $('status').classList.toggle('active',vmStatus==='running')
   renderChatActions(chat,!inChat||!chat||!!progress||actions.has(draftKey()))
   $('editChat').hidden=!chat||!inChat
   const regen=$('regenTitle')
@@ -1392,11 +1394,11 @@ function render(){
   $('feed').classList.toggle('files-mode',!!p&&files)
   renderQuestion(p)
   $('composer').hidden=!p||!inChat||!$('questionForm').hidden
-  $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',deleting:'Löscht'})[p.status]:''
+  $('status').textContent=p?({off:'Aus',running:'Aktiv',starting:'Startet',stopping:'Fährt herunter',deleting:'Löschen ausstehend'})[vmStatus]:''
   $('warning').textContent=p?.idle_error?'Automatischer Stopp fehlgeschlagen. Die VM kann weiter Kosten verursachen. Erneuter Versuch folgt.':account.state==='error'?'ChatGPT-Anmeldung prüfen und erneut verbinden.':''
   if(p?.idle_error&&p.status==='running'&&p.vm){
     const discard=el('button','VM ohne Sicherung löschen')
-    discard.disabled=p.exclusive||actions.has(p.id)
+    discard.disabled=p.exclusive||actions.has('stop:'+p.id)||actions.has(p.id)
     discard.onclick=()=>{
       if(project()?.id===p.id&&confirm('VM '+p.vm+' für „'+p.name+'“ bei Hetzner endgültig löschen? Es werden keine Daten übertragen. Alle Änderungen seit der letzten Sicherung gehen verloren.')){
         action('stop',{discardVm:p.vm})
@@ -1429,13 +1431,13 @@ function render(){
   $('scriptsTab').classList.toggle('selected',scriptsTab)
   const task=actions.get(draftKey())||actions.get(current)
   const busy=!!(progress||task||(p.exclusive??p.busy))
-  $('toggle').textContent=p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
+  $('toggle').textContent=vmStatus==='stopping'?'VM fährt herunter …':p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
   $('turnActions').hidden=!progress?.controllable||progress.interrupt==='stop'
   renderWaiting(progress)
   $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   updateTurnActions()
   window.updateSpeechActions?.()
-  $('toggle').disabled=p.busy||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
+  $('toggle').disabled=p.busy||actions.has('stop:'+current)||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   if(isDynamicCatalogAuth(auth))loadAntigravityModels(auth)
   renderChatAuth(p,chat,busy)
   renderModels({...p,...(chat||{})},busy)
@@ -1446,6 +1448,7 @@ function render(){
   if(typeof renderProgressSteps==='function'&&$('progressSteps'))renderProgressSteps($('progressSteps'),viewProgress,draftKey())
   tick()
   $('hint').textContent=busy?(task?.label||(viewProgress?'':'Auftrag läuft …')):
+    vmStatus==='stopping'?'Neue Nachrichten starten die VM nach dem Herunterfahren erneut.':
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
     'Automatischer Stopp nach '+(p.idle_minutes||30)+' Min. ohne Aktivität.'
   const mode=$('permissionMode')
@@ -5867,7 +5870,7 @@ async function action(method,body={},localImages=[]){
   const p=project()
   if(!p)return
   const isChat=method==='chat'
-  const actionKey=isChat?draftKey():p.id
+  const actionKey=isChat?draftKey():method==='stop'?'stop:'+p.id:p.id
   if(actions.has(actionKey))return
   const task={started:Date.now()/1000,label:{stop:body.discardVm?'VM wird gelöscht …':'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
   const key=draftKey()

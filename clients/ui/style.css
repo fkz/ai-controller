@@ -665,3 +665,6 @@ nav .children button.more-chats{display:grid;grid-template-columns:minmax(0,1fr)
   .idle-actions button{min-height:60px;flex-direction:row}
   .idle-actions svg{width:24px;height:24px}
 }
+
+header #status.stopping::before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
+header #status.stopping::before,i.stopping{background:#e5ad19}

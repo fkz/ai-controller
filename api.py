@@ -56,6 +56,22 @@ admission = threading.Lock()
 writers = {}
 boot_locks = {}
 leases = {}
+shutdowns = {}
+
+
+def begin_shutdown(pid):
+    # Caller owns the exclusive VM lock and admission. Transfer the lock
+    # to the last remaining lease when shutdown completes.
+    shutdowns[pid] = threading.Event()
+    leases[pid] = 1
+
+
+def end_shutdown(pid, lock):
+    shutdowns.pop(pid).set()
+    leases[pid] -= 1
+    if not leases[pid]:
+        lock.release()
+
 turn = threading.local()
 LIMITS_TTL = 60
 limits_lock = threading.Lock()
@@ -1006,6 +1022,8 @@ def operation(pid, action, cid):
             raise Conflict("Chat busy")
         if not (shared and leases.get(pid)) and not lock.acquire(False):
             raise Conflict("Project busy")
+        if action == "stop":
+            begin_shutdown(pid)
         if shared:
             leases[pid] = leases.get(pid, 0) + 1
         if action == "chat":
@@ -1024,7 +1042,9 @@ def operation(pid, action, cid):
                 project_progress.pop(pid, None)
             if shared:
                 leases[pid] -= 1
-            if not shared or not leases[pid]:
+            if action == "stop":
+                end_shutdown(pid, lock)
+            elif not shared or not leases[pid]:
                 lock.release()
 
 
@@ -2229,6 +2249,19 @@ def _log_vm_start(p, server, *, fresh, from_snapshot):
     )
 
 
+def save_vm(p, status):
+    with writer(p["id"]):
+        current = projects()[p["id"]]
+        for field in ("instance", "vm", "ip", "ipv6", "from_snapshot", "snapshot", "idle_error"):
+            if field in p:
+                current[field] = p[field]
+            else:
+                current.pop(field, None)
+        save(current, status)
+        p.clear()
+        p.update(current)
+
+
 def start(p):
     if p["status"] == "running":
         return
@@ -2236,13 +2269,7 @@ def start(p):
         raise Conflict("Finish the pending shutdown first")
 
     def checkpoint(status):
-        # Creating chats stays responsive during a slow VM boot or restore.
-        with writer(p["id"]):
-            current = projects()[p["id"]]
-            for field in ("chats", "main_name", "last_activity", "secrets", "chatSecrets", "scripts", "chatScripts", "suggestion"):
-                if field in current:
-                    p[field] = current[field]
-            save(p, status)
+        save_vm(p, status)
 
     storage.check_config()
     worker.secret("hcloud")
@@ -2332,18 +2359,18 @@ def stop(p):
         server = worker.find(p)
         if server:
             p["vm"] = server["id"]
-            save(p, "deleting")
+            save_vm(p, "deleting")
         else:
             if p.get("vm"):
                 raise Conflict("Known VM missing from project lookup")
-            save(p, "off")
+            save_vm(p, "off")
             return
     if p["status"] != "deleting":
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             worker.backup(p, folder)
             p["snapshot"] = storage.publish(folder, p, history(p))
-            save(p, "deleting")
+            save_vm(p, "deleting")
     worker.remove(p)
     finish_stop(p)
 
@@ -2356,7 +2383,7 @@ def finish_stop(p):
     for k in ("instance", "vm", "ip", "ipv6"):
         p.pop(k, None)
     p.pop("idle_error", None)
-    save(p, "off")
+    save_vm(p, "off")
 
 
 questions = {}
@@ -6284,6 +6311,20 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     def record(body):
         event(p, body, chat_id)
 
+    pid = p["id"]
+    with admission:
+        pending = shutdowns.get(pid)
+        if pending:
+            state = active[(pid, chat_id)]
+            state.update(step="shutdown", requestId=request_id)
+            state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
+    if pending:
+        pending.wait()
+        if state.get("interrupt") == "stop":
+            return {"stopped": True}
+        p = projects()[pid]
+        phase(p, "auth")
+
     auth = chat_auth(p, chat_id)
     subscription = auth in ("chatgpt", "google", "mistral")
     if auth == "google":
@@ -6872,7 +6913,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             if prior_max_seq > 0 and prev_agent and prev_agent != current_agent
             else None
         )
-        state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
+        with admission:
+            if "_queued_items" not in state:
+                state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
         while True:
             reset_prompt_progress()
             phase(p, "working")
@@ -7107,16 +7150,21 @@ def check_idle(pid, lock, now):
                 p.pop("idle_error", None)
                 save(p, p["status"])
                 return
+        with admission:
+            begin_shutdown(pid)
         stop(p)
-        p.pop("idle_error", None)
-        save(p, "off")
     except Exception as exc:
         print("Idle stop failed", pid, type(exc).__name__, flush=True)
-        p = projects()[pid]
-        p["idle_error"] = True
-        save(p, p["status"])
+        with writer(pid):
+            p = projects()[pid]
+            p["idle_error"] = True
+            save(p, p["status"])
     finally:
-        lock.release()
+        with admission:
+            if pid in shutdowns:
+                end_shutdown(pid, lock)
+            else:
+                lock.release()
 
 
 def monitor():
@@ -7136,6 +7184,7 @@ def public(p, catalog_cache=None, all_projects=None):
             for (project, cid), state in active.items() if project == pid
         }
         proj_prog = dict(project_progress[pid]) if pid in project_progress else None
+        stopping = pid in shutdowns and p.get("status") != "off"
         busy = pid in locks and locks[pid].locked()
     chats = [{"id": "main", "name": p.get("main_name", "Hauptchat"), "progress": running.get("main"), "createdAt": p.get("createdAt")}]
     for cid, item in p.get("chats", {}).items():
@@ -7227,7 +7276,8 @@ def public(p, catalog_cache=None, all_projects=None):
         "secrets": sorted(p.get("secrets", [])),
         "scripts": sorted((p.get("scripts") or {}).keys()),
         "permissionGrants": list(p.get("permissionGrants") or []),
-        "exclusive": busy and not running,
+        **({"status": "stopping"} if stopping else {}),
+        "exclusive": busy and not running and not stopping,
         "backed_up": bool(p.get("snapshot")),
         "agent": p.get("agent", "codex"),
         "auth": p.get("auth", "api-key"),
@@ -8245,7 +8295,7 @@ class Handler(BaseHTTPRequestHandler):
                             if not reconcile_missing_vm(p):
                                 if not worker.find(p):
                                     raise Conflict("VM identity not confirmed")
-                                save(p, "deleting")
+                                save_vm(p, "deleting")
                                 stop(p)
                         else:
                             (start if action == "start" else stop)(p)

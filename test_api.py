@@ -571,6 +571,78 @@ class Lifecycle(unittest.TestCase):
             with api.admission:
                 api.active.pop((p["id"], cid), None)
 
+    def test_chat_during_shutdown(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        path = "/" + pid
+        p = api.projects()[pid]
+        p.update(vm=123, completedAt=42)
+        api.save(p, "running")
+        ready, release = threading.Event(), threading.Event()
+
+        def backup(*args):
+            ready.set()
+            self.assertTrue(release.wait(10))
+
+        proc = adapter("test", "done")
+        proc.stdout = io.StringIO(proc.stdout.read() + '{"id":10,"result":{"stopReason":"end_turn"}}\n')
+        self.enterContext(patch.object(worker, "backup", side_effect=backup))
+        self.enterContext(patch.object(storage, "publish", return_value={"files": {}}))
+        self.enterContext(patch.object(storage, "restore", return_value=None))
+        remove = self.enterContext(patch.object(worker, "remove"))
+        self.enterContext(patch.object(account, "access", return_value="token"))
+        self.enterContext(patch.object(worker, "secret", return_value="key"))
+        create = self.enterContext(patch.object(worker, "create", return_value={
+            "id": 2, "public_net": {"ipv4": {"ip": "localhost"}}}))
+        self.enterContext(patch.object(worker, "ready"))
+        self.enterContext(patch.object(worker, "connect", return_value=proc))
+        with ThreadPoolExecutor() as pool:
+            stop = pool.submit(self.call, path + "/stop", {})
+            try:
+                self.assertTrue(ready.wait(5))
+                self.assertEqual(self.call()[0]["status"], "stopping")
+                self.call(path + "/read", {"completedAt": 42})
+                cid = self.call(path + "/chats", {"name": "New"}, 201)["id"]
+                turn = pool.submit(self.call, path + "/chat", {"prompt": "first"})
+                for _ in range(100):
+                    if (self.call()[0]["progress"] or {}).get("step") == "shutdown":
+                        break
+                    time.sleep(.01)
+                self.call(path + "/queue", {"prompt": "second"})
+                create.assert_not_called()
+            finally:
+                release.set()
+            stop.result()
+            turn.result()
+        remove.assert_called_once()
+        create.assert_called_once()
+        prompts = [r["params"]["prompt"][0]["text"] for r in
+                   map(json.loads, proc.stdin.getvalue().splitlines()) if r.get("method") == "session/prompt"]
+        self.assertEqual(prompts, ["first", "second"])
+        self.assertIn(cid, api.projects()[pid]["chats"])
+        self.assertEqual(api.projects()[pid]["readThrough"], 42)
+
+    def test_move_during_idle_shutdown(self):
+        pid, target = [self.call("", {"name": name}, 201)["id"] for name in ("from", "to")]
+        cid = self.call(f"/{pid}/chats", {"name": "Move"}, 201)["id"]
+        p = api.projects()[pid]
+        p.update(vm=123, last_activity=1)
+        api.save(p, "running")
+
+        def remove(project):
+            self.assertEqual(api.public(project)["status"], "stopping")
+            self.call(f"/{pid}/move", {"chatId": cid, "targetProjectId": target})
+
+        with patch.object(worker, "workspace_idle", return_value=api.IDLE_SECONDS), \
+                patch.object(worker, "backup"), patch.object(storage, "publish", return_value={}), \
+                patch.object(worker, "remove", side_effect=remove):
+            api.sweep(api.IDLE_SECONDS + 2)
+        self.assertEqual(api.projects()[pid]["status"], "off")
+        self.assertNotIn(cid, api.projects()[pid]["chats"])
+        self.assertIn(cid, api.projects()[target]["chats"])
+
     def test_parallel_chats(self):
         from concurrent.futures import ThreadPoolExecutor
 
