@@ -12,6 +12,18 @@ let
     installPhase = "install -Dm755 antigravity $out/bin/agy";
     meta.platforms = [ "x86_64-linux" ];
   };
+  mistral_vibe = pkgs.stdenv.mkDerivation {
+    pname = "mistral-vibe";
+    version = "3.2.9";
+    src = pkgs.fetchurl {
+      url = "https://github.com/mistralai/mistral-vibe/releases/download/v3.2.9/vibe-acp-linux-x86_64-3.2.9.tar.gz";
+      hash = "sha512-619ea9a75a613fb7f6abe999d910b440763cadd99cee206ce888079de9e67877b2311290c4020dde3665975bb4502ee5df49e97b42bcd86b39870130248c4ffe";
+    };
+    nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+    sourceRoot = ".";
+    installPhase = "install -Dm755 vibe-acp $out/bin/vibe-acp";
+    meta.platforms = [ "x86_64-linux" ];
+  };
   cfg = config.services.ai-controller;
   net = cfg.network;
   network = ./worker-network.nix;
@@ -26,7 +38,7 @@ let
     extra-trusted-public-keys = [ cache.publicKey ];
   };
   workerSystem = extra: import ./worker-image.nix {
-    inherit pkgs agy;
+    inherit pkgs agy mistral_vibe;
     modules = [ network cfg.worker.configuration ]
       ++ lib.optional cached { nix.settings = cacheSettings; }
       ++ extra;
@@ -507,7 +519,7 @@ in {
     wantedBy = [ "multi-user.target" ];
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ] ++ lib.optional journalCfg.enable "systemd-tmpfiles-setup.service";
-    path = [ pkgs.openssh pkgs.codex agy pkgs.mistral-vibe pkgs.bubblewrap ] ++ cfg.scriptPackages;
+    path = [ pkgs.openssh pkgs.codex agy mistral_vibe pkgs.bubblewrap ] ++ cfg.scriptPackages;
     serviceConfig = {
       DynamicUser = true;
       StateDirectory = "ai-controller";
