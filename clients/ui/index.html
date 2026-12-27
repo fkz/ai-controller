@@ -40,7 +40,7 @@
   </div>
   <h1 id="sectionHeading"></h1>
   <div class="section-meta"><span id="sectionSubtitle"></span><span id="sectionVm"></span></div>
-  <div class="section-cost">
+  <div id="sectionCost" class="section-cost">
     <button id="sectionPrice" aria-controls="sectionBreakdown">
       <span class="section-price-label"><span id="sectionEstimate">Geschätzte API-Kosten</span><span id="sectionMore">Details ›</span></span>
       <span class="section-total"><strong id="sectionUsd"></strong><span id="sectionTokens"></span></span>
@@ -65,9 +65,14 @@
         <span>Skripte<span id="scriptsDetail"></span></span><b id="scriptsCount"></b>
       </button>
     </div>
-    <div class="section-line"><h2>Letzte Skriptläufe</h2><span>Gesamtes Projekt</span></div>
-    <div id="sectionRuns"></div>
+    <h2 class="runs-title"><button id="sectionRunHistory">Skriptläufe im Chat <span>Verlauf ›</span></button></h2>
+    <div id="sectionRuns" class="section-runs"></div>
   </div>
+  <div id="sectionHistory" hidden>
+    <p>Die letzten Aufrufe aus diesem Chat, neueste zuerst</p>
+    <div id="sectionHistoryList" class="section-runs"></div>
+  </div>
+  <div id="sectionRunDetail" hidden></div>
   <div id="sectionUsage" hidden>
     <div id="sectionShares">
       <div class="section-line">

@@ -2748,6 +2748,30 @@ function selectTab(tab){
   resetView();render();refreshView()
   if(usage)loadLimits(false)
 }
+// Android system back and the desktop shortcut follow the same route as
+// the toolbar. Handle Escape before native dialog dismissal so repeated
+// back actions cannot skip an intermediate page.
+window.chatOverviewBack=()=>{
+  if($('sections').open&&$('chatDialog').open){
+    $('chatDialog').close()
+    return true
+  }
+  if(document.querySelector('dialog[open]:not(#sections)'))return false
+  if($('sections').open)backInOverview()
+  else if(project()&&tabName()!=='history')openChatOverview()
+  else return false
+  return true
+}
+document.addEventListener('keydown',event=>{
+  if(event.defaultPrevented||event.isComposing)return
+  if(event.key!=='Escape'&&!(event.altKey&&event.key==='ArrowLeft'))return
+  if(document.querySelector('dialog[open]:not(#sections)'))return
+  if(event.repeat){
+    if($('sections').open)event.preventDefault()
+    return
+  }
+  if(window.chatOverviewBack())event.preventDefault()
+})
 $('title').onclick=openChatOverview
 $('sectionRename').onclick=()=>$('editChat').click()
 $('usageTab').onclick=()=>{

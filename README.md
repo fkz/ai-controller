@@ -129,7 +129,11 @@ Im Chat öffnet **＋** neben dem Eingabefeld die Bilder im App-Bereich zur Mehr
 
 ### Chatübersicht
 
-Ein Klick auf den Chattitel öffnet die Übersicht mit dem Kontextfenster und den Bereichen **Dateien**, **Secrets** und **Skripte**. Die Dateizahl bezieht sich auf den Arbeitsbereich des Chats. Die Secret-Zahl enthält projektweite und zusätzliche Chat-Freigaben. Die letzten drei Skriptläufe stammen aus dem gesamten Projekt. Aufklappen zeigt Startzeit, Ausführungsort und gegebenenfalls den Exit-Code.
+Ein Klick auf den Chattitel öffnet die Übersicht mit dem Kontextfenster und den Bereichen **Dateien**, **Secrets** und **Skripte**. Die Dateizahl bezieht sich auf den Arbeitsbereich des Chats. Die Secret-Zahl enthält projektweite und zusätzliche Chat-Freigaben.
+
+**Skriptläufe im Chat** zeigt die letzten drei direkt vom Agenten oder manuell im Chat gestarteten Aufrufe mit Parametern. **Ausgabe** klappt die protokollierten Meldungen auf. **Verlauf** öffnet bis zu 30 Aufrufe. Ein Klick auf einen Lauf zeigt alle Parameter, Status, Zeiten, Ausführungsort, Exit-Code und die verfügbare Ausgabe. Zurück führt an dieselbe Stelle der vorherigen Ansicht. Aufgeklappte Ausgaben bleiben erhalten.
+
+Die Übersicht fragt `GET /projects/{id}/scripts?chatId={chatId}&runScope=chat` ab. Der Controller filtert vor dem Begrenzen der Treffer. Cron-Jobs und Läufe aus anderen Chats bleiben auch dann außen vor, wenn sie den aktuellen Chat als Ziel haben. Bei älteren Controllern filtert die App die letzten 30 Projektläufe lokal. Der projektweite Verlauf bleibt unter **Skripte** verfügbar.
 
 Ein Klick auf die Kostenschätzung oder die Tokenzeile öffnet **Token & Kosten**. Dort lässt sich die Verteilung zwischen Token und geschätzten Kosten umschalten. **Vollständiger Verbrauch** führt zu Kontingenten, Projektwerten und einzelnen Anfragen. Über den Titel und **Zum Chat** geht es zurück.
 

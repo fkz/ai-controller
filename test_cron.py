@@ -116,6 +116,33 @@ class CronAndScriptTriggerTests(unittest.TestCase):
             "AI_CRON_JOBS": str(cron_file),
         }
 
+    def test_chat_runs_filter_origin_before_limit_and_preserve_project_view(self):
+        pid = self.call("", {"name": "Werkstatt"}, 201)["id"]
+        cid = self.call(f"/{pid}/chats", {"name": "Tests"}, 201)["id"]
+        path = f"/{pid}/scripts?chatId={cid}"
+        with patch.dict(os.environ, self._write_configs({}, {})):
+            agent = api.create_script_run("check", project_id=pid, chat_id=cid,
+                                          source="agent", args=["--label", "two words"])
+            api.finish_script_run(agent, status="failed", exit_code=2,
+                                  stdout="result", stderr="warning", truncated=True)
+            manual = api.create_script_run("check", project_id=pid, chat_id=cid)
+            for _ in range(31):
+                api.create_script_run("other", project_id=pid, chat_id="main", source="agent")
+            api.create_script_run("job", project_id=pid, chat_id=cid, source="cron", job_name="nightly")
+            api.create_script_run("job", project_id=pid, chat_id=cid, source="manual", job_name="nightly")
+            api.create_script_run("unknown", project_id=pid)
+            api.create_script_run("other-project", project_id="other", chat_id=cid)
+            runs = self.call(path + "&runScope=chat")["runs"]
+            self.assertEqual([r["id"] for r in runs], [manual, agent])
+            self.assertEqual(runs[1]["args"], ["--label", "two words"])
+            self.assertEqual(runs[1]["stdout"], "result")
+            self.assertEqual(runs[1]["stderr"], "warning")
+            self.assertTrue(runs[1]["truncated"])
+            self.assertEqual(len(self.call(path)["runs"]), 30)
+            main = self.call(f"/{pid}/scripts?chatId=main&runScope=chat")["runs"]
+            self.assertEqual(len(main), 30)
+            self.assertTrue(all(r["chat"] == "main" for r in main))
+
     def test_cron_api_toggle_manual_run_and_history(self):
         p = self.call("", {"name": "Werkstatt"}, 201)
         pid = p["id"]

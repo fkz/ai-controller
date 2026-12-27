@@ -1,7 +1,7 @@
 'use strict'
 
 // The overview sits above the active view. Keep the feed, scroll position and
-// draft intact while switching between the overview and its cost breakdown.
+// draft intact while switching between the overview and its detail pages.
 let activeOverview=null
 
 function syncChatOverview(p,chat){
@@ -12,48 +12,78 @@ function syncChatOverview(p,chat){
   }
   const name=chat?.name||p.name
   const model=choices.get(draftKey())?.model||chat?.model||p.model||agentDisplayName(chat?.agent||p.agent)
-  $('sectionHeading').textContent=state.details?'Token & Kosten':name
-  $('sectionSubtitle').textContent=(state.details?name:p.name)+' · '+model
+  const home=state.page==='home'
+  const titles={home:name,usage:'Token & Kosten',history:'Skriptläufe',run:'Skriptausführung'}
+  $('sectionHeading').textContent=titles[state.page]
+  $('sectionSubtitle').textContent=home?p.name+' · '+model:state.page==='usage'?name+' · '+model:p.name+' · '+name
   $('sectionSubtitle').title=authLabel(chat?.auth||p.auth)
-  $('sectionRename').hidden=state.details||!chat
-  $('sectionVm').hidden=state.details
+  $('sectionRename').hidden=!home||!chat
+  $('sectionVm').hidden=!home
   $('sectionVm').dataset.status=p.status
   $('sectionVm').textContent=({running:'VM aktiv',starting:'VM startet',stopping:'VM stoppt',off:'VM aus',deleting:'Wird gelöscht'})[p.status]||p.status
 }
 
-function showSectionUsage(details){
+function showSectionPage(page,restore){
   const state=activeOverview
-  state.details=details
-  $('sectionHome').hidden=details
-  $('sectionUsage').hidden=!details
-  $('sectionBreakdown').hidden=!details
-  $('sectionMini').hidden=details
-  $('sectionMore').hidden=details
-  $('sectionPrice').disabled=details
-  $('sectionPrice').setAttribute('aria-expanded',String(details))
-  $('chatTab').querySelector('span').textContent=details?'Übersicht':'Zum Chat'
+  const dialog=$('sections')
+  if(state.page&&!restore){
+    state.stack.push({page:state.page,scroll:dialog.scrollTop,focus:document.activeElement})
+  }
+  state.page=page
+  const usage=page==='usage'
+  $('sectionHome').hidden=page!=='home'
+  $('sectionCost').hidden=page!=='home'&&!usage
+  $('sectionUsage').hidden=!usage
+  $('sectionBreakdown').hidden=!usage
+  $('sectionMini').hidden=usage
+  $('sectionMore').hidden=usage
+  $('sectionPrice').disabled=usage
+  $('sectionPrice').setAttribute('aria-expanded',String(usage))
+  $('sectionHistory').hidden=page!=='history'
+  $('sectionRunDetail').hidden=page!=='run'
+  const previous=state.stack.at(-1)?.page
+  $('chatTab').querySelector('span').textContent=previous==='history'?'Skriptläufe':previous?'Übersicht':'Zum Chat'
   syncChatOverview(project(),selectedChat())
-  $('sections').scrollTop=0
-  $('chatTab').focus()
+  const target=restore?.focus?.isConnected?restore.focus:$('chatTab')
+  target.focus({preventScroll:true})
+  dialog.scrollTop=restore?.scroll||0
+}
+
+function backInOverview(){
+  const previous=activeOverview.stack.pop()
+  if(previous)showSectionPage(previous.page,previous)
+  else selectTab('history')
 }
 
 function openChatOverview(){
   const dialog=$('sections')
-  const state={pid:current,cid:chatId(),origin:config,metric:'cost'}
+  const state={pid:current,cid:chatId(),origin:config,metric:'cost',stack:[]}
   activeOverview=state
-  dialog.onclose=()=>{if(!dialog.open)activeOverview=null}
-  dialog.oncancel=e=>{
-    if(state.details){
-      e.preventDefault()
-      showSectionUsage(false)
-    }
+  dialog.onclose=()=>{
+    if(dialog.open)return
+    activeOverview=null
+    $('sectionRuns').replaceChildren()
+    $('sectionHistoryList').replaceChildren()
+    $('sectionRunDetail').replaceChildren()
   }
-  $('chatTab').onclick=()=>state.details?showSectionUsage(false):selectTab('history')
-  $('sectionPrice').onclick=$('sectionMini').onclick=()=>showSectionUsage(true)
+  dialog.oncancel=e=>{
+    e.preventDefault()
+    backInOverview()
+  }
+  $('chatTab').onclick=backInOverview
+  $('sectionPrice').onclick=$('sectionMini').onclick=()=>showSectionPage('usage')
+  $('sectionRunHistory').disabled=true
+  $('sectionHistoryList').replaceChildren()
+  $('sectionRunHistory').onclick=()=>{
+    if(!$('sectionHistoryList').childElementCount){
+      $('sectionHistoryList').replaceChildren(...state.runs.map(sectionRun))
+    }
+    showSectionPage('history')
+  }
   $('shareCost').onclick=()=>renderSectionShares(state,'cost')
   $('shareTokens').onclick=()=>renderSectionShares(state,'tokens')
   dialog.showModal()
-  showSectionUsage(false)
+  showSectionPage('home')
   const loading='Wird geladen …'
   for(const key of ['files','secrets','scripts'])setSectionRow(key,'',loading)
   $('sectionRuns').textContent=loading
@@ -62,7 +92,7 @@ function openChatOverview(){
 
   async function load(key,renderData){
     const query=key==='files'?'live=1&scope=':'chatId='
-    const path='/'+state.pid+'/'+key+'?'+query+encodeURIComponent(state.cid)
+    const path='/'+state.pid+'/'+key+'?'+query+encodeURIComponent(state.cid)+(key==='scripts'?'&runScope=chat':'')
     const data=await request(path).catch(()=>null)
     if(!dialog.open||activeOverview!==state||state.origin!==config)return
     if(data)renderData(data)
@@ -81,9 +111,11 @@ function openChatOverview(){
   load('scripts',data=>{
     const jobs=(data.cronJobs||[]).filter(job=>job.enabled).length
     setSectionRow('scripts',data.enabled.length,jobs===1?'1 geplanter Job':jobs+' geplante Jobs')
-    const runs=(data.runs||[]).slice(0,3)
-    $('sectionRuns').replaceChildren(...runs.map(sectionRun))
-    if(!runs.length)$('sectionRuns').textContent='Noch keine Skriptläufe'
+    const runs=chatScriptRuns(data.runs||[],state.pid,state.cid)
+    $('sectionRuns').replaceChildren(...runs.slice(0,3).map(sectionRun))
+    $('sectionRunHistory').disabled=!runs.length
+    if(!runs.length)$('sectionRuns').textContent='Keine Skriptläufe für diesen Chat gefunden.'
+    state.runs=runs
   })
 }
 
@@ -112,24 +144,90 @@ function sectionSecrets(data){
   return [all.size,shared.size+' im Projekt · '+(all.size-shared.size)+' nur im Chat']
 }
 
-function sectionRun(run){
-  const item=el('details','')
-  const summary=el('summary','')
+// Older controllers ignore runScope. Never display their other chats' logs.
+// "triggers" records downstream chats, not the caller of the script.
+function chatScriptRuns(runs,pid,cid){
+  return runs.filter(run=>run.project===pid&&run.chat===cid&&!run.job&&
+    (run.source==='agent'||run.source==='manual'))
+}
+
+function sectionArgs(run){
+  if(!run.args?.length)return 'Keine Parameter'
+  return run.args.map(arg=>/^[\w./:@%+=,-]+$/.test(arg)?arg:JSON.stringify(arg)).join(' ')
+}
+
+function sectionRunStatus(run){
   const badge=formatRunStatusBadge(run)
-  const ok=badge.cls==='ok'
-  summary.className=badge.cls
-  const text=el('span','')
   const meta=el('span','','run-meta')
-  meta.append(el('strong',ok?'Erfolgreich':badge.text),' · '+formatRunSource(run.source))
+  meta.append(el('strong',badge.cls==='ok'?'Erfolgreich':badge.text,'run-'+badge.cls),' · '+formatRunSource(run.source))
   if(Number.isFinite(run.durationMs))meta.append(' · '+(run.durationMs/1000).toLocaleString('de-DE',{maximumFractionDigits:2})+' s')
-  text.append(el('b',run.script),meta)
-  summary.append(text)
-  stamp(summary,run.startedAt)
-  const info=['Start '+formatRunTimestamp(run.startedAt),run.target==='worker'?'Worker-VM':'Controller']
-  if(run.exitCode!=null)info.push('Exit-Code '+run.exitCode)
-  if(run.job)info.push(run.job)
-  item.append(summary,el('div',info.join(' · ')))
+  return meta
+}
+
+function sectionRunOutput(run,expanded=false){
+  const panel=el('div','','run-log')
+  const parts=[['Fehler',run.error],['stdout',run.stdout],['stderr',run.stderr]].filter(([,value])=>value)
+  if(!parts.length){
+    panel.textContent=run.status==='running'?'Ausgabe nach Abschluss verfügbar':'Keine Ausgabe'
+    return panel
+  }
+  const toggle=el('button',run.truncated?'Ausgabe (gekürzt)':'Ausgabe','run-toggle')
+  const wrapper=el('div','','run-reveal')
+  const content=el('div','','run-content')
+  wrapper.append(content)
+  function change(open){
+    if(open&&!content.childElementCount){
+      for(const [label,value] of parts)content.append(el('b',label),el('pre',value,'script-output'))
+    }
+    toggle.setAttribute('aria-expanded',String(open))
+    wrapper.inert=!open
+    expanded=open
+  }
+  change(expanded)
+  function revealStart(){
+    if(!expanded||!wrapper.getClientRects().length)return
+    const dialog=$('sections')
+    const bounds=wrapper.getBoundingClientRect()
+    const delta=bounds.top+Math.min(bounds.height,140)-dialog.getBoundingClientRect().bottom
+    if(delta>0)dialog.scrollBy({top:delta+12,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+  }
+  wrapper.ontransitionend=event=>{
+    if(event.propertyName==='grid-template-rows')revealStart()
+  }
+  toggle.onclick=()=>{
+    change(!expanded)
+    if(expanded)revealStart()
+  }
+  panel.append(toggle,wrapper)
+  return panel
+}
+
+function sectionRun(run){
+  const item=el('div','','section-run')
+  const button=el('button','','run-link')
+  const text=el('span','')
+  text.append(el('b',run.script),el('code',sectionArgs(run)),sectionRunStatus(run))
+  button.append(text)
+  stamp(button,run.startedAt)
+  button.onclick=()=>{
+    renderRunDetail(run)
+    showSectionPage('run')
+  }
+  item.append(button,sectionRunOutput(run))
   return item
+}
+
+function renderRunDetail(run){
+  const info=el('dl','')
+  function field(label,value){
+    info.append(el('dt',label),el('dd',value))
+  }
+  field('Ausgeführt auf',run.target==='worker'?'Worker-VM':'Controller')
+  field('Start',formatRunTimestamp(run.startedAt))
+  if(run.finishedAt)field('Ende',formatRunTimestamp(run.finishedAt))
+  if(run.exitCode!=null)field('Exit-Code',run.exitCode)
+  $('sectionRunDetail').replaceChildren(el('h2',run.script),sectionRunStatus(run),
+    el('h3','Parameter'),el('code',sectionArgs(run)),info,sectionRunOutput(run,true))
 }
 
 function renderSectionContext(ctx){

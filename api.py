@@ -3336,13 +3336,18 @@ def finish_script_run(
             )
 
 
-def list_script_runs(*, project_id=None, script_name=None, job_name=None, limit=50):
+def list_script_runs(*, project_id=None, originating_chat=None, script_name=None, job_name=None, limit=50):
     limit = max(1, min(int(limit or 50), 200))
     clauses = []
     params = []
     if project_id:
         clauses.append("project=?")
         params.append(project_id)
+    if originating_chat is not None:
+        # A cron job can target a chat workspace, even when manually launched.
+        # Only direct calls originate in the chat. Filter before applying LIMIT.
+        clauses.append("chat=? AND job IS NULL AND source IN ('agent', 'manual')")
+        params.append(originating_chat)
     if script_name:
         clauses.append("script=?")
         params.append(script_name)
@@ -7934,7 +7939,11 @@ class Handler(BaseHTTPRequestHandler):
                             "vmRunning": p["status"] == "running",
                             "chats": chats_list,
                             "cronJobs": list_cron_jobs_public(project_id=pid),
-                            "runs": list_script_runs(project_id=pid, limit=30),
+                            "runs": list_script_runs(
+                                project_id=pid,
+                                originating_chat=req_cid if qs.get("runScope") == ["chat"] else None,
+                                limit=30,
+                            ),
                         },
                     )
                 if action == "permissions":

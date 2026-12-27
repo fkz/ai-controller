@@ -235,6 +235,18 @@ public class MainActivity extends Activity {
         });
     }
 
+    @Override public void onBackPressed() {
+        if (!pageLoaded || ui == null) {
+            super.onBackPressed();
+            return;
+        }
+        ui.evaluateJavascript("window.chatOverviewBack && window.chatOverviewBack()", handled -> {
+            if (!"true".equals(handled) && !isDestroyed() && !isFinishing()) {
+                super.onBackPressed();
+            }
+        });
+    }
+
     @Override protected void onResume() {
         super.onResume();
         resumed = true;

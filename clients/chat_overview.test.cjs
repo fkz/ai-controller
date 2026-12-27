@@ -10,6 +10,7 @@ function setup(){
   const nodes={}
   function el(tag,text='',cls=''){
     return {tag,text,className:cls,children:[],style:{},dataset:{},
+      get childElementCount(){return this.children.length},
       append(...kids){this.children.push(...kids)},
       replaceChildren(...kids){this.children=kids},
       setAttribute(k,v){this[k]=v},focus(){},querySelector(){return this},
@@ -19,7 +20,7 @@ function setup(){
   const $=key=>nodes[key]??=el(key)
   const requests=[]
   const ctx=vm.createContext({
-    $,el,fmtDeInt:n=>n.toLocaleString('de-DE'),
+    $,el,document:{activeElement:null},fmtDeInt:n=>n.toLocaleString('de-DE'),
     config:{},current:'p',cid:'c1',chatId:()=>ctx.cid,
     project:()=>({id:'p',name:'Project',status:'running',model:'test'}),
     selectedChat:()=>({name:'Chat'}),draftKey:()=>ctx.cid,choices:new Map(),
@@ -67,15 +68,15 @@ test('mixed inclusive and exclusive cache accounting, missing metrics and price 
   assert.equal($('sectionPlot').textContent,'Keine Werte für die Verteilung')
 })
 
-test('overview ignores stale results, isolates failures, and limits project runs to three',async()=>{
+test('overview ignores stale results, isolates failures, and limits matching runs to three',async()=>{
   const {ctx,$,requests}=setup()
   ctx.openChatOverview()
-  assert.deepEqual(requests.map(r=>r.path),['/p/usage?chatId=c1','/p/files?live=1&scope=c1','/p/secrets?chatId=c1','/p/scripts?chatId=c1'])
+  assert.deepEqual(requests.map(r=>r.path),['/p/usage?chatId=c1','/p/files?live=1&scope=c1','/p/secrets?chatId=c1','/p/scripts?chatId=c1&runScope=chat'])
   ctx.cid='c2'
   ctx.syncChatOverview(ctx.project(),ctx.selectedChat())
   assert.equal($('sections').open,false)
   ctx.openChatOverview()
-  const runs=Array.from({length:5},(_,i)=>({script:'test'+i,status:'completed',exitCode:0}))
+  const runs=Array.from({length:5},(_,i)=>({project:'p',chat:'c2',source:'agent',script:'test'+i,status:'completed',exitCode:0}))
   requests[4].reject(Error('offline'))
   requests[6].resolve({granted:['new']})
   requests[7].resolve({enabled:[{}],runs,cronJobs:[{enabled:true},{enabled:false}]})
@@ -85,8 +86,70 @@ test('overview ignores stale results, isolates failures, and limits project runs
   assert.equal($('secretsCount').textContent,1)
   assert.equal($('scriptsDetail').textContent,'1 geplanter Job')
   assert.equal($('sectionRuns').children.length,3)
+  $('sectionRunHistory').onclick()
+  assert.equal($('sectionHistoryList').children.length,5)
+  $('chatTab').onclick()
   $('sectionMini').onclick()
   assert.equal($('sectionHome').hidden,true)
+  $('chatTab').onclick()
+  assert.equal($('sectionHome').hidden,false)
+})
+
+test('legacy project data cannot show other chats, downstream triggers or scheduled jobs',()=>{
+  const {ctx}=setup()
+  const run={project:'p',chat:'main',source:'agent'}
+  const manual={...run,source:'manual'}
+  const mixed=[{...run,chat:'other',triggers:[{chatId:'main'}]},run,
+    {...manual,job:'job'}, {...run,source:'cron'}, {...run,chat:null},
+    {...run,project:'other'},manual]
+  assert.deepEqual(ctx.chatScriptRuns(mixed,'p','main'),[run,manual])
+})
+
+test('parameters keep argument boundaries, output and errors are plain expandable text',()=>{
+  const {ctx}=setup()
+  const run={args:['--path','two words','','<b>'],stdout:'<img src=x>',stderr:'bad',error:'failed',truncated:true}
+  assert.equal(ctx.sectionArgs(run),'--path "two words" "" "<b>"')
+  assert.equal(ctx.sectionArgs({}),'Keine Parameter')
+  const [toggle,wrapper]=ctx.sectionRunOutput(run).children
+  assert.equal(toggle.text,'Ausgabe (gekürzt)')
+  assert.equal(toggle['aria-expanded'],'false')
+  assert.equal(wrapper.inert,true)
+  wrapper.getClientRects=()=>[]
+  toggle.onclick()
+  assert.equal(wrapper.inert,false)
+  assert.equal(toggle['aria-expanded'],'true')
+  assert.deepEqual(wrapper.children[0].children.map(n=>n.text),['Fehler','failed','stdout','<img src=x>','stderr','bad'])
+  toggle.onclick()
+  assert.equal(wrapper.inert,true)
+  assert.equal(ctx.sectionRunOutput({}).textContent,'Keine Ausgabe')
+})
+
+test('back from run detail restores history, focus, overview and its scroll position',async()=>{
+  const {ctx,$,requests}=setup()
+  ctx.openChatOverview()
+  const run={project:'p',chat:'c1',source:'manual',script:'test',status:'failed',args:['--test'],exitCode:1}
+  requests[3].resolve({enabled:[],runs:[run]})
+  await new Promise(resolve=>setImmediate(resolve))
+  $('sections').scrollTop=220
+  $('sectionRunHistory').onclick()
+  assert.equal($('sectionHistory').hidden,false)
+  $('sections').scrollTop=330
+  const link=$('sectionHistoryList').children[0].children[0]
+  ctx.document.activeElement=link
+  link.isConnected=true
+  let focused=false
+  link.focus=()=>{focused=true}
+  link.onclick()
+  assert.equal($('sectionRunDetail').hidden,false)
+  assert.equal($('sectionRunDetail').children[3].text,'--test')
+  $('sections').oncancel({preventDefault(){}})
+  assert.equal($('sectionHistory').hidden,false)
+  assert.equal($('sections').scrollTop,330)
+  assert.ok(focused)
+  $('chatTab').onclick()
+  assert.equal($('sectionHome').hidden,false)
+  assert.equal($('sections').scrollTop,220)
+  $('sectionRuns').children[0].children[0].onclick()
   $('chatTab').onclick()
   assert.equal($('sectionHome').hidden,false)
 })
