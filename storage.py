@@ -8,6 +8,7 @@ import re
 import contextlib
 import io
 import socket
+import stat
 import select
 import subprocess
 import tarfile
@@ -184,9 +185,67 @@ def verify(box, path, expected, output=None):
             raise ValueError("Storage Box checksum mismatch")
 
 
+def snapshot_path(pid, path):
+    return (re.fullmatch(r"[a-zA-Z0-9_-]+", pid)
+            and re.fullmatch(re.escape(f"{PREFIX}/{pid}/") + r"[0-9a-f]{32}", path))
+
+
+def remove_snapshot(box, pid, path):
+    # Refuse links, nested directories and anything outside our on-disk format.
+    if not snapshot_path(pid, path):
+        raise ValueError("Invalid snapshot path")
+    for directory in (PREFIX, f"{PREFIX}/{pid}", path):
+        if not stat.S_ISDIR(box.lstat(directory).st_mode):
+            raise ValueError("Unexpected snapshot directory")
+    entries = box.listdir_attr(path)
+    for entry in entries:
+        if not stat.S_ISREG(entry.st_mode) or not re.fullmatch(
+            r"state[.]tgz|manifest[.]json|file[.]tmp|[0-9a-f]{64}", entry.filename
+        ):
+            raise ValueError("Unexpected snapshot entry")
+    for entry in entries:
+        box.remove(f"{path}/{entry.filename}")
+    box.rmdir(path)
+
+
+def discard_failed(pid, path):
+    try:
+        with session() as box:
+            remove_snapshot(box, pid, path)
+    except Exception as exc:
+        print("Failed backup cleanup deferred", path, type(exc).__name__, flush=True)
+
+
+def prune(pid, snapshot, now):
+    keep = [snapshot["path"], *snapshot.get("previous", [])]
+    # Pre-retention directories have no success marker. Wait until three
+    # committed snapshots are known before considering any unknown directory.
+    if len(set(keep)) != 3 or not all(snapshot_path(pid, path) for path in keep):
+        return
+    base = f"{PREFIX}/{pid}"
+    with session() as box:
+        for entry in box.listdir_attr(base):
+            path = f"{base}/{entry.filename}"
+            if path in keep or not snapshot_path(pid, path) or not stat.S_ISDIR(entry.st_mode):
+                continue
+            if path != snapshot.get("expired") and entry.st_mtime > now - 86400:
+                continue
+            try:
+                remove_snapshot(box, pid, path)
+            except Exception as exc:
+                print("Snapshot cleanup deferred", path, type(exc).__name__, flush=True)
+
+
 def publish(source, project, history):
     base = f"{PREFIX}/{project['id']}"
     dest = f"{base}/{uuid.uuid4().hex}"
+    with contextlib.ExitStack() as failure:
+        snapshot = _publish(source, project, history, base, dest, failure)
+        failure.pop_all()
+        return snapshot
+
+
+def _publish(source, project, history, base, dest, failure):
     checks = {}
     with session() as box:
         for directory in (PREFIX, base):
@@ -195,6 +254,7 @@ def publish(source, project, history):
             except OSError:
                 box.stat(directory)
         box.mkdir(dest)
+        failure.callback(discard_failed, project["id"], dest)
         with session() as writer, writer.open(dest + "/state.tgz", "wb", bufsize=CHUNK) as out:
             out.set_pipelined(True)
             stream = CopyReader(source, out)
@@ -208,7 +268,10 @@ def publish(source, project, history):
         )
         for name, sha in checks.items():
             verify(box, f"{dest}/{name}", sha)
-    return dict(path=dest, state=state, files=files, manifest=checks["manifest.json"])
+    old = project.get("snapshot") or {}
+    previous = [old["path"], *old.get("previous", [])] if old.get("path") else []
+    return dict(path=dest, state=state, files=files, manifest=checks["manifest.json"],
+                previous=previous[:2], expired=previous[2] if len(previous) > 2 else None)
 
 
 def restore(snapshot):

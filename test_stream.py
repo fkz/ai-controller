@@ -41,3 +41,40 @@ class Streaming(unittest.TestCase):
                 (folder / "state.tgz").write_bytes(b"corrupt")
                 with self.assertRaisesRegex(ValueError, "checksum"):
                     storage.restore(snap)(io.BytesIO())
+
+    def test_retention(self):
+        popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as root:
+            def local(command, **kwargs):
+                return popen([os.environ["SFTP_SERVER"]], cwd=root, **kwargs)
+
+            with patch.object(storage, "BOX", "test@localhost"), patch.object(
+                storage.subprocess, "Popen", side_effect=local
+            ):
+                project = dict(id="test", agent="test")
+                archive = io.BytesIO()
+                with tarfile.open(fileobj=archive, mode="w:gz"):
+                    pass
+                base = storage.Path(root) / storage.PREFIX / "test"
+                with self.assertRaises(tarfile.ReadError):
+                    storage.publish(io.BytesIO(b"bad"), project, [])
+                self.assertEqual(list(base.iterdir()), [])
+                recent, old, foreign = [base / (key * 32) for key in "abc"]
+                for directory in (recent, old, foreign):
+                    directory.mkdir()
+                    (directory / "state.tgz").touch()
+                (foreign / "other").touch()
+                for directory in (old, foreign):
+                    os.utime(directory, (1, 1))
+                paths = []
+                for i in range(4):
+                    archive.seek(0)
+                    snap = project["snapshot"] = storage.publish(archive, project, [])
+                    paths.append(storage.Path(root) / snap["path"])
+                    storage.prune("test", snap, 100000)
+                    self.assertEqual(old.exists(), i < 2)
+                self.assertFalse(paths[0].exists())
+                self.assertTrue(all(path.exists() for path in paths[1:]))
+                self.assertTrue(recent.exists())
+                self.assertTrue((foreign / "state.tgz").exists())
+                self.assertTrue((foreign / "other").exists())

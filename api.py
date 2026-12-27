@@ -2396,8 +2396,15 @@ def stop(p):
             save_vm(p, "off")
             return
     if p["status"] != "deleting":
-        with worker.backup(p) as source:
-            snapshot = storage.publish(source, p, history(p))
+        snapshot = None
+        try:
+            with worker.backup(p) as source:
+                snapshot = storage.publish(source, p, history(p))
+        except Exception:
+            # SSH can fail on exit even after the uploaded bytes verified.
+            if snapshot and snapshot.get("path"):
+                storage.discard_failed(p["id"], snapshot["path"])
+            raise
         p["snapshot"] = snapshot
         save_vm(p, "deleting")
     worker.remove(p)
@@ -7305,6 +7312,29 @@ def check_idle(pid, lock, now):
                 lock.release()
 
 
+def retention_monitor():
+    # Only read committed SQLite state. Never delay VM removal for SFTP cleanup.
+    checked = {}
+    while True:
+        try:
+            now = time.time()
+            for pid, row in projects().items():
+                snapshot = row.get("snapshot") or {}
+                if len(snapshot.get("previous", [])) != 2:
+                    continue
+                path, last = checked.get(pid, (None, 0))
+                if path == snapshot["path"] and now - last < 3600:
+                    continue
+                checked[pid] = (snapshot["path"], now)
+                try:
+                    storage.prune(pid, snapshot, now)
+                except Exception as exc:
+                    print("Retention failed", pid, type(exc).__name__, flush=True)
+        except Exception as exc:
+            print("Retention monitor failed", type(exc).__name__, flush=True)
+        time.sleep(60)
+
+
 def monitor():
     while True:
         try:
@@ -8503,6 +8533,7 @@ if __name__ == "__main__":
     init()
     server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
     threading.Thread(target=monitor, daemon=True).start()
+    threading.Thread(target=retention_monitor, daemon=True).start()
     threading.Thread(target=cron_monitor, daemon=True).start()
     threading.Thread(target=secret_expiry_monitor, daemon=True).start()
     server.serve_forever()
