@@ -9,7 +9,7 @@ test('save, restart, retry offline, change server and forget',async()=>{
   let stored=null,offline=false,calls=[],reloaded=false
   async function start(){
     const fields={}
-    const $=id=>fields[id]??={value:'',close(){},showModal(){this.open=true}}
+    const $=id=>fields[id]??={value:'',removeAttribute(){},close(){},showModal(){this.open=true}}
     const context=vm.createContext({$,window:{desktop:true},document:{addEventListener(){}},
       innerWidth:900,setTimeout(){},location:{reload(){reloaded=true}},
       transport:async input=>{
@@ -22,10 +22,11 @@ test('save, restart, retry offline, change server and forget',async()=>{
         if(offline)throw Error('offline')
         return path?{}:[]
       },
-      sessionFailures:new Map(),drafts:new Map(),restored:new Map(),selectedChats:new Map(),expanded:new Set(),choices:new Map(),modeChoices,loadModels(){},select(){},config:null})
+      sessionFailures:new Map(),drafts:new Map(),restored:new Map(),selectedChats:new Map(),expanded:new Set(),projectFilter:'old',readOpen:true,collapsedReadQuery:'old',choices:new Map(),modeChoices,loadModels(){},select(){},config:null})
     const part=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)))
     await vm.runInContext(part('let saved',"$('newProject').onclick")+
       part('async function restore()', 'function poll()'),context)
+    $.context=context
     return $
   }
   let $=await start()
@@ -34,6 +35,8 @@ test('save, restart, retry offline, change server and forget',async()=>{
   await $('connect').onsubmit({preventDefault(){}})
   assert.equal(stored.token,'secret')
   assert.equal(modeChoices.size,0)
+  assert.equal($.context.projectFilter,null)
+  assert.equal($.context.readOpen,false)
   calls=[]
   $=await start()
   assert.deepEqual(calls,['https://one'])

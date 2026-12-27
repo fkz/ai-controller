@@ -2,6 +2,7 @@ const test=require('node:test')
 const assert=require('node:assert/strict')
 const vm=require('node:vm')
 const source=require('node:fs').readFileSync(__dirname+'/ui/app.js','utf8')
+const agentDisplayName=vm.runInNewContext(source.slice(source.indexOf('function agentDisplayName'),source.indexOf('function isDynamicCatalogAuth'))+'agentDisplayName')
 
 test('drafts lead new chats, questions and unread results, active and idle chats',()=>{
   const drafts=new Map()
@@ -74,7 +75,9 @@ test('renderTree places drafts at the very top and newly started chats at the to
     tag,text,cls,hidden:false,disabled:false,dataset:{},attrs:{},children:[],
     append(...items){this.children.push(...items)},
     replaceChildren(...items){this.children=items},
-    setAttribute(k,v){this.attrs[k]=v}
+    setAttribute(k,v){this.attrs[k]=v},
+    querySelector(){return this.children.find(b=>b.attrs['aria-pressed']==='true')},
+    focus(){},scrollIntoView(){}
   })
   const nodes={}
   const $=id=>nodes[id]??=makeEl('div')
@@ -98,7 +101,7 @@ test('renderTree places drafts at the very top and newly started chats at the to
   draftUpdatedAt.set('p1/c_draft',now-150)
   let current='p2', activeCid='b_main'
   const ctx=vm.createContext({
-    $,el:makeEl,projects,actions,drafts,draftUpdatedAt,localCreatedAt,expanded,
+    $,el:makeEl,agentDisplayName,projects,actions,drafts,draftUpdatedAt,localCreatedAt,expanded,
     steps:{sending:'sending'},
     get current(){return current},
     chatId:()=>activeCid,
@@ -106,48 +109,79 @@ test('renderTree places drafts at the very top and newly started chats at the to
     newChat(){},
     stamp(node,time){node.append(makeEl('time','t:'+time))}
   })
-  const slice=source.slice(source.indexOf('let groupMore=true'),source.indexOf('const DEFAULT_PLACEHOLDER'))
+  const slice=source.slice(source.indexOf('let projectFilter=null'),source.indexOf('const DEFAULT_PLACEHOLDER'))
   vm.runInContext(slice,ctx)
 
   ctx.renderTree()
   const summaryButtons=$('summary').children
   assert.deepEqual(summaryButtons.map(b=>b.text),[
-    '1 · Entwürfe','1 · Neu','1 · Aufmerksamkeit','0 · Aktiv','0 · Für später'
+    '1 · Entwürfe','1 · Neu','1 · Aufmerksamkeit'
   ])
   assert.equal(summaryButtons[0].cls,'draft')
   assert.equal(summaryButtons[2].cls,'waiting')
   const sections=$('list').children
-  assert.equal(sections[0].children[1].children[0].text,'Alpha · Mit Entwurf')
-  const fresh=sections[1].children[1]
-  assert.equal(fresh.children[0].children[0].text,'Alpha · Neuer Chat')
+  const open=sections[0].children
+  assert.equal(open[1].text,'3')
+  assert.equal(open[2].children[0].text,'Mit Entwurf')
+  assert.equal(open[2].children[1].text,'Alpha · Codex')
+  const fresh=open[3]
+  assert.equal(fresh.children[0].children[0].text,'Neuer Chat')
   assert.equal(fresh.children[1].text,'Entfernen')
   let archived
   ctx.toggleArchive=(project,chat)=>{archived=[project,chat.id]}
   fresh.children[1].onclick()
   assert.deepEqual(archived,['p1','c_new'])
-  assert.equal(sections[2].children[1].children[0].text,'Alpha · Offen')
+  assert.equal(open[4].children[0].text,'Offen')
+  assert.equal($('allProjects').attrs['aria-pressed'],'true')
+  assert.equal($('activeProjects').children.length,1)
+  assert.equal($('moreProjects').textContent,'+1')
+  const readSection=()=>$('list').children.at(-1).children
+  const panel=()=>readSection()[1]
+  assert.equal(readSection()[0].text,'Gelesene Chats')
+  assert.equal(readSection()[0].children[0].text,'2')
+  assert.equal(panel().hidden,true)
+  readSection()[0].onclick()
+  assert.deepEqual(panel().children.slice(1).map(btn=>btn.children[0].text),['Hauptchat','Alt'])
+  panel().children[0].children[1].onclick()
+  assert.equal(panel().children[1].children[0].children.at(-1).text,'VM aktiv')
+  assert.equal(panel().children[2].children[0].text,'Alt')
+  panel().children[1].children[0].onclick()
+  assert.equal(panel().children[2].cls,'project-row')
 
-  const [more,content]=sections.at(-1).children
-  assert.equal(more.children[0].text,'1 × Alpha · 1 × Beta')
-  more.onclick()
-  assert.equal(content.children[1].children[0].children.at(-1).text,'VM aktiv')
-  assert.equal(content.children[2].children[0].text,'Alt')
+  // Filter changes close the read list. Single-project views don't nest project groups.
+  $('activeProjects').children[0].onclick()
+  assert.equal($('filterName').textContent,'Alpha')
+  assert.equal($('filterMeta').textContent,'4 Chats')
+  assert.equal(panel().hidden,true)
+  assert.equal(readSection()[0].children[0].text,'1')
+  readSection()[0].onclick()
+  assert.equal(panel().children[0].children[0].text,'Alt')
+  assert.equal(panel().children[0].children[1].text,'Codex')
   const dialog=$('projectInfo')
   dialog.showModal=()=>{dialog.open=true}
-  content.children[1].children[1].onclick()
+  $('projectDetails').onclick()
   assert.equal($('infoName').textContent,'Alpha')
   assert.equal($('infoVm').textContent,'VM aktiv')
   assert.equal($('infoChats').children.length,4)
   dialog.open=false
-  content.children[1].children[0].onclick()
-  const panel=()=>$('list').children.at(-1).children[1]
-  assert.equal(panel().children[2].cls,'project-row')
-  panel().children[0].children[1].onclick()
-  assert.deepEqual(panel().children.slice(1).map(btn=>btn.children[0].text),['Beta · Hauptchat','Alpha · Alt'])
-  $('list').children.at(-1).children[0].onclick()
+
+  $('projectPicker').close=()=>{}
+  $('projectOptions').children[1].onclick()
+  assert.equal($('filterName').textContent,'Beta')
+  assert.equal($('filterStatus').children[1],'VM aus')
+  assert.equal($('list').children[0].cls,'project-empty')
+  assert.equal(panel().hidden,true)
+  $('chatSearch').value='alt'
+  ctx.renderTree()
+  assert.equal($('list').children[0].text,'Keine Chats gefunden.')
+  $('allProjects').onclick()
+  assert.equal(panel().hidden,false)
+  assert.equal(panel().children[0].children[0].text,'Alt')
+  $('chatSearch').value=''
+  ctx.renderTree()
   assert.equal(panel().hidden,true)
 
-  assert.deepEqual(summaryButtons.map(b=>b.children[0]?.text),['1 × Alpha','1 × Alpha','1 × Alpha',undefined,undefined])
+  assert.deepEqual(summaryButtons.map(b=>b.children[0]?.text),['1 × Alpha','1 × Alpha','1 × Alpha'])
   projects[1].chats.push({id:'question',progress:{question:true}},{id:'reply',completedAt:now})
   ctx.renderTree()
   assert.equal($('summary').children[2].children[0].text,'2 × Beta · 1 × Alpha')
@@ -158,7 +192,7 @@ test('renderTree places drafts at the very top and newly started chats at the to
   projects[0].chats=projects[0].chats.filter(c=>c.id!=='c_new')
   ctx.renderTree()
   assert.deepEqual($('summary').children.map(b=>b.text),[
-    '1 · Aufmerksamkeit','0 · Aktiv','0 · Für später'
+    '1 · Aufmerksamkeit'
   ])
   const clicks=[]
   for(const id of ['newProject','newVoiceChat']){
@@ -172,7 +206,7 @@ test('renderTree places drafts at the very top and newly started chats at the to
   assert.equal(start.children[1].text,'Alles erledigt')
   for(const button of start.children.at(-1).children)button.onclick()
   assert.deepEqual(clicks,['newVoiceChat','newProject'])
-  assert.equal(read.children[0].text,'Weitere · 3 gelesene Chats')
+  assert.equal(read.children[0].children[0].text,'3')
   read.children[0].onclick()
   assert.equal(read.children[1].hidden,false)
   $('newVoiceChat').hidden=true
@@ -190,7 +224,7 @@ test('chatButton puts agent name and reply time in one muted meta line',()=>{
     setAttribute(k,v){this.attrs[k]=v}
   })
   const context={
-    current:'one',chatId:()=>'main',groupMore:true,el,select(){},
+    current:'one',chatId:()=>'main',agentDisplayName,el,select(){},
     stamp(node,time){
       const label=el('time','t:'+time)
       label.dataset.seconds=time
@@ -445,7 +479,7 @@ test('overview header houses icon actions and toggles collapsible search panel',
   }
   const fields={}
   const $=id=>fields[id]??=makeNode(id)
-  const block=source.slice(source.indexOf('let groupMore=true'),source.indexOf("$('archiveChat').onclick"))
+  const block=source.slice(source.indexOf('let projectFilter=null'),source.indexOf("$('archiveChat').onclick"))
   vm.runInNewContext(block,{$,renderTree(){renders++}})
 
   assert.equal($('searchPanel').hidden,true)
@@ -534,12 +568,12 @@ test('read chats older than 1 day are hidden by default, kept when important or 
   draftUpdatedAt.set('p1/old_draft',now-50)
 
   const ctx=vm.createContext({
-    $,el:makeEl,projects,actions,drafts,draftUpdatedAt,draftImages,localCreatedAt,expanded,
+    $,el:makeEl,agentDisplayName,projects,actions,drafts,draftUpdatedAt,draftImages,localCreatedAt,expanded,
     steps:{sending:'sending',thinking:'Agent denkt nach'},
     current:null,chatId:()=>'main',select(){},newChat(){},
     stamp(node,time){node.append(makeEl('time','t:'+time))}
   })
-  const slice=source.slice(source.indexOf('let groupMore=true'),source.indexOf('const DEFAULT_PLACEHOLDER'))
+  const slice=source.slice(source.indexOf('let projectFilter=null'),source.indexOf('const DEFAULT_PLACEHOLDER'))
   vm.runInContext(slice,ctx)
 
   // Unit checks on isOldReadChat
@@ -560,12 +594,13 @@ test('read chats older than 1 day are hidden by default, kept when important or 
   const searchArchived=ctx.visibleProjects(projects,'alt archiviert',false,null,false,now)
   assert.equal(searchArchived.length,0)
 
-  // Weitere is only in the list and stays expanded across filter updates.
+  // The read section stays expanded when older chats are requested.
   vm.runInContext('renderTree()',ctx)
-  assert.ok(!$('summary').children.some(b=>b.text.endsWith('Weitere')))
+  assert.ok(!$('summary').children.some(b=>b.text.endsWith('Gelesene Chats')))
   const more=()=>$('list').children.at(-1).children
   const [toggle,content]=more()
-  assert.equal(toggle.text,'1 · Weitere')
+  assert.equal(toggle.text,'Gelesene Chats')
+  assert.equal(toggle.children[0].text,'1')
   assert.equal(toggle.attrs['aria-expanded'],'false')
   assert.equal(content.children.length,0)
   toggle.onclick()
@@ -573,7 +608,7 @@ test('read chats older than 1 day are hidden by default, kept when important or 
   const statusToggle=content.children.at(-1)
   assert.equal(statusToggle.text,'4 ältere Chats anzeigen')
   statusToggle.onclick()
-  assert.equal(more()[0].text,'5 · Weitere')
+  assert.equal(more()[0].children[0].text,'5')
   assert.equal(more()[0].attrs['aria-expanded'],'true')
   const statusHide=more()[1].children.at(-1)
   more()[0].onclick()
@@ -653,7 +688,7 @@ test('message search matches chat bodies, renders highlighted snippets and handl
   const timers=[]
   const context=vm.createContext({
     $:id=>id==='chatSearch'?searchInput:{},
-    current:'p1',chatId:()=>'main',groupMore:true,el,select(){},
+    current:'p1',chatId:()=>'main',agentDisplayName,el,select(){},
     stamp(node,time){node.append(el('time','t:'+time))},
     config:{url:'https://srv'},
     renderTree(){renders++},
