@@ -508,10 +508,10 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
   assert.match(collectText(current.children[2]),/check-logs Nur dieser Chat Mit Rückfrage/)
   assert.equal(project.children[0].textContent,'Projektweite Freigaben (2)')
   assert.match(collectText(project.children[1]),/deploy-site Projektstandard Präfix "list" "--open" Entziehen Exakt "status"/)
-  assert.match(collectText(project.children[2]),/check-logs Projektstandard Alle Aufrufe ohne Rückfrage Gilt nicht in „Release“/)
+  assert.match(collectText(project.children[2]),/check-logs Projektstandard Alle Aufrufe ohne Rückfrage Entziehen Gilt nicht in „Release“/)
   assert.equal(others.children[0].textContent,'Regeln in anderen Chats (2)')
   assert.match(collectText(others.children[1]),/deploy-site Chat „Hauptchat“ Präfix "preview" Entziehen Exakt "test" "--quiet"/)
-  assert.match(collectText(others.children[2]),/deploy-site Chat „Analyse“ Alle Aufrufe ohne Rückfrage/)
+  assert.match(collectText(others.children[2]),/deploy-site Chat „Analyse“ Alle Aufrufe ohne Rückfrage Entziehen/)
   assert.doesNotMatch(collectText(enabled),/preview|Analyse|release candidate/)
 
   for(const section of [current,project,others]){
@@ -522,8 +522,10 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
     {path:'/p1/scripts',body:{action:'remove_exact',name:'deploy-site',prefix:[],chatId:'c1'}},
     {path:'/p1/scripts',body:{action:'remove_prefix',name:'deploy-site',prefix:['list','--open']}},
     {path:'/p1/scripts',body:{action:'remove_exact',name:'deploy-site',prefix:['status']}},
+    {path:'/p1/scripts',body:{action:'enable',name:'check-logs',autoApprove:false}},
     {path:'/p1/scripts',body:{action:'remove_prefix',name:'deploy-site',prefix:['preview'],chatId:'main'}},
     {path:'/p1/scripts',body:{action:'remove_exact',name:'deploy-site',prefix:['test','--quiet'],chatId:'main'}},
+    {path:'/p1/scripts',body:{action:'chat_approval',name:'deploy-site',chatId:'c2',autoApprove:null}},
   ])
   sent.length=0
   const vBtns=findButtons(feed)

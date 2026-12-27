@@ -4491,7 +4491,28 @@ function renderScriptGrants(data,p,activeChatId,chatNameById){
     const title=el('div','','secret-title')
     const scope=cid===null?'Projektstandard':cid===activeChatId?'Nur dieser Chat':'Chat „'+chatNameById.get(cid)+'“'
     title.append(el('strong',entry.name),el('span',scope,'secret-pill '+(cid===null?'granted':'chat-scope')))
-    if(approval===true)title.append(el('span','Alle Aufrufe ohne Rückfrage','secret-pill auto'))
+    function revokeButton(label,body){
+      const revoke=el('button','Entziehen','danger-btn')
+      revoke.type='button'
+      revoke.setAttribute('aria-label',label+' für '+entry.name+' ('+scope+') entziehen')
+      revoke.onclick=async()=>{
+        revoke.disabled=true
+        try{
+          await request('/'+p.id+'/scripts',{name:entry.name,...body})
+          lastView=''
+          refresh()
+        }catch{revoke.disabled=false}
+      }
+      return revoke
+    }
+
+    if(approval===true){
+      const label='Alle Aufrufe ohne Rückfrage'
+      const body=cid===null
+        ? {action:'enable',autoApprove:false}
+        : {action:'chat_approval',chatId:cid,autoApprove:entry.autoApprove?false:null}
+      title.append(el('span',label,'secret-pill auto'),revokeButton(label,body))
+    }
     if(approval===false)title.append(el('span',prefixes.length||exactArgs.length?'Sonst mit Rückfrage':'Mit Rückfrage','secret-pill'))
     row.append(title)
 
@@ -4501,18 +4522,9 @@ function renderScriptGrants(data,p,activeChatId,chatNameById){
       const value=el('div','','secret-meta')
       value.append(el('span',label))
       for(const arg of args)value.append(el('code',JSON.stringify(arg)))
-      const revoke=el('button','Entziehen','danger-btn')
-      revoke.type='button'
-      revoke.setAttribute('aria-label',label+' für '+entry.name+' '+JSON.stringify(args)+' ('+scope+') entziehen')
-      revoke.onclick=async()=>{
-        revoke.disabled=true
-        try{
-          await request('/'+p.id+'/scripts',{action:exact?'remove_exact':'remove_prefix',name:entry.name,
-            prefix:args,...(cid===null?{}:{chatId:cid})})
-          lastView=''
-          refresh()
-        }catch{revoke.disabled=false}
-      }
+      const revoke=revokeButton(label+' '+JSON.stringify(args),{
+        action:exact?'remove_exact':'remove_prefix',prefix:args,...(cid===null?{}:{chatId:cid})
+      })
       line.append(value,revoke)
       row.append(line)
     }
