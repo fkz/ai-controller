@@ -43,7 +43,7 @@ test('renderPermissionQuestion renders structured card without raw JSON dump and
     refresh:()=>{refreshed++}
   })
   const start=source.indexOf('function renderPermissionQuestion')
-  vm.runInContext(source.slice(source.indexOf('function appendRejectionField'),source.indexOf('function renderSecretQuestion')),context)
+  vm.runInContext(source.slice(source.indexOf('function appendDecisionField'),source.indexOf('function renderSecretQuestion')),context)
   const end=source.indexOf('function renderScriptQuestion',start)
   vm.runInContext(source.slice(start,end),context)
 
@@ -110,7 +110,7 @@ test('renderPermissionQuestion renders structured card without raw JSON dump and
   })
   refreshed=0
   context.renderPermissionQuestion(form,{id:'p1'},q,'Antigravity')
-  collect(form,n=>n.tag==='textarea')[0].value='Nicht mitsenden'
+  collect(form,n=>n.tag==='textarea')[0].value='Nur für dieses Projekt'
   const updated=collect(form,n=>n.type==='radio')
   // Switch to project scope and submit.
   updated[0].checked=false
@@ -119,7 +119,7 @@ test('renderPermissionQuestion renders structured card without raw JSON dump and
   await new Promise(r=>setImmediate(r))
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{
     path:'/p1/answer',
-    body:{id:'perm-1',chatId:'main',action:'accept',content:{permission:'proj-1'}}
+    body:{id:'perm-1',chatId:'main',action:'accept',reason:'Nur für dieses Projekt',content:{permission:'proj-1'}}
   }])
   assert.equal(refreshed,1)
 })

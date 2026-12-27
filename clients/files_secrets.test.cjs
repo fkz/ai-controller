@@ -423,7 +423,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
     lastView:'',
   })
   vm.runInContext(part('function scriptSecretEnvName','function renderPermissionQuestion'),ctx)
-  vm.runInContext(part('function appendRejectionField','function renderSecretQuestion'),ctx)
+  vm.runInContext(part('function appendDecisionField','function renderSecretQuestion'),ctx)
   vm.runInContext(part('function renderScriptQuestion','let serverSecrets='),ctx)
 
   // 1) Interactive script question defaults to once and supports chat scope

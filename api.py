@@ -2461,12 +2461,10 @@ def answer_question(pid, body):
         form, ready, result = pending
         if ready.is_set() or body.get("id") != form["id"] or body.get("chatId") != form["chatId"]:
             raise Conflict("Rückfrage nicht mehr aktuell")
+        reason = body.get("reason", "")
+        if not isinstance(reason, str) or len(reason) > 1000:
+            raise ValueError("Ungültige Begründung.")
         if body.get("action") == "cancel":
-            reason = body.get("reason", "")
-            if not isinstance(reason, str) or len(reason) > 1000:
-                raise ValueError("Ungültiger Ablehnungsgrund.")
-            if reason.strip() and any(form.get(k) for k in ("permission", "secretRequest", "scriptRequest")):
-                result["reason"] = reason.strip()
             result.update(action="cancel")
         elif form.get("secretRequest"):
             values = body.get("content")
@@ -2554,6 +2552,8 @@ def answer_question(pid, body):
                 if key in notes and value == "None of the above" and notes[key] not in values:
                     raise ValueError
             result.update(action="accept", content=values)
+        if reason.strip() and any(form.get(k) for k in ("permission", "secretRequest", "scriptRequest")):
+            result["reason"] = reason.strip()
         ready.set()
 
 
@@ -2987,8 +2987,8 @@ def mcp_request_secret(pid, cid, forms, name, reason):
             "fields": {},
         }
         reply = wait_for_answer(pid, cid, form, 1500)
+        detail = {"reason": reply["reason"]} if reply.get("reason") else {}
         if reply.get("action") != "accept":
-            detail = {"reason": reply["reason"]} if reply.get("reason") else {}
             event(p, {"secretDecision": "denied", "secretName": name, **detail}, cid)
             return {"status": "denied", "name": name, **detail}
         choice = reply["content"]
@@ -3021,6 +3021,7 @@ def mcp_request_secret(pid, cid, forms, name, reason):
         )
         return {
             "status": "granted",
+            **detail,
             "name": chosen_name,
             "scope": scope,
             "path": target_path,
@@ -4074,6 +4075,7 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
             raise ValueError(
                 f"Skript „{name}“ existiert nicht mehr auf dem Controller."
             )
+        detail = {}
         auto_approve, _, _ = script_auto_approve_info(p, cid, name, clean_args)
         if not auto_approve:
             if not forms:
@@ -4100,8 +4102,8 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
                 "fields": {},
             }
             reply = wait_for_answer(pid, cid, form, 1500)
+            detail = {"reason": reply["reason"]} if reply.get("reason") else {}
             if reply.get("action") != "accept":
-                detail = {"reason": reply["reason"]} if reply.get("reason") else {}
                 event(p, {"scriptDecision": "denied", "scriptName": name, **detail}, cid)
                 return {"status": "denied", "name": name, **detail}
             reply_content = reply.get("content") or {}
@@ -4153,7 +4155,7 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
             cid,
         )
         ok = (not res["timedOut"]) and res["exitCode"] == 0
-        return {"status": "completed" if ok else "failed", **res}
+        return {"status": "completed" if ok else "failed", **res, **detail}
 
 
 def validate_rel_path(rel_path):
@@ -4949,9 +4951,9 @@ def request_permission(
         fields={"permission": field},
     )
     reply = wait_for_answer(pid, cid, form, 1500)
+    if meta_out is not None and reply.get("reason"):
+        meta_out["reason"] = reply["reason"]
     if reply["action"] != "accept":
-        if meta_out is not None and reply.get("reason"):
-            meta_out["reason"] = reply["reason"]
         return cancel
     selected = reply["content"]["permission"]
     if selected == repeat and signature is not None:
@@ -6703,9 +6705,6 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                         # Older clients label any truthy "permission" as rejected.
                         if scope in ("cancelled", "auto_deny"):
                             rec = {"permission": "cancelled"}
-                            if meta.get("reason"):
-                                rec["reason"] = meta["reason"]
-                                followups.append(f'Grund für meine Ablehnung ({meta.get("summary", "")}): {meta["reason"]}')
                             if meta.get("review"):
                                 rec["permissionReview"] = meta["review"]
                         else:
@@ -6716,6 +6715,10 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                                 rec["permissionSummary"] = meta["summary"]
                             if meta.get("grantLabel"):
                                 rec["permissionGrantLabel"] = meta["grantLabel"]
+                        if meta.get("reason"):
+                            rec["reason"] = meta["reason"]
+                            decision = "Ablehnung" if "permission" in rec else "Freigabe"
+                            followups.append(f'Grund für meine {decision} ({meta.get("summary", "")}): {meta["reason"]}')
                         record(rec)
                         send(dict(id=msg["id"], result={"outcome": outcome}))
                     else:

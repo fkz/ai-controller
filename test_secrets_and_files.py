@@ -477,6 +477,7 @@ class SecretsAndFilesTests(unittest.TestCase):
                     "id": q["id"],
                     "chatId": "main",
                     "action": "accept",
+                    "reason": "  Nur für den Test  ",
                     "content": {"mode": "grant_existing", "name": "existing-token"},
                 },
             )
@@ -485,6 +486,7 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.assertEqual(
                 payload1,
                 {
+                    "reason": "Nur für den Test",
                     "status": "granted",
                     "name": "existing-token",
                     "scope": "chat",
@@ -1992,6 +1994,7 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
                     f"/{pid}/answer",
                     {
                         "id": q_ok["id"],
+                        "reason": "Nur für diesen Lauf",
                         "chatId": "main",
                         "action": "accept",
                         "content": {"autoApprove": True},
@@ -1999,6 +2002,7 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
                 )
                 ok_res, _ = req_ok.result(timeout=5)
                 ok_payload = json.loads(ok_res["result"]["content"][0]["text"])
+                self.assertEqual(ok_payload["reason"], "Nur für diesen Lauf")
                 self.assertEqual(ok_payload["status"], "completed")
                 self.assertEqual(ok_payload["exitCode"], 0)
                 self.assertEqual(ok_payload["stdout"], "deployed:prod token:[REDACTED]\n")

@@ -4038,17 +4038,17 @@ function renderProjectSecretsView(data,p,feed){
   feed.replaceChildren(wrap)
 }
 
-function appendRejectionField(form,permission){
+function appendDecisionField(form,permission){
   const field=el('textarea')
   field.rows=2
   field.maxLength=1000
-  field.placeholder='Ablehnungsgrund (optional)'
+  field.placeholder='Begründung (optional)'
   field.setAttribute('aria-label',field.placeholder)
   form.append(field,el('small',permission
-    ? 'Bei Ablehnung geht der Grund nach der laufenden Antwort an den Agenten.'
-    : 'Bei Ablehnung erhält der Agent den Grund. Keine Zugangsdaten eingeben.'))
-  return action=>{
-    const reason=action==='cancel' ? field.value.trim() : ''
+    ? 'Der Agent erhält deine Begründung nach der laufenden Antwort.'
+    : 'Der Agent erhält deine Begründung bei Freigabe und Ablehnung. Keine Zugangsdaten eingeben.'))
+  return ()=>{
+    const reason=(field.value||'').trim()
     return reason ? {reason} : {}
   }
 }
@@ -4198,7 +4198,7 @@ function renderSecretQuestion(form,p,q,agent){
   const duration=secretDuration(form)
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
-  const rejection=appendRejectionField(form,!!q.permission)
+  const decisionReason=appendDecisionField(form,!!q.permission)
   form.append(warning,cancel,submit)
 
   async function respond(action){
@@ -4230,7 +4230,7 @@ function renderSecretQuestion(form,p,q,agent){
     }
     cancel.disabled=submit.disabled=true
     try{
-      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content,...rejection(action)})
+      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content,...decisionReason()})
       if(valArea)valArea.value=''
       refresh()
     }catch(e){
@@ -4809,7 +4809,7 @@ function renderPermissionQuestion(form,p,q,agent){
   const submit=el('button','Freigabe bestätigen','primary')
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
-  const rejection=appendRejectionField(form,!!q.permission)
+  const decisionReason=appendDecisionField(form,!!q.permission)
   form.append(warning,cancel,submit)
 
   async function respond(action){
@@ -4826,7 +4826,7 @@ function renderPermissionQuestion(form,p,q,agent){
     }
     cancel.disabled=submit.disabled=true
     try{
-      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content,...rejection(action)})
+      await request('/'+p.id+'/answer',{id:q.id,chatId:q.chatId,action,content,...decisionReason()})
       refresh()
     }catch(e){
       warning.textContent=e.message
@@ -4896,7 +4896,7 @@ function renderScriptQuestion(form,p,q,agent){
   const submit=el('button','Ausführen','primary')
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
-  const rejection=appendRejectionField(form,!!q.permission)
+  const decisionReason=appendDecisionField(form,!!q.permission)
   form.append(warning,cancel,submit)
 
   function syncScope(){
@@ -4932,7 +4932,7 @@ function renderScriptQuestion(form,p,q,agent){
         id:q.id,
         chatId:q.chatId,
         action,
-        ...rejection(action),
+        ...decisionReason(),
         content:action==='accept'?{autoApprove:scope!=='once',scope,...(scope==='once'?{}:exact?{exact:true}:args.length?{prefixLength}:{})}:{}
       })
       refresh()
