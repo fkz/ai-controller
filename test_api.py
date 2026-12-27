@@ -640,6 +640,9 @@ class Lifecycle(unittest.TestCase):
                 project = self.call()[0]
                 self.assertEqual(project["status"], "stopping" if action == "stop" else "starting")
                 self.assertFalse(project["exclusive"])
+                if action == "stop":
+                    self.assertEqual(project["shutdown"]["step"], "prepare")
+                    self.assertGreaterEqual(project["shutdown"]["elapsed"], 0)
                 self.call(path + "/read", {"completedAt": 42})
                 cid = self.call(path + "/chats", {"name": "New"}, 201)["id"]
                 turn = pool.submit(self.call, path + "/chat", {"prompt": "first"})
@@ -654,6 +657,7 @@ class Lifecycle(unittest.TestCase):
                 release.set()
             transition.result()
             turn.result()
+            self.assertNotIn("shutdown", self.call()[0])
         self.assertEqual(remove.call_count, int(action == "stop"))
         create.assert_called_once()
         prompts = [r["params"]["prompt"][0]["text"] for r in

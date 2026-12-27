@@ -30,7 +30,14 @@ class Streaming(unittest.TestCase):
             with patch.object(storage, "BOX", "test@localhost"), patch.object(
                 storage.subprocess, "Popen", side_effect=local
             ):
-                snap = storage.publish(archive, dict(id="test", agent="test"), [])
+                events = []
+                snap = storage.publish(archive, dict(id="test", agent="test"), [],
+                                       report=lambda *args: events.append(args))
+                self.assertEqual(events[:2], [("upload",), ("manifest",)])
+                values = [percent for step, percent in events[2:] if step == "verify"]
+                self.assertEqual(values, sorted(set(values)))
+                self.assertEqual((values[0], values[-1]), (0, 100))
+                self.assertGreater(len(values), 3)
                 restored = io.BytesIO()
                 storage.restore(snap)(restored)
                 self.assertEqual(restored.getvalue(), archive.getvalue())

@@ -820,3 +820,25 @@ test('renderProgressSteps renders live update_steps checklist and preserves coll
   assert.equal(host.hidden,true)
   assert.equal(host.children.length,0)
 })
+
+test('shutdown displays server elapsed time and only shows measured verification percentages',()=>{
+  let now=1000
+  const render=vm.runInNewContext(source.slice(source.indexOf('function shutdownClock'),source.indexOf('function renderTree'))+'renderShutdown',{
+    performance:{now:()=>now},
+    el:(tag,text)=>({tag,text,dataset:{},setAttribute(){},append(...nodes){this.nodes=nodes}})
+  })
+  const container={replaceChildren(...nodes){this.nodes=nodes}}
+  const p={name:'Server',shutdown:{elapsed:857,step:'upload',percent:null}}
+  render(container,[p])
+  assert.equal(container.nodes[0].nodes[0].textContent,'14:17')
+  assert.equal(container.nodes[0].nodes[3].value,undefined)
+  now+=2000
+  Object.assign(p.shutdown,{step:'verify',percent:42})
+  render(container,[p])
+  const [clock,,label,bar]=container.nodes[0].nodes
+  assert.equal(clock.textContent,'14:19')
+  assert.match(label.text,/geprüft · 42 %/)
+  assert.equal(bar.value,42)
+  render(container,[])
+  assert.equal(container.hidden,true)
+})

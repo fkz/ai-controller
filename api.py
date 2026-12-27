@@ -56,6 +56,7 @@ writers = {}
 boot_locks = {}
 leases = {}
 vm_transitions = {}
+stop_progress = {}
 
 
 def begin_vm_transition(pid):
@@ -2382,6 +2383,22 @@ def reconcile_missing_vm(p):
 
 
 def stop(p):
+    pid = p["id"]
+    started = time.monotonic()
+
+    def report(step, percent=None):
+        with admission:
+            stop_progress[pid] = (started, step, percent)
+
+    report("check")
+    try:
+        _stop(p, report)
+    finally:
+        with admission:
+            stop_progress.pop(pid, None)
+
+
+def _stop(p, report):
     if p["status"] == "off" or reconcile_missing_vm(p):
         return
     if p["status"] == "starting":
@@ -2398,15 +2415,18 @@ def stop(p):
     if p["status"] != "deleting":
         snapshot = None
         try:
+            report("prepare")
             with worker.backup(p) as source:
-                snapshot = storage.publish(source, p, history(p))
+                snapshot = storage.publish(source, p, history(p), report=report)
         except Exception:
             # SSH can fail on exit even after the uploaded bytes verified.
             if snapshot and snapshot.get("path"):
                 storage.discard_failed(p["id"], snapshot["path"])
             raise
+        report("commit")
         p["snapshot"] = snapshot
         save_vm(p, "deleting")
+    report("remove")
     worker.remove(p)
     finish_stop(p)
 
@@ -7352,6 +7372,10 @@ def public(p, catalog_cache=None, all_projects=None):
             for (project, cid), state in active.items() if project == pid
         }
         proj_prog = dict(project_progress[pid]) if pid in project_progress else None
+        shutdown = None
+        if pid in stop_progress:
+            started, step, percent = stop_progress[pid]
+            shutdown = dict(step=step, elapsed=time.monotonic() - started, percent=percent)
         stopping = pid in vm_transitions and not proj_prog and p.get("status") != "off"
         busy = pid in locks and locks[pid].locked()
     chats = [{"id": "main", "name": p.get("main_name", "Hauptchat"), "progress": running.get("main"), "createdAt": p.get("createdAt")}]
@@ -7445,6 +7469,7 @@ def public(p, catalog_cache=None, all_projects=None):
         "scripts": sorted((p.get("scripts") or {}).keys()),
         "permissionGrants": list(p.get("permissionGrants") or []),
         **({"status": "stopping"} if stopping else {}),
+        **({"shutdown": shutdown} if shutdown else {}),
         "exclusive": busy and not running and not stopping and not proj_prog,
         "backed_up": bool(p.get("snapshot")),
         "agent": p.get("agent", "codex"),

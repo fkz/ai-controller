@@ -129,18 +129,21 @@ class CopyReader:
         self.source = source
         self.output = output
         self.hash = hashlib.sha256()
+        self.size = 0
 
     def read(self, size):
         data = self.source.read(size)
         if data:
             self.hash.update(data)
+            self.size += len(data)
             if self.output is not None:
                 self.output.write(data)
         return data
 
-    def finish(self):
+    def finish(self, progress=None):
         while self.read(CHUNK):
-            pass
+            if progress:
+                progress(self.size)
         return self.hash.hexdigest()
 
 
@@ -179,9 +182,9 @@ def index(box, dest, stream, checks):
     return files
 
 
-def verify(box, path, expected, output=None):
+def verify(box, path, expected, output=None, progress=None):
     with box.open(path, "rb") as src:
-        if CopyReader(src, output).finish() != expected:
+        if CopyReader(src, output).finish(progress) != expected:
             raise ValueError("Storage Box checksum mismatch")
 
 
@@ -236,17 +239,19 @@ def prune(pid, snapshot, now):
                 print("Snapshot cleanup deferred", path, type(exc).__name__, flush=True)
 
 
-def publish(source, project, history):
+def publish(source, project, history, report=None):
     base = f"{PREFIX}/{project['id']}"
     dest = f"{base}/{uuid.uuid4().hex}"
     with contextlib.ExitStack() as failure:
-        snapshot = _publish(source, project, history, base, dest, failure)
+        snapshot = _publish(source, project, history, base, dest, failure, report)
         failure.pop_all()
         return snapshot
 
 
-def _publish(source, project, history, base, dest, failure):
+def _publish(source, project, history, base, dest, failure, report):
     checks = {}
+    if report:
+        report("upload")
     with session() as box:
         for directory in (PREFIX, base):
             try:
@@ -261,13 +266,35 @@ def _publish(source, project, history, base, dest, failure):
             files = index(box, dest, stream, checks)
             # TAR ends before gzip padding and trailer.
             state = checks["state.tgz"] = stream.finish()
+        if report:
+            report("manifest")
         manifest = dict(project=project["id"], session=project.get("session"),
                         agent=project["agent"], files=files, history=history, state=state)
-        checks["manifest.json"] = upload(
-            box, dest + "/manifest.json", io.BytesIO(json.dumps(manifest).encode())
-        )
+        payload = json.dumps(manifest).encode()
+        manifest_size = len(payload)
+        checks["manifest.json"] = upload(box, dest + "/manifest.json", io.BytesIO(payload))
+        del payload
+
+        # Use the actual number of uploaded bytes, counting each content hash once.
+        sizes = {item["sha256"]: item["size"] for item in files.values()}
+        sizes.update({"state.tgz": stream.size, "manifest.json": manifest_size})
+        total = sum(sizes.values())
+        completed = 0
+        last = -1
+
+        def progress(offset):
+            nonlocal last
+            percent = min(99, (completed + offset) * 100 // total)
+            if report and percent != last:
+                report("verify", percent)
+                last = percent
+
+        progress(0)
         for name, sha in checks.items():
-            verify(box, f"{dest}/{name}", sha)
+            verify(box, f"{dest}/{name}", sha, progress=progress)
+            completed += sizes[name]
+        if report:
+            report("verify", 100)
     old = project.get("snapshot") or {}
     previous = [old["path"], *old.get("previous", [])] if old.get("path") else []
     return dict(path=dest, state=state, files=files, manifest=checks["manifest.json"],

@@ -26,6 +26,7 @@ const steps={
   review:'Freigabe wird geprüft',tool:'Agent führt ein Werkzeug aus',answer:'Agent antwortet'
 }
 function tick(){
+  for(const node of document.querySelectorAll("time[data-stop-start]"))shutdownClock(node)
   const p=project()
   const start=selectedChat()?.progress?.started||((p?.exclusive||p?.status==='starting'&&!p.chats?.some(c=>c.progress))?p.progress?.started:null)||actions.get(draftKey())?.started
   if(!start)return
@@ -1114,7 +1115,42 @@ function idleStart(){
   panel.append(check,el('h3','Alles erledigt'),el('p','Keine offenen Chats.'),actions)
   return panel
 }
+function shutdownClock(node){
+  const elapsed=Math.max(0,Math.floor((performance.now()-Number(node.dataset.stopStart))/1000))
+  node.textContent=Math.floor(elapsed/60)+':'+String(elapsed%60).padStart(2,'0')
+}
+
+function renderShutdown(container,items){
+  if(!container)return
+  container.hidden=!items.length
+  const labels={
+    check:'VM wird geprüft',prepare:'Sicherung wird vorbereitet',
+    upload:'Archiv und Dateien werden übertragen',manifest:'Manifest wird gesichert',
+    verify:'Sicherung wird geprüft',commit:'Sicherung wird registriert',remove:'VM wird gelöscht'
+  }
+  container.replaceChildren(...items.map(p=>{
+    const {step,elapsed,percent}=p.shutdown
+    const box=el('div','','shutdown-card')
+    const clock=el('time')
+    p.shutdown.localStart??=performance.now()-elapsed*1000
+    clock.dataset.stopStart=String(p.shutdown.localStart)
+    shutdownClock(clock)
+    const title=el('strong',p.name+' · VM stoppt')
+    const label=labels[step]||'Herunterfahren läuft'
+    const detail=el('span',label+(Number.isFinite(percent)?' · '+percent+' %':''))
+    const bar=el('progress')
+    bar.max=100
+    bar.setAttribute('aria-label',label)
+    if(Number.isFinite(percent))bar.value=percent
+    box.append(clock,title,detail,bar)
+    return box
+  }))
+}
+
 function renderTree(){
+  const stoppingProjects=projects.filter(p=>p.shutdown)
+  renderShutdown($('shutdownList'),stoppingProjects.filter(p=>p.id!==current))
+  renderShutdown($('shutdownChat'),stoppingProjects.filter(p=>p.id===current))
   refreshProjectInfo()
   const list=$('list'), summary=$('summary')
   const query=$('chatSearch').value.trim().toLowerCase(), showArchived=$('showArchived').checked, showOlder=Boolean($('showOlder')?.checked)

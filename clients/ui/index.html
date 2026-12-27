@@ -25,6 +25,7 @@
     <label id="archiveFilter"><input type="checkbox" id="showArchived"> Archivierte Chats anzeigen</label>
   </div>
   <div id="summary" hidden></div>
+  <div id="shutdownList" hidden></div>
   <nav id="list"></nav>
   <button id="updateNotice" hidden></button>
 </aside>
@@ -33,6 +34,7 @@
 <button id="toggle" hidden></button>
 <button type="button" id="moreChat" aria-label="Weitere Chataktionen" aria-expanded="false" aria-controls="headerActions">⋮</button>
 <div id="headerActions" class="header-actions"><button hidden id="editChat" aria-label="Chat umbenennen" title="Chat umbenennen">✎</button><button hidden id="regenTitle" type="button" aria-label="Titel neu generieren" title="Titel neu generieren"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg></button><button hidden id="moveChat" type="button" aria-label="Chat in anderes Projekt verschieben" title="Chat in anderes Projekt verschieben"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M10 13h6m-2.5-2.5L16 13l-2.5 2.5"/></svg></button></div></header>
+<div id="shutdownChat" hidden></div>
 <dialog id="sections" aria-labelledby="sectionHeading">
   <div class="section-toolbar">
     <button id="chatTab"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 12H5m7-7-7 7 7 7"/></svg><span>Zum Chat</span></button>
