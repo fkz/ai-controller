@@ -776,3 +776,4 @@ nav .children .project-row .info{width:auto;color:var(--accent)}
 #budgetAge,.budget-reset{color:var(--mute);font-size:11px;font-weight:400}
 #budgetAge{margin-right:auto}
 .budget-reset{margin-top:1px}
+article .html-link{background:none;border:0;padding:0;font:inherit;color:inherit;text-decoration:underline;cursor:pointer;overflow-wrap:anywhere}

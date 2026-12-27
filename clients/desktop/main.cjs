@@ -422,6 +422,22 @@ app.whenReady().then(()=>{
       }
       return {supported:true,shown:true}
     }
+    if(typeof input.htmlPreview==='string'){
+      const preview=new BrowserWindow({parent:win,width:1100,height:800,title:'HTML-Vorschau',
+        autoHideMenuBar:true,webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,
+          partition:'preview-'+crypto.randomBytes(16).toString('hex')}})
+      const view=preview.webContents
+      view.setWindowOpenHandler(()=>({action:'deny'}))
+      view.on('will-navigate',event=>event.preventDefault())
+      view.session.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false))
+      view.session.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*','file://*/*','ws://*/*','wss://*/*']},
+        (_details,callback)=>callback({cancel:true}))
+      // Keep large documents out of the navigation URL.
+      const shell='<iframe sandbox="allow-scripts" style="position:fixed;inset:0;width:100%;height:100%;border:0"></iframe>'
+      return preview.loadURL('data:text/html,'+encodeURIComponent(shell))
+        .then(()=>view.executeJavaScript('document.querySelector("iframe").srcdoc='+JSON.stringify(input.htmlPreview)+';void 0'))
+        .catch(error=>{if(!preview.isDestroyed())preview.close();throw error})
+    }
     if(input.external){
       const url=new URL(input.external)
       if(!["https:","http:"].includes(url.protocol))throw Error("Ungültiger Link")

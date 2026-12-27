@@ -4260,8 +4260,9 @@ def preview_file(p, rel_path, source):
             "content": None,
             "truncated": False,
         }
-    truncated = size > PREVIEW_TEXT_MAX or len(data) > PREVIEW_TEXT_MAX
-    chunk = data[:PREVIEW_TEXT_MAX]
+    limit = PREVIEW_IMAGE_MAX if Path(rel_path).suffix.lower() in {".html", ".htm"} else PREVIEW_TEXT_MAX
+    truncated = size > limit or len(data) > limit
+    chunk = data[:limit]
     try:
         text = chunk.decode("utf-8")
     except UnicodeDecodeError:

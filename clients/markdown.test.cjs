@@ -33,3 +33,27 @@ assert.equal(context.chatImagePath('/home/runner/workspace/a%20b.png','main'),'a
 for(const href of ['../x.png','%2e%2e/x.png','/home/runner/worktrees/xyz/x.png','https://example.org/a.png','worktrees/xyz/x.png','file:///tmp/x.png']){
   assert.equal(context.chatImagePath(href,'abc'),null)
 }
+for(const href of ['demo.html','./demo.html','sandbox:/home/runner/worktrees/abc/demo.html']){
+  assert.match(render('[Demo]('+href+')'),/class="worker-file"/)
+  assert.equal(vm.runInContext('chatFilePath('+JSON.stringify(href)+',"abc",htmlPath)',context),'worktrees/abc/demo.html')
+}
+assert.match(render('[Demo](mein%20Test.HTM)'),/data-path="mein%20Test.HTM"/)
+assert.doesNotMatch(render('[Demo](javascript:demo.html)'),/worker-file|href=/)
+require('node:test')('HTML preview loads the complete document only on click',async()=>{
+  let button,requested,opened
+  const label={dataset:{path:'demo%201.html'},textContent:'Demo',replaceWith(el){button=el}}
+  const data={kind:'text',content:'<button onclick="this.remove()">Test</button>'}
+  context.document={createElement:()=>({})}
+  context.request=async url=>{requested=url;return data}
+  context.transport=async input=>{opened=input.htmlPreview}
+  context.showChatImages({querySelectorAll:s=>s==='p'?[]:[label]},'pid','abc')
+  assert.equal(requested,undefined)
+  await button.onclick()
+  assert.equal(requested,'/pid/file?path=worktrees%2Fabc%2Fdemo%201.html')
+  assert.equal(opened,data.content)
+  data.truncated=true
+  opened=null
+  await button.onclick()
+  assert.equal(opened,null)
+  assert.match(button.textContent,/zu groß/)
+})

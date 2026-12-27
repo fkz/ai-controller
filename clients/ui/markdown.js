@@ -1,7 +1,7 @@
 'use strict'
 // Local markdown-it 15.2.0 browser bundle. Keep browser image loading disabled.
 const markdown=markdownit({html:false,breaks:true,linkify:true}).disable('image')
-// Worker paths are labels only. Never hand a file URL to the client device.
+// Resolve worker paths inside the active chat. Never hand a file URL to the client device.
 markdown.core.ruler.push('worker_files',state=>{
   for(const block of state.tokens){
     if(block.type!=='inline')continue
@@ -26,10 +26,12 @@ markdown.core.ruler.push('worker_files',state=>{
   }
 })
 const imagePath=/\.(?:png|jpe?g|gif|webp|bmp|ico)$/i
+const htmlPath=/\.html?$/i
 markdown.validateLink=url=>/^(?:file|https?):\/\//i.test(url)||
-  (imagePath.test(url)&&(!/^[^/]*:/.test(url)||url.startsWith('sandbox:/')))
+  ((imagePath.test(url)||htmlPath.test(url))&&(!/^[^/]*:/.test(url)||url.startsWith('sandbox:/')))
 
-function chatImagePath(href,cid){
+function chatImagePath(href,cid){return chatFilePath(href,cid,imagePath)}
+function chatFilePath(href,cid,extension){
   let path
   try{path=decodeURIComponent(href)}catch{return null}
   path=path.replace(/^file:\/\/(?=\/)|^sandbox:(?=\/)/i,'')
@@ -37,13 +39,33 @@ function chatImagePath(href,cid){
   if(path.startsWith(root))path=path.slice(root.length)
   else if(path.startsWith('/'))return null
   path=path.replace(/^\.\//,'')
-  if(!imagePath.test(path)||/[\\:\x00-\x1f?#]/.test(path)||path.startsWith('worktrees/')||
+  if(!extension.test(path)||/[\\:\x00-\x1f?#]/.test(path)||path.startsWith('worktrees/')||
     path.split('/').some(part=>!part||part==='.'||part==='..'))return null
   return cid==='main'?path:'worktrees/'+cid+'/'+path
 }
 
 function showChatImages(article,pid,cid){
   for(const label of article.querySelectorAll('.worker-file[data-path]')){
+    const html=chatFilePath(label.dataset.path,cid,htmlPath)
+    if(html){
+      const link=document.createElement('button')
+      link.type='button'
+      link.className='html-link'
+      link.textContent=label.textContent||html.split('/').pop()
+      link.title='HTML öffnen'
+      link.onclick=async()=>{
+        link.disabled=true
+        try{
+          const data=await request('/'+pid+'/file?path='+encodeURIComponent(html))
+          if(data.truncated||data.kind==='too_large')throw Error('HTML-Datei zu groß')
+          if(data.kind!=='text'||typeof data.content!=='string')throw Error('Keine UTF-8-Textdatei')
+          await transport({htmlPreview:data.content})
+        }catch(e){link.textContent=(label.textContent||html)+' ('+e.message+')'}
+        finally{link.disabled=false}
+      }
+      label.replaceWith(link)
+      continue
+    }
     const path=chatImagePath(label.dataset.path,cid)
     if(!path)continue
     const name=label.textContent||path.split('/').pop()

@@ -427,6 +427,34 @@ public class MainActivity extends Activity {
                         android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
                         finishRequest(id, new JSONObject().put("name", info.versionName)
                             .put("code", info.getLongVersionCode()), null);
+                    } else if (msg.has("htmlPreview")) {
+                        // Never load generated scripts in the WebView containing the Android bridge.
+                        WebView preview = new WebView(MainActivity.this);
+                        WebSettings settings = preview.getSettings();
+                        settings.setAllowFileAccess(false);
+                        settings.setAllowContentAccess(false);
+                        settings.setBlockNetworkLoads(true);
+                        settings.setJavaScriptEnabled(true);
+                        preview.setWebViewClient(new WebViewClient() {
+                            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                                return true;
+                            }
+                        });
+                        android.app.Dialog dialog = new android.app.Dialog(MainActivity.this,
+                            android.R.style.Theme_Material_Light_NoActionBar);
+                        android.widget.LinearLayout layout = new android.widget.LinearLayout(MainActivity.this);
+                        layout.setOrientation(android.widget.LinearLayout.VERTICAL);
+                        android.widget.Button close = new android.widget.Button(MainActivity.this);
+                        close.setText("Vorschau schließen");
+                        close.setOnClickListener(v -> dialog.dismiss());
+                        layout.addView(close);
+                        layout.addView(preview, new android.widget.LinearLayout.LayoutParams(-1, 0, 1));
+                        dialog.setContentView(layout);
+                        dialog.setOnDismissListener(d -> { layout.removeView(preview); preview.destroy(); });
+                        dialog.show();
+                        preview.loadData(Base64.encodeToString(msg.getString("htmlPreview").getBytes("UTF-8"),
+                            Base64.NO_WRAP), "text/html;charset=utf-8", "base64");
+                        finishRequest(id, null, null);
                     } else if (msg.has("external")) {
                         Uri uri=Uri.parse(msg.getString("external"));
                         if (!("https".equals(uri.getScheme()) || "http".equals(uri.getScheme())) || uri.getHost()==null)
