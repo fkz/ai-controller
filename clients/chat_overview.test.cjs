@@ -30,9 +30,7 @@ function setup(){
   vm.runInContext([
     part('function scopeFilesForDisplay','function worktreeFolderInfo'),
     part('function formatBytes','function fileBadge'),
-    part('function formatCompactTokens','function renderContextUsage'),
-    part('function uncachedInputTokens','function formatPromptTokenBreakdown'),
-    part('function formatUsd','function formatBudgetPercent'),
+    part('function formatCompactTokens','function formatBytes'),
     part('function formatRunSource','function openTriggeredChat'),
     overview
   ].join('\n'),ctx)
@@ -152,4 +150,85 @@ test('back from run detail restores history, focus, overview and its scroll posi
   $('sectionRuns').children[0].children[0].onclick()
   $('chatTab').onclick()
   assert.equal($('sectionHome').hidden,false)
+})
+
+test('model tables separate rates, measured tokens, fallback and unavailable prices',()=>{
+  const {ctx,$}=setup()
+  const data={cost:{totalUsd:1},prompts:[],byModel:[
+    {model:'gpt-5.4-mini',measured:1,prompts:1,totalTokens:1200,inputTokens:1000,cachedReadTokens:800,
+      cost:{uncachedInputTokens:200,billableOutputTokens:200},usdPerMillion:{input:0.75,cachedRead:0.075,output:4.5}},
+    {model:'custom',fallback:true,rateModel:'other',prompts:1,measured:0}
+  ]}
+  ctx.renderSectionUsage({page:'usage',metric:'cost'},data)
+  const [mini,custom]=$('sectionBreakdown').children
+  assert.equal(mini.children[0].children[0].text,'gpt-5.4-mini')
+  const rows=mini.children[2].children
+  assert.deepEqual(rows[1].children.map(c=>c.text),['Eingabe ohne Cache','200','0,75','–'])
+  assert.deepEqual(rows[2].children.map(c=>c.text),['Cache gelesen','800','0,075','–'])
+  assert.match(custom.children[2].text,/Ersatztarif.*other/)
+  assert.equal(custom.children[3].children[1].children[2].text,'–')
+})
+
+test('scope changes keep the chat and ignore late results, reuse cached data and restore home totals',async()=>{
+  const {ctx,$,requests}=setup()
+  const p={id:'p',name:'Project',model:'test',chats:[{id:'c1',name:'One',lastSeq:1}]}
+  ctx.project=()=>p
+  ctx.openChatOverview()
+  $('sectionMini').onclick()
+  $('scopeProject').onclick()
+  assert.equal(requests[4].path,'/p/usage')
+  const data={prompts:[],measured:0,totals:{},scope:'project',cost:{totalUsd:42}}
+  requests[4].resolve(data)
+  requests[0].resolve({...data,scope:'chat',cost:{totalUsd:5},windowUsage:{used:100,size:1000}})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal($('sectionUsd').textContent,'42,00 $')
+  assert.equal($('sectionContext').hidden,true)
+  ctx.syncChatOverview(p,ctx.selectedChat())
+  assert.equal(requests.length,5)
+  ctx.switchUsageScope('another/chat')
+  assert.equal(requests[5].path,'/p/usage?chatId=another%2Fchat')
+  assert.equal(ctx.chatId(),'c1')
+  $('chatTab').onclick()
+  assert.equal($('sectionUsd').textContent,'5,00 $')
+  assert.equal($('sectionContext').hidden,false)
+  assert.equal($('sectionHome').hidden,false)
+  assert.equal(requests.length,6)
+})
+
+test('context shortcut opens only usage and paginates without additional requests',async()=>{
+  const {ctx,$,requests}=setup()
+  ctx.openChatOverview('usage')
+  assert.equal(requests.length,1)
+  requests[0].resolve({prompts:Array.from({length:51},(_,time)=>({time})),measured:0,totals:{}})
+  await new Promise(resolve=>setImmediate(resolve))
+  const details=$('sectionDetails')
+  const count=()=>details.children.filter(child=>child.className==='metric usage-prompt').length
+  assert.equal(count(),50)
+  details.children.at(-1).onclick()
+  assert.equal(count(),51)
+  assert.equal(requests.length,1)
+})
+
+test('usage refreshes changed measurements and quota estimates without polling unchanged reports',async()=>{
+  const {ctx,requests,$}=setup()
+  const chat={id:'c1',name:'Chat',lastSeq:10}
+  ctx.selectedChat=()=>chat
+  let now=10000
+  ctx.Date={now:()=>now}
+  ctx.openChatOverview('usage')
+  const data={prompts:[],measured:0,totals:{},cost:{totalUsd:1}}
+  requests[0].resolve(data)
+  await new Promise(resolve=>setImmediate(resolve))
+  now+=6000
+  ctx.syncChatOverview(ctx.project(),chat)
+  assert.equal(requests.length,1)
+  chat.lastSeq++
+  ctx.syncChatOverview(ctx.project(),chat)
+  assert.equal(requests.length,2)
+  requests[1].resolve({...data,cost:{totalUsd:2}})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal($('sectionUsd').textContent,'2,00 $')
+  ctx.refreshSectionUsage()
+  assert.equal(requests.length,3)
+  assert.equal($('sectionUsd').textContent,'2,00 $')
 })

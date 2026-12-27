@@ -58,6 +58,10 @@
   </div>
   <h1 id="sectionHeading"></h1>
   <div class="section-meta"><span id="sectionSubtitle"></span><span id="sectionVm"></span></div>
+  <div id="sectionScope" class="section-switch" role="group" aria-label="Verbrauchsansicht" hidden>
+    <button id="scopeChat">Aktueller Chat</button>
+    <button id="scopeProject">Ganzes Projekt</button>
+  </div>
   <div id="sectionCost" class="section-cost">
     <button id="sectionPrice" aria-controls="sectionBreakdown">
       <span class="section-price-label"><span id="sectionEstimate">Geschätzte API-Kosten</span><span id="sectionMore">Details ›</span></span>
@@ -66,8 +70,8 @@
     <button id="sectionMini" aria-label="Token und Kosten im Detail"></button>
     <div id="sectionBreakdown" hidden></div>
   </div>
+  <div id="sectionContext" hidden></div>
   <div id="sectionHome">
-    <div id="sectionContext" hidden></div>
     <h2>Arbeitsbereich</h2>
     <div id="tabs">
       <button id="filesTab">
@@ -94,7 +98,7 @@
   <div id="sectionUsage" hidden>
     <div id="sectionShares">
       <div class="section-line">
-        <h2>Verteilung</h2>
+        <h2>Gesamtverteilung</h2>
         <div class="section-switch" role="group" aria-label="Verteilung nach">
           <button id="shareTokens" aria-pressed="false">Token</button>
           <button id="shareCost" aria-pressed="true">Kosten</button>
@@ -102,7 +106,11 @@
       </div>
       <div id="sectionPlot"></div>
     </div>
-    <button id="usageTab">Vollständiger Verbrauch ›</button>
+    <details id="sectionLimits">
+      <summary>Abo-Kontingente</summary>
+      <div id="sectionLimitsContent"></div>
+    </details>
+    <div id="sectionDetails"></div>
   </div>
 </dialog>
 <div id="warning" hidden></div>

@@ -301,7 +301,7 @@ function renderChatAuth(p,chat,busy){
   menu.value=currentAuth
   menu.disabled=Boolean(busy)||!canEditChatAuth(p,chat)
 }
-let seq = 0, config, projects = [], current, files = false, usage=false, usageScope='chat', secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
+let seq = 0, config, projects = [], current, files = false, secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
 let managedProjects=false, newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null}, resolvedRouter=null
 let composingNewChat=false, quickNewChat={projectId:'auto',auth:null,model:'',effort:'',permissionMode:'auto',routing:false,problem:''}
 const recentRouteNotices=new Map()
@@ -726,8 +726,6 @@ function select(id,cid) {
   if(cid)selectedChats.set(id,cid)
   $('prompt').value=drafts.get(draftKey())||''
   files=false
-  usage=false
-  usageScope='chat'
   secretsTab=false
   scriptsTab=false
   resetFileBrowser()
@@ -748,7 +746,7 @@ function select(id,cid) {
 }
 function renderQuestion(p){
   const form=$('questionForm'), q=selectedChat()?.progress?.question
-  form.hidden=!q||q.chatId!==chatId()||files||usage||secretsTab||scriptsTab
+  form.hidden=!q||q.chatId!==chatId()||files||secretsTab||scriptsTab
   if(!q){
     form.replaceChildren()
     delete form.dataset.id
@@ -1490,7 +1488,7 @@ function render(){
     renderQuickNewChat()
     return
   }
-  const inChat=!files&&!usage&&!secretsTab&&!scriptsTab
+  const inChat=!files&&!secretsTab&&!scriptsTab
   const readingView=inChat&&chat?current+'/'+chat.id:''
   if($('feed').dataset.readingView!==readingView)$('feed').dataset.readingView=readingView
   const vmStatus=p&&actions.has('stop:'+p.id)?'stopping':p&&actions.has('start:'+p.id)?'starting':p?.status
@@ -2287,7 +2285,7 @@ function historyNodes(data,feed,opts=null){
 function show(data,p,stale=false) {
   const started=performance.now()
   const key=draftKey(), task=actions.get(key)
-  const isHistory=!files&&!usage&&!secretsTab&&!scriptsTab&&Array.isArray(data)
+  const isHistory=!files&&!secretsTab&&!scriptsTab&&Array.isArray(data)
   if(!lastView)show._ref=null
   const forkDisabled=Boolean(p?.exclusive||actions.has(p?.id))
   if(isHistory){
@@ -2310,16 +2308,11 @@ function show(data,p,stale=false) {
     const routeNotice=typeof recentRouteNotices!=='undefined'?(recentRouteNotices.get(key)||null):null
     if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||'')&&show._forkDisabled===forkDisabled&&show._routeNotice===routeNotice)return
   }
-  const limitsSnap=usage&&limitsOrigin===config?[limitsData,limitsLoading,limitsError]:null
   const filesChatsSnap=files?(p?.chats||[]).map(c=>[c.id,c.name,!!c.archived]):null
-  const usageMeta=usage
-    ?JSON.stringify([key,usageScope,typeof usagePromptLimit==='number'?usagePromptLimit:50,limitsSnap,p?.chats?.find(c=>c.id===chatId())?.name||'',p?.chats?.find(c=>c.id===chatId())?.contextUsage||null])
-    :null
-  if(usage&&lastView&&show._usageRef===data&&show._usageMeta===usageMeta)return
-  const signature=isHistory||usage
+  const signature=isHistory
     ?null
-    :JSON.stringify([key,files,usage,usage?usageScope:null,secretsTab,scriptsTab,data,task?.requestId,limitsSnap,filesChatsSnap,files?filesScope():null])
-  if(!isHistory&&!usage&&signature===lastView)return
+    :JSON.stringify([key,files,secretsTab,scriptsTab,data,task?.requestId,filesChatsSnap,files?filesScope():null])
+  if(!isHistory&&signature===lastView)return
   const feed=$('feed')
   const scroll=!lastView||feed.scrollHeight-feed.scrollTop-feed.clientHeight<80
   if(isHistory){
@@ -2328,21 +2321,11 @@ function show(data,p,stale=false) {
     show._task=task?.requestId||''
     show._forkDisabled=forkDisabled
     show._routeNotice=typeof recentRouteNotices!=='undefined'?(recentRouteNotices.get(key)||null):null
-    show._usageRef=null
-    show._usageMeta=''
     lastView=key+':'+data.length
-  }else if(usage){
-    show._ref=null
-    show._usageRef=data
-    show._usageMeta=usageMeta
-    lastView=key+':'+(data?.prompts?.length||0)
   }else{
     show._ref=null
-    show._usageRef=null
-    show._usageMeta=''
     lastView=signature
   }
-  if(usage)lastUsageData=data
   if(files){
     renderFilesView(data,p,feed)
     recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
@@ -2361,9 +2344,7 @@ function show(data,p,stale=false) {
     return
   }
   const nodes=[]
-  if(usage) {
-    nodes.push(...usageViewNodes(data,p))
-  } else {
+  {
     const forkOpts=typeof forkChat==='function'?{
       onFork:(afterSeq,btn)=>forkChat(afterSeq,btn),
       onOpenForkSource:cid=>{if(p?.chats?.some(c=>c.id===cid))select(p.id,cid)},
@@ -2421,28 +2402,27 @@ function show(data,p,stale=false) {
     target=nodes.findLast(node=>node.matches('article.agent'))
   }
   if(target)feed.scrollTop+=target.getBoundingClientRect().top-feed.getBoundingClientRect().top
-  else if(scroll)feed.scrollTop=usage?0:feed.scrollHeight
+  else if(scroll)feed.scrollTop=feed.scrollHeight
   recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
 }
-const tabName=()=>usage?'usage':files?'files':secretsTab?'secrets':scriptsTab?'scripts':'history'
+const tabName=()=>files?'files':secretsTab?'secrets':scriptsTab?'scripts':'history'
 const filesScope=()=>fileBrowser.scope||chatId()
-const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):(tabName()==='secrets'||tabName()==='scripts')?'?chatId='+encodeURIComponent(chatId()):tabName()==='usage'&&usageScope==='chat'?'?chatId='+encodeURIComponent(chatId()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
+const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):(tabName()==='secrets'||tabName()==='scripts')?'?chatId='+encodeURIComponent(chatId()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
 function resetView(){
   show._unread=false
   lastView=''
   loadedView=''
-  lastUsageData=null
   viewFailed=false
   $('feed').replaceChildren()
   updateLoading()
 }
 function updateLoading(){
   const key=viewKey(), task=viewRequests.get(key)
-  const loading=!!key&&loadedView!==key&&!viewFailed&&!((tabName()==='history'||tabName()==='usage')&&lastView)
+  const loading=!!key&&loadedView!==key&&!viewFailed&&!(tabName()==='history'&&lastView)
   $('loading').hidden=!loading
   $('feed').setAttribute('aria-busy',String(loading))
   if(loading){
-    $('loadingText').textContent=({history:'Chatverlauf',usage:'Verbrauch',files:'Dateien',secrets:'Secrets',scripts:'Skripte'})[tabName()]+' wird geladen …'
+    $('loadingText').textContent=({history:'Chatverlauf',files:'Dateien',secrets:'Secrets',scripts:'Skripte'})[tabName()]+' wird geladen …'
     $('loadingElapsed').textContent=task?duration(performance.now()-task.started):''
   }
 }
@@ -2530,7 +2510,7 @@ async function refreshList(){
         }
       }
       projects=list
-      if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!usage&&!secretsTab&&!scriptsTab),actions})
+      if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{current,chatId:current?chatId():null,viewingChat:Boolean(current&&!files&&!secretsTab&&!scriptsTab),actions})
       schedulePrefetches(projects)
       syncAntigravityModels(projects)
       render()
@@ -2555,58 +2535,11 @@ async function refreshAccount(){
   }catch{if(config===origin&&accountRequest===task&&account.state==='checking'){account={state:'error'};render()}}
   finally{if(accountRequest===task)accountRequest=null}
 }
-const usageCache=new Map()
-let usageCacheOrigin=null
-function usageFingerprint(p){
-  if(!p)return ''
-  if(usageScope==='chat'){
-    const cid=chatId()
-    const c=p.chats?.find(ch=>ch.id===cid)
-    return JSON.stringify([
-      p.id,'chat',cid,c?.lastSeq??-1,c?.name||'',c?.auth||p.auth||'',
-      c?.contextUsage?.used??-1,c?.contextUsage?.size??-1,Boolean(c?.progress),limitsLoadedAt
-    ])
-  }
-  return JSON.stringify([
-    p.id,'project',p.status||'',limitsLoadedAt,
-    (p.chats||[]).map(c=>[c.id,c.lastSeq??-1,c.name||'',c.auth||'',Boolean(c.progress)])
-  ])
-}
-function isUsageViewBusy(p){
-  if(!p)return false
-  if(usageScope==='chat'){
-    const cid=chatId()
-    return Boolean(p.chats?.find(ch=>ch.id===cid)?.progress||actions.has(p.id+'/'+cid))
-  }
-  return Boolean(p.busy||(p.chats||[]).some(c=>c.progress))
-}
 async function refreshView(){
   const p=project(), key=viewKey()
   if(!config||!p||viewRequests.has(key))return
   const origin=config, task={started:performance.now()}
   const requests=viewRequests
-  if(tabName()==='usage'){
-    if(usageCacheOrigin!==origin){
-      usageCache.clear()
-      usageCacheOrigin=origin
-    }
-    const cached=usageCache.get(key)
-    const fp=usageFingerprint(p)
-    const busy=isUsageViewBusy(p)
-    const age=cached?Date.now()-cached.fetchedAt:Infinity
-    const vmTick=usageScope==='project'&&p.status==='running'&&age>=30000
-    if(cached){
-      if(!lastView)show(cached.data,p)
-      const sameState=cached.fp===fp&&!vmTick
-      const busyThrottled=busy&&cached.busy&&cached.limitsLoadedAt===limitsLoadedAt&&age<5000
-      if(sameState||busyThrottled){
-        loadedView=key
-        viewFailed=false
-        updateLoading()
-        return
-      }
-    }
-  }
   requests.set(key,task)
   updateLoading()
   try{
@@ -2646,15 +2579,6 @@ async function refreshView(){
     const data=await request('/'+key)
     if(config===origin&&viewRequests===requests&&viewKey()===key){
       const latestProj=project()||p
-      if(tabName()==='usage'){
-        usageCache.set(key,{
-          data,
-          fp:usageFingerprint(latestProj),
-          fetchedAt:Date.now(),
-          limitsLoadedAt,
-          busy:isUsageViewBusy(latestProj)
-        })
-      }
       show(data,latestProj)
       loadedView=key
       viewFailed=false
@@ -2667,7 +2591,7 @@ function refresh(){
   refreshList()
   refreshAccount()
 }
-let limitsData=null, limitsError='', limitsLoading=false, limitsOrigin=null, limitsLoadedAt=0, limitsRequest=null, lastUsageData=null
+let limitsData=null, limitsError='', limitsLoading=false, limitsOrigin=null, limitsLoadedAt=0, limitsRequest=null
 function formatReset(resetsAt,now=Date.now()){
   if(!Number.isFinite(resetsAt)||resetsAt<=0)return ''
   const diff=Math.round(resetsAt-now/1000)
@@ -2771,6 +2695,9 @@ function limitsNodes(onRefresh,withHeading=false,now=Date.now()){
   return [section]
 }
 function renderLimitsDialog(){
+  if($('sections').open&&$('sectionLimits').open){
+    $('sectionLimitsContent').replaceChildren(...limitsNodes(()=>loadLimits(true),true))
+  }
   const dialog=$('limitsDialog')
   if(!dialog)return
   if($('refreshLimits')){
@@ -2802,7 +2729,6 @@ async function loadLimits(force=false){
   limitsLoading=true
   limitsError=''
   renderLimitsDialog()
-  if(usage&&current&&lastUsageData)show(lastUsageData,project())
   let changed=false
   try{
     const data=await request('/limits'+(force?'?refresh=1':''))
@@ -2820,8 +2746,7 @@ async function loadLimits(force=false){
       limitsRequest=null
       limitsLoading=false
       renderLimitsDialog()
-      if(usage&&current&&lastUsageData)show(lastUsageData,project())
-      if(usage&&current&&!limitsError&&changed&&typeof refreshView==='function')refreshView()
+      if(changed&&typeof refreshSectionUsage==='function')refreshSectionUsage()
     }
   }
 }
@@ -2856,11 +2781,10 @@ $('verify').onclick=()=>transport({login:true})
 function selectTab(tab){
   if($('sections')?.open)$('sections').close()
   if(tab===tabName())return
-  usage=tab==='usage';files=tab==='files';secretsTab=tab==='secrets';scriptsTab=tab==='scripts'
+  files=tab==='files';secretsTab=tab==='secrets';scriptsTab=tab==='scripts'
   if(files)resetFileBrowser()
-  if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(current,current?chatId():null,Boolean(current&&!files&&!usage&&!secretsTab&&!scriptsTab))
+  if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(current,current?chatId():null,Boolean(current&&!files&&!secretsTab&&!scriptsTab))
   resetView();render();refreshView()
-  if(usage)loadLimits(false)
 }
 // Android system back and the desktop shortcut follow the same route as
 // the toolbar. Handle Escape before native dialog dismissal so repeated
@@ -2886,17 +2810,12 @@ document.addEventListener('keydown',event=>{
   }
   if(window.chatOverviewBack())event.preventDefault()
 })
-$('title').onclick=openChatOverview
+$('title').onclick=()=>openChatOverview()
 $('sectionRename').onclick=()=>$('editChat').click()
-$('usageTab').onclick=()=>{
-  if(usage)setUsageScope('chat')
-  else usageScope='chat'
-  selectTab('usage')
-}
 $('filesTab').onclick=()=>selectTab('files')
 $('secretsTab').onclick=()=>selectTab('secrets')
 $('scriptsTab').onclick=()=>selectTab('scripts')
-if($('contextUsage'))$('contextUsage').onclick=()=>{usageScope='chat';selectTab('usage')}
+if($('contextUsage'))$('contextUsage').onclick=()=>openChatOverview('usage')
 
 function formatCompactTokens(n){
   if(!Number.isFinite(n))return '–'
@@ -2935,11 +2854,10 @@ function renderContextUsage(chat){
   const exactSize=Number.isFinite(ctx.size)?ctx.size.toLocaleString('de-DE'):null
   const approxNote=ctx.estimated||ctx.sizeEstimated?' (geschätzt)':''
   btn.title=exactSize
-    ? 'Kontextfenster'+approxNote+': '+exactUsed+' / '+exactSize+' Token ('+pct.toLocaleString('de-DE',{maximumFractionDigits:1})+' %) – Klicken für Verbrauch'
-    : 'Kontextfenster'+approxNote+': '+exactUsed+' Token – Klicken für Verbrauch'
+    ? 'Kontextfenster'+approxNote+': '+exactUsed+' / '+exactSize+' Token ('+pct.toLocaleString('de-DE',{maximumFractionDigits:1})+' %) – Klicken für Token & Kosten'
+    : 'Kontextfenster'+approxNote+': '+exactUsed+' Token – Klicken für Token & Kosten'
 }
 const USAGE_PROMPTS_PAGE=50
-let usagePromptLimit=USAGE_PROMPTS_PAGE, usagePromptKey=''
 const deIntFormatter=typeof Intl!=='undefined'?new Intl.NumberFormat('de-DE'):null
 const deDateTimeFormatter=typeof Intl!=='undefined'
   ?new Intl.DateTimeFormat('de-DE',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})
@@ -2958,12 +2876,13 @@ function uncachedInputTokens(data){
   }
   return input
 }
-function formatPromptTokenBreakdown(u){
+function formatPromptTokenBreakdown(u,cost){
   if(!u||typeof u!=='object')return []
   const fmt=fmtDeInt
   const parts=[]
   if(Number.isFinite(u.cachedReadTokens))parts.push('Cache gelesen: '+fmt(u.cachedReadTokens))
-  if(Number.isFinite(u.inputTokens))parts.push('Eingabe: '+fmt(u.inputTokens))
+  if(Number.isFinite(cost?.uncachedInputTokens))parts.push('Eingabe ohne Cache: '+fmt(cost.uncachedInputTokens))
+  else if(Number.isFinite(u.inputTokens))parts.push('Eingabe: '+fmt(u.inputTokens))
   if(Number.isFinite(u.cachedWriteTokens)&&u.cachedWriteTokens>0)parts.push('Cache geschrieben: '+fmt(u.cachedWriteTokens))
   if(Number.isFinite(u.outputTokens))parts.push('Ausgabe: '+fmt(u.outputTokens))
   if(Number.isFinite(u.thoughtTokens))parts.push('Reasoning: '+fmt(u.thoughtTokens))
@@ -3030,76 +2949,17 @@ function budgetSourceNote(provider){
   }
   return 'Heuristik ohne Abo-Abfrage (Annahme ≈ '+weekly+' · Kontingente aktualisieren für Plan)'
 }
-function setUsageScope(nextScope){
-  if(nextScope!=='chat'&&nextScope!=='project')return
-  if(usageScope===nextScope)return
-  usageScope=nextScope
-  resetView()
-  refreshView()
-}
-function openChatUsage(cid){
-  if(!current||!cid)return
-  selectedChats.set(current,cid)
-  usageScope='chat'
-  render()
-  resetView()
-  refreshView()
-}
-function usageViewNodes(data,p){
+function usageDetailNodes(data,p,onChat,limit,onMore){
   const nodes=[]
-  nodes.push(...limitsNodes(()=>loadLimits(true),true))
   const fmt=n=>n==null?'–':fmtDeInt(n)
   const activeCid=chatId()
-  const activeChat=p?.chats?.find(c=>c.id===activeCid)
-  const activeChatName=activeChat?.name||(activeCid==='main'?'Hauptchat':activeCid)
-  const activeAuth=activeChat?.auth||p?.auth
-  const isChatScope=(data.scope||usageScope)==='chat'
-  const scopeKey=(p?.id||current||'')+'/'+(isChatScope?activeCid:'*')
-  if(usagePromptKey!==scopeKey){
-    usagePromptKey=scopeKey
-    usagePromptLimit=USAGE_PROMPTS_PAGE
-  }
-
-  const switcher=el('div','','mode-switch usage-scope')
-  switcher.setAttribute?.('role','group')
-  switcher.setAttribute?.('aria-label','Verbrauchsansicht')
-  const chatBtn=el('button','Aktueller Chat · '+activeChatName)
-  chatBtn.type='button'
-  chatBtn.setAttribute?.('aria-pressed',String(usageScope==='chat'))
-  chatBtn.onclick=()=>setUsageScope('chat')
-  const projBtn=el('button','Ganzes Projekt')
-  projBtn.type='button'
-  projBtn.setAttribute?.('aria-pressed',String(usageScope==='project'))
-  projBtn.onclick=()=>setUsageScope('project')
-  switcher.append(chatBtn,projBtn)
-  nodes.push(switcher)
-
+  const activeAuth=p?.chats?.find(c=>c.id===data.chatId)?.auth||p?.auth
+  const isChatScope=data.scope!=='project'
   const cards=el('div','','usage-cards')
   const cost=data.cost||{}
   const weekly=data.weeklyBudget||{}
   const providers=Array.isArray(weekly.providers)?weekly.providers:[]
   const apiOnly=!providers.length&&(weekly.apiKeyUsd>0||activeAuth==='api-key'||activeAuth==='gemini-api-key'||activeAuth==='mistral-api-key')
-
-  const priceCard=el('div','','usage-card')
-  const priceHead=el('div','','usage-card-head')
-  priceHead.append(el('span',apiOnly?'API-Kosten (Schätzung)':'API-Preisäquivalent','usage-card-label'))
-  if(cost.pricedPrompts>0&&cost.fallbackPrompts>0){
-    priceHead.append(el('span','ca. Tarif','quota-badge'))
-  }
-  priceCard.append(priceHead)
-  const priceVal=cost.totalUsd!=null?(cost.totalUsd===0?'0,00 $':'≈ '+formatUsd(cost.totalUsd)):'–'
-  priceCard.append(el('strong',priceVal,'usage-card-value'))
-  const breakdown=[]
-  if(cost.inputUsd>0)breakdown.push('Eingabe '+formatUsd(cost.inputUsd))
-  const cacheUsd=(cost.cachedReadUsd||0)+(cost.cachedWriteUsd||0)
-  if(cacheUsd>0)breakdown.push('Cache '+formatUsd(cacheUsd))
-  if(cost.outputUsd>0)breakdown.push('Ausgabe '+formatUsd(cost.outputUsd))
-  if(breakdown.length)priceCard.append(el('p',breakdown.join(' · '),'quota-note'))
-  else if(data.measured===0)priceCard.append(el('p','Noch keine gemessenen Token.','quota-note'))
-  if(cost.unpricedPrompts>0){
-    priceCard.append(el('p',cost.pricedPrompts+' von '+data.measured+' gemessenen Prompts bepreist.','quota-note'))
-  }
-  cards.append(priceCard)
 
   if(providers.length){
     for(const prov of providers){
@@ -3143,103 +3003,59 @@ function usageViewNodes(data,p){
     apiCard.append(el('p','Direkte API-Abrechnung – kein Abo-Wochenbudget.','quota-note'))
     cards.append(apiCard)
   }
-  const winCtx=isChatScope?(data.windowUsage||activeChat?.contextUsage||null):null
-  if(winCtx&&Number.isFinite(winCtx.used)){
-    const ctxCard=el('div','','usage-card')
-    const head=el('div','','usage-card-head')
-    head.append(el('span','Kontextfenster','usage-card-label'))
-    if(winCtx.estimated||winCtx.sizeEstimated)head.append(el('span','geschätzt','quota-badge'))
-    ctxCard.append(head)
-    const pct=Number.isFinite(winCtx.percent)?winCtx.percent:null
-    const level=pct==null?'':pct>=90?'high':pct>=70?'warn':''
-    const val=pct!=null?(winCtx.estimated?'~':'')+pct.toLocaleString('de-DE',{maximumFractionDigits:1})+' %':formatCompactTokens(winCtx.used)+' Token'
-    ctxCard.append(el('strong',val,'usage-card-value'+(level?' '+level:'')))
-    if(pct!=null){
-      const bar=el('div','','quota-bar')
-      const fill=el('div','','quota-fill'+(level?' '+level:''))
-      fill.style.width=Math.max(0,Math.min(100,Math.round(pct)))+'%'
-      bar.append(fill)
-      ctxCard.append(bar)
-    }
-    const detail=Number.isFinite(winCtx.size)
-      ? fmt(winCtx.used)+' / '+fmt(winCtx.size)+' Token belegt'
-      : fmt(winCtx.used)+' Token belegt'
-    ctxCard.append(el('p',detail,'quota-note'))
-    cards.append(ctxCard)
-  }
-  nodes.push(cards)
-
-  const row=(label,val,sub='')=>{
+  if(providers.length||apiOnly)nodes.push(cards)
+  const notes=[data.measured+' von '+data.prompts.length+' Anfragen mit Messwert.']
+  if(cost.unpricedPrompts)notes.push(cost.unpricedPrompts+' davon ohne Preisschätzung.')
+  notes.push('API-Preise und Wochenbudget sind Schätzungen. Reasoning kann in der Ausgabe enthalten sein.')
+  nodes.push(el('p',notes.join(' '),'quota-note'))
+  const row=(label,value)=>{
     const line=el('div','','file metric')
-    line.append(el('span',label))
-    if(sub){
-      const right=el('div','','metric-right')
-      right.append(el('b',val),el('span',sub,'metric-sub'))
-      line.append(right)
-    }else{
-      line.append(el('b',val))
-    }
+    line.append(el('span',label),el('b',value))
     nodes.push(line)
   }
-
-  nodes.push(el('small',isChatScope?'AKTUELLER CHAT · '+activeChatName.toUpperCase():'PROJEKT GESAMT'))
-  row('Gemessene Token',fmt(data.totals.totalTokens))
-  row('Prompts mit Messwert',data.measured+' / '+data.prompts.length)
-  row('Eingabe ohne Cache',fmt(uncachedInputTokens(data)),cost.inputUsd>0?'≈ '+formatUsd(cost.inputUsd):'')
-  row('Cache gelesen',fmt(data.totals.cachedReadTokens),cost.cachedReadUsd>0?'≈ '+formatUsd(cost.cachedReadUsd):'')
-  row('Cache geschrieben',fmt(data.totals.cachedWriteTokens),cost.cachedWriteUsd>0?'≈ '+formatUsd(cost.cachedWriteUsd):'')
-  row('Ausgabe',fmt(data.totals.outputTokens),cost.outputUsd>0?'≈ '+formatUsd(cost.outputUsd):'')
-  row('Reasoning',fmt(data.totals.thoughtTokens))
-  nodes.push(el('time','API-Preise sind Listenpreis-Schätzungen pro Modell. Wochenbudget-Prozente sind Heuristiken (kein offizieller Abo-Zähler). Reasoning kann in der Ausgabe enthalten sein. Fehlende Werte sind mit – markiert.'))
   if(!isChatScope){
     row('VM-Laufzeit',fmt(Math.round(data.vmSeconds/60))+' min')
     row('Angefangene VM-Stunden',fmt(data.vmHours))
   }
 
   const totalTok=Number.isFinite(data.totals?.totalTokens)&&data.totals.totalTokens>0?data.totals.totalTokens:null
-  if(Array.isArray(data.byModel)&&data.byModel.length){
-    nodes.push(el('small','NACH MODELL'))
-    for(const m of data.byModel){
-      const item=el('div','','metric usage-prompt')
-      const top=el('div','','file usage-prompt-top')
-      const left=el('div','','usage-prompt-left')
-      const headRow=el('div','','usage-group-head')
-      headRow.append(el('span',m.model||'Standardmodell','usage-prompt-meta'))
-      if(totalTok&&Number.isFinite(m.totalTokens)&&data.byModel.length>1){
-        headRow.append(el('span',Math.round((m.totalTokens/totalTok)*100)+' %','quota-badge'))
-      }
-      left.append(headRow,el('span',m.measured+' / '+m.prompts+' Prompts','metric-sub'))
+  if(!isChatScope&&Array.isArray(data.chats)&&data.chats.length){
+    nodes.push(el('h2','Pro Chat'))
+    const list=el('div','','usage-chat-list')
+    for(const c of data.chats){
+      const btn=el('button','','usage-chat-row'+(c.chatId===activeCid?' current':''))
+      btn.type='button'
+      const left=el('div','','usage-chat-left')
+      const titleRow=el('div','','usage-chat-title')
+      titleRow.append(el('span',c.name||(c.chatId==='main'?'Hauptchat':c.chatId)))
+      if(c.chatId===activeCid)titleRow.append(el('span','aktuell','quota-badge'))
+      left.append(titleRow,el('span',c.measured+' / '+c.prompts+' gemessen','metric-sub'))
       const right=el('div','','metric-right')
-      right.append(el('b',m.totalTokens!=null?fmt(m.totalTokens)+' Token':'Keine Messung'))
+      right.append(el('b',c.totalTokens!=null?fmt(c.totalTokens)+' Token':'Keine Messung'))
       const subParts=[]
-      if(m.costUsd!=null)subParts.push('≈ '+formatUsd(m.costUsd))
-      if(m.weeklyBudgetPercent!=null)subParts.push(formatBudgetPercent(m.weeklyBudgetPercent)+' Woche')
+      if(c.costUsd!=null)subParts.push('≈ '+formatUsd(c.costUsd))
+      if(c.weeklyBudgetPercent!=null)subParts.push(formatBudgetPercent(c.weeklyBudgetPercent)+' Woche')
       if(subParts.length)right.append(el('span',subParts.join(' · '),'metric-sub'))
-      top.append(left,right)
-      item.append(top)
-      const breakdown=formatPromptTokenBreakdown(m)
-      if(breakdown.length){
-        const bd=el('div','','usage-breakdown')
-        for(const part of breakdown)bd.append(el('span',part,'usage-token-part'))
-        item.append(bd)
-      }
-      nodes.push(item)
+      btn.append(left,right)
+      btn.onclick=()=>onChat(c.chatId)
+      list.append(btn)
     }
+    nodes.push(list)
   }
 
   if(Array.isArray(data.byPurpose)&&data.byPurpose.length){
-    nodes.push(el('small','NACH BENUTZUNGSART'))
+    nodes.push(el('h2','Nach Benutzungsart'))
     for(const b of data.byPurpose){
       const item=el('div','','metric usage-prompt')
       const top=el('div','','file usage-prompt-top')
       const left=el('div','','usage-prompt-left')
-      const headRow=el('div','','usage-group-head')
       const badgeCls='usage-reason'+(isMetaPurpose(b.purpose)?' meta':b.purpose==='user_tools'?' tools':'')
-      headRow.append(el('span',b.label||b.purpose,badgeCls))
+      const stats=el('div','','usage-group-head')
       if(totalTok&&Number.isFinite(b.totalTokens)&&data.byPurpose.length>1){
-        headRow.append(el('span',Math.round((b.totalTokens/totalTok)*100)+' %','quota-badge'))
+        stats.append(el('span',Math.round((b.totalTokens/totalTok)*100)+' %','quota-badge'))
       }
-      left.append(headRow,el('span',b.measured+' / '+b.prompts+' Prompts','metric-sub'))
+      stats.append(el('span',b.measured+' / '+b.prompts+' gemessen','metric-sub'))
+      left.append(el('span',b.label||b.purpose,badgeCls),stats)
       const right=el('div','','metric-right')
       right.append(el('b',b.totalTokens!=null?fmt(b.totalTokens)+' Token':'Keine Messung'))
       const subParts=[]
@@ -3252,45 +3068,22 @@ function usageViewNodes(data,p){
     }
   }
 
-  if(!isChatScope&&Array.isArray(data.chats)&&data.chats.length){
-    nodes.push(el('small','PRO CHAT'))
-    const list=el('div','','usage-chat-list')
-    for(const c of data.chats){
-      const btn=el('button','','usage-chat-row'+(c.chatId===activeCid?' current':''))
-      btn.type='button'
-      const left=el('div','','usage-chat-left')
-      const titleRow=el('div','','usage-chat-title')
-      titleRow.append(el('span',c.name||(c.chatId==='main'?'Hauptchat':c.chatId)))
-      if(c.chatId===activeCid)titleRow.append(el('span','aktuell','quota-badge'))
-      left.append(titleRow,el('span',c.measured+' / '+c.prompts+' Prompts','metric-sub'))
-      const right=el('div','','metric-right')
-      right.append(el('b',c.totalTokens!=null?fmt(c.totalTokens)+' Token':'Keine Messung'))
-      const subParts=[]
-      if(c.costUsd!=null)subParts.push('≈ '+formatUsd(c.costUsd))
-      if(c.weeklyBudgetPercent!=null)subParts.push(formatBudgetPercent(c.weeklyBudgetPercent)+' Woche')
-      if(subParts.length)right.append(el('span',subParts.join(' · '),'metric-sub'))
-      btn.append(left,right)
-      btn.onclick=()=>openChatUsage(c.chatId)
-      list.append(btn)
-    }
-    nodes.push(list)
-  }
-
-  nodes.push(el('small','EINZELNE AUFTRÄGE'))
+  nodes.push(el('h2','Einzelne Anfragen'))
   const multiChat=!isChatScope&&Array.isArray(data.chats)&&data.chats.length>1
   const allPrompts=Array.isArray(data.prompts)?data.prompts:[]
   if(!allPrompts.length){
-    nodes.push(el('p',isChatScope?'Noch keine Aufträge in diesem Chat.':'Noch keine Aufträge in diesem Projekt.','quota-note'))
+    nodes.push(el('p',isChatScope?'Noch keine Anfragen in diesem Chat.':'Noch keine Anfragen in diesem Projekt.','quota-note'))
   }
-  const visibleCount=Math.min(allPrompts.length,usagePromptLimit)
+  const visibleCount=Math.min(allPrompts.length,limit)
   for(let idx=allPrompts.length-1;idx>=allPrompts.length-visibleCount;idx--){
     const entry=allPrompts[idx]
     const item=el('div','','metric usage-prompt')
     const top=el('div','','file usage-prompt-top')
     const left=el('div','','usage-prompt-left')
-    const labelParts=[fmtDeDateTime(entry.time),entry.model||'Standardmodell']
+    const labelParts=[entry.model||'Standardmodell']
+    if(entry.cost?.fallback)labelParts.push('Ersatztarif '+entry.cost.rateModel)
     if(multiChat)labelParts.push(entry.chatName||(entry.chatId==='main'?'Hauptchat':entry.chatId))
-    left.append(el('span',labelParts.join(' · '),'usage-prompt-meta'))
+    left.append(el('span',labelParts.join(' · '),'usage-prompt-meta'),el('span',fmtDeDateTime(entry.time),'metric-sub'))
     const reasonCls='usage-reason'+(isMetaPurpose(entry.purpose)?' meta':entry.toolCalls>0?' tools':'')
     left.append(el('span',promptReasonText(entry),reasonCls))
     const right=el('div','','metric-right')
@@ -3301,7 +3094,7 @@ function usageViewNodes(data,p){
     if(subParts.length)right.append(el('span',subParts.join(' · '),'metric-sub'))
     top.append(left,right)
     item.append(top)
-    const breakdown=formatPromptTokenBreakdown(entry.usage)
+    const breakdown=formatPromptTokenBreakdown(entry.usage,entry.cost)
     if(breakdown.length){
       const bd=el('div','','usage-breakdown')
       for(const part of breakdown)bd.append(el('span',part,'usage-token-part'))
@@ -3311,14 +3104,9 @@ function usageViewNodes(data,p){
   }
   if(allPrompts.length>visibleCount){
     const remaining=allPrompts.length-visibleCount
-    const moreBtn=el('button','Weitere Aufträge anzeigen ('+fmt(remaining)+' weitere)','usage-more-btn')
+    const moreBtn=el('button','Weitere Anfragen anzeigen ('+fmt(remaining)+' weitere)','usage-more-btn')
     moreBtn.type='button'
-    moreBtn.onclick=()=>{
-      usagePromptLimit+=100
-      if(typeof show==='function'&&typeof lastUsageData!=='undefined'&&lastUsageData){
-        show(lastUsageData,typeof project==='function'?project():p)
-      }
-    }
+    moreBtn.onclick=onMore
     nodes.push(moreBtn)
   }
   return nodes
@@ -5618,7 +5406,7 @@ function openQuickNewChat({voice=false}={}){
   if(current||composingNewChat)setDraft(draftKey(),$('prompt').value)
   current=null
   composingNewChat=true
-  files=usage=secretsTab=scriptsTab=false
+  files=secretsTab=scriptsTab=false
   const pref=newChatSettings||{}
   const defaultAuth=pref.defaultAuth==='auto'
     ?'auto'
@@ -6370,7 +6158,7 @@ window.pushStatusChanged=()=>{
 window.desktop?.onOpenChat?.(target=>window.openChat(target?.projectId,target?.chatId))
 window.desktop?.onNotificationAction?.(payload=>notifier?.handleNotificationAction(payload))
 window.addEventListener('focus',()=>{
-  if(current&&!files&&!usage&&!secretsTab&&!scriptsTab)notifier?.activeChanged(current,chatId(),true)
+  if(current&&!files&&!secretsTab&&!scriptsTab)notifier?.activeChanged(current,chatId(),true)
 })
 
 $('feed').addEventListener('click',async event=>{

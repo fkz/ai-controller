@@ -15,8 +15,11 @@ function syncChatOverview(p,chat){
   const home=state.page==='home'
   const titles={home:name,usage:'Token & Kosten',history:'Skriptläufe',run:'Skriptausführung'}
   $('sectionHeading').textContent=titles[state.page]
-  $('sectionSubtitle').textContent=home?p.name+' · '+model:state.page==='usage'?name+' · '+model:p.name+' · '+name
-  $('sectionSubtitle').title=authLabel(chat?.auth||p.auth)
+  const scopedChat=state.scope===state.cid?chat:p.chats?.find(c=>c.id===state.scope)
+  const scopeName=state.scope===null?p.name:scopedChat?.name||state.scope
+  $('sectionSubtitle').textContent=home?p.name+' · '+model:state.page==='usage'?scopeName:p.name+' · '+name
+  if(home||state.page==='usage')loadSectionUsage(state,p)
+  $('sectionSubtitle').title=state.scope===null?'':authLabel(scopedChat?.auth||p.auth)
   $('sectionRename').hidden=!home||!chat
   $('sectionVm').hidden=!home
   $('sectionVm').dataset.status=p.status
@@ -30,9 +33,13 @@ function showSectionPage(page,restore){
     state.stack.push({page:state.page,scroll:dialog.scrollTop,focus:document.activeElement})
   }
   state.page=page
+  state.report=null
   const usage=page==='usage'
   $('sectionHome').hidden=page!=='home'
   $('sectionCost').hidden=page!=='home'&&!usage
+  $('sectionScope').hidden=!usage
+  if(!usage)state.scope=state.cid
+  $('sectionContext').hidden=true
   $('sectionUsage').hidden=!usage
   $('sectionBreakdown').hidden=!usage
   $('sectionMini').hidden=usage
@@ -55,13 +62,17 @@ function backInOverview(){
   else selectTab('history')
 }
 
-function openChatOverview(){
+function openChatOverview(page='home'){
   const dialog=$('sections')
-  const state={pid:current,cid:chatId(),origin:config,metric:'cost',stack:[]}
+  const state={pid:current,cid:chatId(),origin:config,metric:'cost',stack:[],scope:chatId(),reports:new Map()}
   activeOverview=state
   dialog.onclose=()=>{
     if(dialog.open)return
     activeOverview=null
+    state.reports.clear()
+    state.report=null
+    $('sectionDetails').replaceChildren()
+    $('sectionLimits').open=false
     $('sectionRuns').replaceChildren()
     $('sectionHistoryList').replaceChildren()
     $('sectionRunDetail').replaceChildren()
@@ -82,13 +93,17 @@ function openChatOverview(){
   }
   $('shareCost').onclick=()=>renderSectionShares(state,'cost')
   $('shareTokens').onclick=()=>renderSectionShares(state,'tokens')
+  $('scopeChat').onclick=()=>switchUsageScope(state.cid)
+  $('scopeProject').onclick=()=>switchUsageScope(null)
+  $('sectionLimits').ontoggle=()=>{
+    if($('sectionLimits').open)loadLimits()
+  }
   dialog.showModal()
-  showSectionPage('home')
+  showSectionPage(page)
+  if(page==='usage')return
   const loading='Wird geladen …'
   for(const key of ['files','secrets','scripts'])setSectionRow(key,'',loading)
   $('sectionRuns').textContent=loading
-  renderSectionContext(selectedChat()?.contextUsage)
-  renderSectionUsage(state,null,loading)
 
   async function load(key,renderData){
     const query=key==='files'?'live=1&scope=':'chatId='
@@ -96,16 +111,11 @@ function openChatOverview(){
     const data=await request(path).catch(()=>null)
     if(!dialog.open||activeOverview!==state||state.origin!==config)return
     if(data)renderData(data)
-    else if(key==='usage')renderSectionUsage(state,null,'Nicht verfügbar')
     else{
       setSectionRow(key,'–','Nicht verfügbar')
       if(key==='scripts')$('sectionRuns').textContent='Skriptläufe nicht verfügbar'
     }
   }
-  load('usage',data=>{
-    renderSectionUsage(state,data)
-    renderSectionContext(data.windowUsage||selectedChat()?.contextUsage)
-  })
   load('files',data=>setSectionRow('files',...sectionFiles(data,state.cid)))
   load('secrets',data=>setSectionRow('secrets',...sectionSecrets(data)))
   load('scripts',data=>{
@@ -230,6 +240,73 @@ function renderRunDetail(run){
     el('h3','Parameter'),el('code',sectionArgs(run)),info,sectionRunOutput(run,true))
 }
 
+function switchUsageScope(cid){
+  const state=activeOverview
+  state.scope=cid
+  $('sections').scrollTop=0
+  syncChatOverview(project(),selectedChat())
+  $('chatTab').focus({preventScroll:true})
+}
+
+function refreshSectionUsage(){
+  const state=activeOverview
+  if(!state||!$('sections').open)return
+  for(const report of state.reports.values()){
+    report.key=null
+    report.time=0
+  }
+  syncChatOverview(project(),selectedChat())
+}
+
+async function loadSectionUsage(state,p){
+  const cid=state.scope
+  const chat=cid===state.cid?selectedChat():p.chats?.find(c=>c.id===cid)
+  const projectScope=cid===null
+  const key=JSON.stringify(projectScope
+    ?[p.status,p.chats?.map(c=>[c.id,c.lastSeq,c.name,!!c.progress])]
+    :[chat?.lastSeq,chat?.contextUsage,!!chat?.progress])
+  const cached=state.reports.get(cid)
+  const now=Date.now()
+  function display(report){
+    if(state.report===report)return
+    state.report=report
+    $('scopeChat').setAttribute('aria-pressed',String(cid===state.cid))
+    $('scopeProject').setAttribute('aria-pressed',String(projectScope))
+    renderSectionContext(projectScope?null:report.data?.windowUsage||chat?.contextUsage)
+    renderSectionUsage(state,report.data,report.message)
+    const details=$('sectionDetails')
+    details.replaceChildren()
+    if(state.page!=='usage'||!report.data)return
+    function renderRequests(){
+      details.replaceChildren(...usageDetailNodes(report.data,p,switchUsageScope,report.limit,()=>{
+        report.limit+=100
+        renderRequests()
+      }))
+    }
+    renderRequests()
+  }
+  if(cached){
+    display(cached)
+    const age=now-cached.time
+    const vmTick=projectScope&&p.status==='running'&&age>=30000
+    if(cached.pending||age<5000||(cached.data&&!vmTick&&cached.key===key))return
+  }
+  const report={key,time:now,pending:true,limit:cached?.limit||USAGE_PROMPTS_PAGE,
+    data:cached?.data,message:cached?.data?'':'Wird geladen …'}
+  state.reports.set(cid,report)
+  if(!report.data)display(report)
+  const query=projectScope?'':'?chatId='+encodeURIComponent(cid)
+  const data=await request('/'+state.pid+'/usage'+query).catch(()=>null)
+  if(!$('sections').open||state!==activeOverview||state.origin!==config||state.reports.get(cid)!==report)return
+  report.pending=false
+  report.data=data
+  report.message=data?'':'Nicht verfügbar'
+  if(state.scope===cid&&(state.page==='usage'||state.page==='home')){
+    state.report=null
+    display(report)
+  }
+}
+
 function renderSectionContext(ctx){
   const box=$('sectionContext')
   box.hidden=!Number.isFinite(ctx?.used)
@@ -247,14 +324,40 @@ function renderSectionContext(ctx){
   }
 }
 
-function sectionMetrics(data){
-  const totals=data?.totals||{}, cost=data?.cost||{}
+function sectionMetrics(data,totals=data?.totals||{}){
+  const cost=data?.cost||{}
+  const input=cost.uncachedInputTokens??(data?.totals?uncachedInputTokens(data):totals.inputTokens)
   return [
-    ['Read','Eingabe ohne Cache',uncachedInputTokens(data),cost.inputUsd],
-    ['Cached Read','Aus Cache gelesen',totals.cachedReadTokens,cost.cachedReadUsd],
-    ['Cache Write','Im Cache gespeichert',totals.cachedWriteTokens,cost.cachedWriteUsd],
-    ['Write','Modellausgabe',totals.outputTokens,cost.outputUsd]
-  ].map(([label,note,tokens,usd])=>({label,note,tokens,cost:usd}))
+    ['Read','Eingabe ohne Cache','input',input],
+    ['Cached Read','Cache gelesen','cachedRead',totals.cachedReadTokens],
+    ['Cache Write','Cache geschrieben','cachedWrite',totals.cachedWriteTokens],
+    ['Write','Ausgabe','output',cost.billableOutputTokens??totals.outputTokens]
+  ].map(([label,note,key,tokens])=>({label,note,tokens,cost:cost[key+'Usd'],rate:data?.usdPerMillion?.[key]}))
+}
+
+function modelBreakdown(model){
+  const box=el('div','','model-breakdown')
+  const header=el('div','','model-total')
+  header.append(el('b',model.model),el('strong',formatUsd(model.costUsd)))
+  const info=[model.totalTokens==null?'Keine Messung':fmtDeInt(model.totalTokens)+' Token',
+    model.measured+' von '+model.prompts+' Anfragen gemessen']
+  if(model.weeklyBudgetPercent!=null)info.push(formatBudgetPercent(model.weeklyBudgetPercent)+' Woche')
+  box.append(header,el('p',info.join(' · ')))
+  if(model.fallback)box.append(el('p','Ersatztarif für die Schätzung · '+model.rateModel,'model-fallback'))
+  if(model.priced<model.measured)box.append(el('p',(model.measured-model.priced)+' ohne Preisschätzung'))
+  const table=el('table','')
+  const head=el('tr','')
+  for(const label of ['Verbrauch','Token','$/Mio. Token','Kosten'])head.append(el('th',label))
+  table.append(head)
+  for(const {note,tokens,rate,cost} of sectionMetrics(model,model)){
+    const row=el('tr','')
+    const unit=Number.isFinite(rate)?rate.toLocaleString('de-DE',{minimumFractionDigits:2,maximumFractionDigits:6}):'–'
+    row.append(el('th',note),el('td',tokens==null?'–':fmtDeInt(tokens)),el('td',unit),el('td',formatUsd(cost)))
+    table.append(row)
+  }
+  box.append(table)
+  if(model.thoughtTokens!=null)box.append(el('p','Reasoning · '+fmtDeInt(model.thoughtTokens)+' Token'))
+  return box
 }
 
 function renderSectionUsage(state,data,message){
@@ -267,19 +370,18 @@ function renderSectionUsage(state,data,message){
   const count=data?.prompts?.length
   $('sectionTokens').replaceChildren(message||(total==null?'Keine Messwerte':fmtDeInt(total)+' Token'))
   if(count!=null)$('sectionTokens').append(el('span',fmtDeInt(count)+(count===1?' Anfrage':' Anfragen')))
-  const mini=$('sectionMini'), table=$('sectionBreakdown')
+  const mini=$('sectionMini')
   mini.replaceChildren()
-  table.replaceChildren(el('span','Verbrauch'),el('span','Token'),el('span','Kosten'))
-  for(const {label,note,tokens,cost} of state.metrics){
+  for(const {label,tokens} of state.metrics){
     const value=Number.isFinite(tokens)?fmtDeInt(tokens):'–'
-    const metric=el('span',label), title=el('b',label)
+    const metric=el('span',label)
     const short=el('b',tokens>=1000000?formatCompactTokens(tokens):value)
     short.title=value
     metric.append(short)
     mini.append(metric)
-    title.append(el('span',note))
-    table.append(title,el('span',value),el('strong',formatUsd(cost)))
   }
+  const models=data?.byModel||[]
+  $('sectionBreakdown').replaceChildren(...(state.page==='usage'?models.map(modelBreakdown):[]))
   renderSectionShares(state,state.metric)
 }
 

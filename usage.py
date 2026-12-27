@@ -559,18 +559,23 @@ def lookup_pricing(model, auth=None):
 
 def prompt_cost(counts, model=None, auth=None):
     """Compute API-equivalent USD cost breakdown for one prompt's usage counts."""
+    return _priced_cost(counts, lookup_pricing(model, auth=auth))
+
+
+def _priced_cost(counts, pricing):
     if not isinstance(counts, dict):
         return None
     total = counts.get("totalTokens")
     if type(total) is not int or total < 0:
         return None
-    pricing = lookup_pricing(model, auth=auth)
     if pricing is None:
         return None
     rate, rate_model, fallback = pricing
     if total == 0:
         return dict(
             usd=0.0,
+            uncachedInputTokens=0,
+            billableOutputTokens=0,
             inputUsd=0.0,
             cachedReadUsd=0.0,
             cachedWriteUsd=0.0,
@@ -630,6 +635,8 @@ def prompt_cost(counts, model=None, auth=None):
 
     return dict(
         usd=round(total_usd, 6),
+        uncachedInputTokens=uncached_input,
+        billableOutputTokens=billable_output,
         inputUsd=round(input_usd, 6),
         cachedReadUsd=round(cached_read_usd, 6),
         cachedWriteUsd=round(cached_write_usd, 6),
@@ -1461,17 +1468,14 @@ def _finalize_report(
         cid = item["chatId"]
         meta = chat_meta.get(cid) or {}
         auth = item.get("auth") or meta.get("auth")
-        cost = (
-            prompt_cost(item["usage"], model=item.get("model"), auth=auth)
-            if item["usage"] is not None
-            else None
-        )
+        pricing = lookup_pricing(item.get("model"), auth=auth)
+        cost = _priced_cost(item["usage"], pricing)
         pool = (
             model_quota_pool(auth, item.get("model"), available_pools=available_pools.get(auth))
             if auth in SUBSCRIPTION_PROVIDERS
             else None
         )
-        priced_items.append((item, auth, pool, cost))
+        priced_items.append((item, auth, pool, pricing, cost))
         if cost is not None and auth in SUBSCRIPTION_PROVIDERS:
             local_entries.setdefault((auth, pool), []).append((item["time"], cost["usd"]))
 
@@ -1513,7 +1517,7 @@ def _finalize_report(
     model_buckets = {}
     purpose_buckets = {}
 
-    for item, auth, pool, cost in priced_items:
+    for item, auth, pool, pricing, cost in priced_items:
         cid = item["chatId"]
         item["cost"] = cost
         item["weeklyBudgetPercent"] = None
@@ -1543,19 +1547,37 @@ def _finalize_report(
             else:
                 unpriced_prompts += 1
 
-        model_key = item.get("model") or "Standardmodell"
-        mb = model_buckets.setdefault(
-            model_key,
-            dict(
-                model=model_key,
+        # The same model label (especially a missing one) can resolve to
+        # different provider defaults in a project. Never blend their rates.
+        model = item.get("model") or "Standardmodell"
+        model_key = (model, pricing)
+        if model_key not in model_buckets:
+            rate, rate_model, fallback = pricing or (None, None, False)
+            model_buckets[model_key] = dict(
+                model=model,
+                rateModel=rate_model,
+                fallback=fallback,
+                usdPerMillion=dict(
+                    input=rate.input,
+                    cachedRead=rate.cached_read,
+                    cachedWrite=rate.cache_write,
+                    output=rate.output,
+                ) if rate else None,
                 prompts=0,
                 measured=0,
+                priced=0,
                 **{f: None for f in FIELDS},
                 costUsd=None,
+                cost={},
                 weeklyBudgetPercent=None,
-            ),
-        )
+            )
+        mb = model_buckets[model_key]
         _add_bucket_stats(mb, item, cost, item["weeklyBudgetPercent"])
+        if cost is not None:
+            mb["priced"] += 1
+            for field in ("inputUsd", "cachedReadUsd", "cachedWriteUsd", "outputUsd",
+                          "uncachedInputTokens", "billableOutputTokens"):
+                mb["cost"][field] = round(mb["cost"].get(field, 0) + cost[field], 6)
 
         pcat = _purpose_category(item)
         pb = purpose_buckets.setdefault(
@@ -1661,6 +1683,10 @@ def _finalize_report(
         fallbackPrompts=fallback_prompts,
         unpricedPrompts=unpriced_prompts,
     )
+
+    if priced_prompts and not unpriced_prompts:
+        for field in ("uncachedInputTokens", "billableOutputTokens"):
+            cost_summary[field] = sum(b["cost"].get(field, 0) for b in model_buckets.values())
 
     durations = [max(0, (m["end"] or now) - m["start"]) for m in machines.values()]
     by_model = sorted(

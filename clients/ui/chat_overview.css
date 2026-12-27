@@ -101,12 +101,42 @@
   #sectionHistory,#sectionRunDetail,#sectionUsage{animation:section-enter .18s ease-out}
 }
 @keyframes section-enter{from{opacity:0;transform:translateY(6px)}}
-#sectionBreakdown{display:grid;grid-template-columns:1fr 27% 26%;padding:0 16px 5px}
-#sectionBreakdown>*{display:grid;align-content:center;min-height:58px;border-top:1px solid #ebf0ec;text-align:right}
-#sectionBreakdown>:nth-child(3n+1){text-align:left}
-#sectionBreakdown>:nth-child(-n+3){min-height:36px;border:none;color:#60746d;font-size:12px}
-#sectionBreakdown b span{font-size:12px;color:#65736e;font-weight:420}
-#sectionBreakdown strong{color:#105b48}
+#sectionScope{margin:0 0 14px}
+#sectionScope button{flex:1}
+#sectionBreakdown:empty{height:12px}
+.model-breakdown{padding:16px}
+.model-breakdown+.model-breakdown{border-top:5px solid #f1f5f2}
+.model-total{display:flex;justify-content:space-between;gap:12px;font-size:16px}
+.model-total strong,.model-breakdown td:last-child{color:#105b48;white-space:nowrap;font-weight:600}
+.model-breakdown p{margin:5px 0 0;font-size:12px;color:#60746d}
+.model-breakdown .model-fallback{color:#86510d}
+.model-breakdown table{border-collapse:collapse;width:100%;margin-top:7px;font-size:13px;text-align:right}
+.model-breakdown th,.model-breakdown td{padding:9px 0 9px 5px;border-bottom:1px solid #ebf0ec}
+.model-breakdown th{font-weight:500;text-align:inherit}
+.model-breakdown th:first-child{text-align:left;padding-left:0}
+.model-breakdown tr:first-child{color:#60746d;font-size:12px}
+#sectionLimits{margin:16px 0;background:white;border:1px solid #e6eae6;border-radius:16px;padding:14px}
+#sectionLimits summary{cursor:pointer;font-weight:600}
+#sectionLimits .quota-header{margin-top:10px}
+#sectionLimits .quota-header small{display:none}
+#sectionLimits button{color:#17664e;padding:6px}
+#sectionDetails h2{margin:22px 2px 8px}
+#sectionDetails .usage-card,#sectionDetails .usage-prompt,#sectionDetails .usage-chat-row,#sectionDetails .usage-more-btn{
+  padding:13px;background:white;border:1px solid #e6eae6;border-radius:15px
+}
+#sectionDetails .usage-chat-row.current{background:#e2f5ee}
+#sectionDetails .usage-prompt,#sectionDetails .usage-cards{margin-bottom:8px}
+#sectionDetails .metric-right{max-width:45%;flex-shrink:1}
+#sectionDetails .usage-more-btn{color:#17664e}
+#sectionDetails .usage-token-part{white-space:normal}
+#sectionDetails .usage-prompt span{flex:none;max-width:100%}
+#sectionDetails .quota-badge{white-space:nowrap}
+@media(max-width:420px){
+  .model-breakdown{padding:12px 10px}
+  .model-breakdown table{font-size:12px}
+  .model-breakdown tr:first-child{font-size:11px}
+  #sectionDetails .usage-prompt-top{gap:7px;font-size:13px}
+}
 .section-switch{display:flex;background:#e6ece9;border-radius:22px;padding:3px}
 #sections .section-switch button{font-size:13px;border-radius:22px;padding:8px 12px;color:#586860}
 #sections .section-switch [aria-pressed=true]{background:white;color:#145743;box-shadow:0 1px 3px #1a332318}
@@ -114,16 +144,14 @@
 #sectionPlot>b{text-align:right}
 #sectionPlot p{grid-column:1/-1;margin:0;border-top:1px solid #e6ece8;padding-top:13px;font-size:13px;line-height:1.5;color:#516a61;font-weight:430}
 #sectionPlot p b{color:#183e31}
-#sections #usageTab{width:100%;margin-top:10px;padding:13px;color:#17664e}
 @media(max-width:365px){
   #sections{padding-inline:12px}
   #sections #sectionPrice{padding:14px 12px}
   #sectionMini span{font-size:10.5px}
   #sectionMini b{font-size:12px}
   #sectionContext span{font-size:11px}
-  #tabs,#sectionBreakdown{padding-inline:11px}
+  #tabs{padding-inline:11px}
   #tabs button{gap:7px}
   .run-link b{font-size:13px}
   .run-meta,.run-link time{font-size:11.5px}
-  #sectionBreakdown b span{font-size:11px}
 }

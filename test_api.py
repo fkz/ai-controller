@@ -1271,6 +1271,15 @@ class Lifecycle(unittest.TestCase):
         self.assertIsNone(proj_rep["chatId"])
         self.assertEqual(proj_rep["totals"]["totalTokens"], 5_400_000)
         self.assertAlmostEqual(proj_rep["cost"]["totalUsd"], 11.7, places=4)
+        models = {m["model"]: m for m in proj_rep["byModel"]}
+        self.assertEqual(models["gpt-5.4"]["usdPerMillion"], {
+            "input": 2.5, "cachedRead": 0.25, "cachedWrite": 2.5, "output": 15,
+        })
+        self.assertEqual(models["gpt-5.4-mini"]["usdPerMillion"]["cachedRead"], 0.075)
+        self.assertEqual(models["gpt-5.4"]["cost"]["billableOutputTokens"], 200_000)
+        self.assertEqual(models["gpt-5.4"]["cost"]["cachedReadUsd"], 0.5)
+        self.assertEqual(proj_rep["cost"]["billableOutputTokens"], 400_000)
+        self.assertEqual(proj_rep["cost"]["uncachedInputTokens"], 3_000_000)
         self.assertEqual(len(proj_rep["weeklyBudget"]["providers"]), 2)
         self.assertEqual(len(proj_rep["chats"]), 3)
         by_id = {c["chatId"]: c for c in proj_rep["chats"]}
@@ -1671,6 +1680,25 @@ class Lifecycle(unittest.TestCase):
         )
         self.assertEqual(bm_c["source"], "calibrated")
         self.assertAlmostEqual(bm_c["estimatedWeeklyUsd"], 100.0, places=2)
+
+    def test_usage_separates_provider_fallbacks_and_unpriced_models(self):
+        records = [
+            dict(seq=i, time=10, chatId=str(i), model="unknown", auth=auth,
+                 usage=dict(inputTokens=900, cachedReadTokens=800,
+                            outputTokens=100, totalTokens=1000))
+            for i, auth in enumerate(("chatgpt", "google", None))
+        ]
+        report = usage.report_from_records(records, {})
+        self.assertEqual(len(report["byModel"]), 3)
+        for model in report["byModel"]:
+            if model["rateModel"]:
+                self.assertTrue(model["fallback"])
+                self.assertEqual(model["cost"]["uncachedInputTokens"], 100)
+                self.assertEqual(model["priced"], 1)
+            else:
+                self.assertIsNone(model["usdPerMillion"])
+                self.assertIsNone(model["costUsd"])
+                self.assertEqual(model["priced"], 0)
 
     def test_usage_pricing_edge_cases(self):
         # Additive thoughtTokens (total == input + output + thought)
