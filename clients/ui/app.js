@@ -4435,6 +4435,81 @@ function renderCronJobRow(job,onUpdated){
   return row
 }
 
+function renderScriptGrants(data,p,activeChatId,chatNameById){
+  const current=[],project=[],others=[]
+  const activeName=chatNameById.get(activeChatId)
+  const approvalFor=(entry,cid)=>cid===activeChatId?entry.chatAutoApprove:data.chatOverrides?.[cid]?.[entry.name]
+
+  function grantRow(entry,cid,approval,prefixes=[],exactArgs=[]){
+    const row=el('div','','secret-row script-grants')
+    const title=el('div','','secret-title')
+    const scope=cid===null?'Projektstandard':cid===activeChatId?'Nur dieser Chat':'Chat „'+chatNameById.get(cid)+'“'
+    title.append(el('strong',entry.name),el('span',scope,'secret-pill '+(cid===null?'granted':'chat-scope')))
+    if(approval===true)title.append(el('span','Alle Aufrufe ohne Rückfrage','secret-pill auto'))
+    if(approval===false)title.append(el('span',prefixes.length||exactArgs.length?'Sonst mit Rückfrage':'Mit Rückfrage','secret-pill'))
+    row.append(title)
+
+    function addRule(args,exact){
+      const line=el('div','','script-grant-rule secret-actions')
+      const label=exact?(args.length?'Exakt':'Ohne Argumente'):'Präfix'
+      const value=el('div','','secret-meta')
+      value.append(el('span',label))
+      for(const arg of args)value.append(el('code',JSON.stringify(arg)))
+      const revoke=el('button','Entziehen','danger-btn')
+      revoke.type='button'
+      revoke.setAttribute('aria-label',label+' für '+entry.name+' '+JSON.stringify(args)+' ('+scope+') entziehen')
+      revoke.onclick=async()=>{
+        revoke.disabled=true
+        try{
+          await request('/'+p.id+'/scripts',{action:exact?'remove_exact':'remove_prefix',name:entry.name,
+            prefix:args,...(cid===null?{}:{chatId:cid})})
+          lastView=''
+          refresh()
+        }catch{revoke.disabled=false}
+      }
+      line.append(value,revoke)
+      row.append(line)
+    }
+    for(const args of prefixes)addRule(args,false)
+    for(const args of exactArgs)addRule(args,true)
+    return row
+  }
+
+  for(const entry of data.enabled){
+    if(!entry.autoApprove&&!entry.prefixes?.length&&!entry.exactArgs?.length)continue
+    const row=grantRow(entry,null,entry.autoApprove||null,entry.prefixes,entry.exactArgs)
+    const exceptions=[]
+    for(const [cid,name] of chatNameById){
+      if(approvalFor(entry,cid)===false)exceptions.push('„'+name+'“')
+    }
+    if(exceptions.length)row.append(el('div','Gilt nicht in '+exceptions.join(', '),'secret-desc'))
+    project.push(row)
+  }
+  for(const cid of chatNameById.keys()){
+    for(const entry of data.enabled){
+      const approval=approvalFor(entry,cid)
+      const prefixes=data.prefixesByChat?.[cid]?.[entry.name]
+      const exactArgs=data.exactArgsByChat?.[cid]?.[entry.name]
+      if(typeof approval!=='boolean'&&!prefixes?.length&&!exactArgs?.length)continue
+      const rows=cid===activeChatId?current:others
+      rows.push(grantRow(entry,cid,approval,prefixes,exactArgs))
+    }
+  }
+
+  function section(label,rows,empty){
+    const sec=el('section','','secrets-section')
+    sec.append(el('h3',label+' ('+rows.length+')'))
+    if(rows.length)sec.append(...rows)
+    else sec.append(el('p',empty,'muted-note'))
+    return sec
+  }
+  return {
+    current:section('Nur für diesen Chat „'+activeName+'“',current,'Für diesen Chat gelten die Projektregeln.'),
+    project:section('Projektweite Freigaben',project,'Keine projektweiten Freigaben ohne Rückfrage.'),
+    others:others.length?section('Regeln in anderen Chats',others):null
+  }
+}
+
 function renderProjectScriptsView(data,p,feed){
   const wrap=el('div','','secrets-view')
   const enabledList=data.enabled||[]
@@ -4444,20 +4519,27 @@ function renderProjectScriptsView(data,p,feed){
   const chats=data.chats||[{id:'main',name:'Hauptchat'}]
   const chatNameById=new Map(chats.map(c=>[c.id,c.name||(c.id==='main'?'Hauptchat':c.id)]))
   const activeChatId=data.chatId||(typeof chatId==='function'?chatId():'main')
-  const activeChatName=chatNameById.get(activeChatId)||(activeChatId==='main'?'Hauptchat':activeChatId)
-  const chatOverrides=data.chatOverrides||{}
+  if(!chatNameById.has(activeChatId))chatNameById.set(activeChatId,activeChatId==='main'?'Hauptchat':activeChatId)
   const cronJobs=data.cronJobs||[]
   const runs=data.runs||[]
 
   const banner=el('div','','secrets-banner')
   const info=el('p','')
-  info.append('Skripte werden deklarativ über Nix (',el('code','services.ai-controller.scripts'),') definiert. Aktivierte Skripte können vom Agenten, per Cron-Job oder hier manuell ausgeführt werden; ob eine Rückfrage nötig ist, lässt sich pro Chat („',activeChatName,'“) oder projektweit festlegen. Gebundene Secrets landen isoliert nur im Skriptlauf (',el('code','$AI_SECRETS_DIR/<name>'),' / ',el('code','$AI_SECRET_*'),'); über ',el('code','ai-chat'),' kann ein Controller-Skript bei Bedarf einen KI-Chat anstoßen.')
+  info.append('Ohne passende Freigabe fragt der Agent nach. Bei einem ',el('strong','Präfix'),' darf er weitere Argumente anhängen. Bei ',el('strong','Exakt'),' müssen alle Argumente übereinstimmen.')
   const pill=el('span',data.vmRunning?'VM aktiv · Controller & Worker-VM verfügbar':'VM aus · Controller-Skripte verfügbar','source-badge'+(data.vmRunning?' live':''))
   banner.append(info,pill)
   wrap.append(banner)
 
+  const grants=enabledList.length?renderScriptGrants(data,p,activeChatId,chatNameById):null
+  if(grants)wrap.append(grants.current,grants.project)
+
   const enabledSec=el('section','','secrets-section')
   enabledSec.append(el('h3','Für dieses Projekt aktiviert ('+enabledList.length+')'))
+  const details=el('details','','script-help')
+  const note=el('p','')
+  note.append('Die Nix-Option ',el('code','services.ai-controller.scripts'),' definiert die Skripte. Aktivierte Skripte können vom Agenten, per Cron-Job oder hier manuell ausgeführt werden. Gebundene Secrets sind nur im Skriptlauf verfügbar (',el('code','$AI_SECRETS_DIR/<name>'),' / ',el('code','$AI_SECRET_*'),'). Controller-Skripte können über ',el('code','ai-chat'),' einen KI-Chat anstoßen.')
+  details.append(el('summary','Skripte und gebundene Secrets'),note)
+  enabledSec.append(details)
   if(!enabledList.length){
     enabledSec.append(el('p','Noch keine Skripte für dieses Projekt aktiviert.','muted-note'))
   }else{
@@ -4470,10 +4552,6 @@ function renderProjectScriptsView(data,p,feed){
       title.append(el('strong',entry.name))
       if(item){
         title.append(el('span',item.target==='worker'?'Worker-VM':'Controller','secret-pill target'))
-        if(hasChatOverride){
-          title.append(el('span',entry.chatAutoApprove?'Ohne Rückfrage (nur dieser Chat)':'Mit Rückfrage (nur dieser Chat)','secret-pill chat-scope'))
-        }
-        title.append(el('span',entry.autoApprove?'Ohne Rückfrage (Projekt)':entry.exactArgs?.length?'Einzelfreigaben (Projekt)':entry.prefixes?.length?'Präfixe (Projekt)':'Mit Rückfrage (Projekt)','secret-pill'+(entry.autoApprove?' auto':' granted')))
         title.append(el('span','Nix','secret-pill'))
       }
       col.append(title)
@@ -4488,13 +4566,6 @@ function renderProjectScriptsView(data,p,feed){
         }else{
           meta.append(el('span','Keine gebundenen Secrets'))
         }
-        const otherOverrides=[]
-        for(const [ocid,omap] of Object.entries(chatOverrides)){
-          if(ocid===activeChatId||!omap||typeof omap[entry.name]!=='boolean')continue
-          const oname=chatNameById.get(ocid)||(ocid==='main'?'Hauptchat':ocid)
-          otherOverrides.push(oname+' ('+(omap[entry.name]?'ohne Rückfrage':'mit Rückfrage')+')')
-        }
-        if(otherOverrides.length)meta.append(el('span','Chat-Ausnahmen: '+otherOverrides.join(', ')))
       }else{
         meta.append(el('span','In der Nix-Konfiguration nicht mehr vorhanden'))
       }
@@ -4510,31 +4581,6 @@ function renderProjectScriptsView(data,p,feed){
         runToggle.onclick=()=>{runPanel.hidden=!runPanel.hidden}
         acts.append(runToggle)
 
-        const grants=[[null,'Projekt',entry.prefixes],[null,'Projekt',entry.exactArgs,true]]
-        for(const chat of chats){
-          const rules=data.prefixesByChat?.[chat.id]?.[entry.name]
-          const label='Chat „'+chatNameById.get(chat.id)+'“'
-          grants.push([chat.id,label,rules],[chat.id,label,data.exactArgsByChat?.[chat.id]?.[entry.name],true])
-        }
-        for(const [cid,label,rules,exact] of grants){
-          for(const prefix of rules||[]){
-            const grant=el('div','','secret-meta')
-            grant.append(el('code',label+' · '+(exact?(prefix.length?'Nur exakt '+JSON.stringify(prefix):'Nur ohne Argumente'):'Ohne Rückfrage für '+JSON.stringify(prefix)+' + weitere Argumente')))
-            const revoke=el('button',exact?'Einzelfreigabe entfernen':'Präfix entfernen','prefix-revoke')
-            revoke.type='button'
-            revoke.onclick=async()=>{
-              revoke.disabled=true
-              try{
-                await request('/'+p.id+'/scripts',{action:exact?'remove_exact':'remove_prefix',name:entry.name,prefix,
-                  ...(cid?{chatId:cid}:{})})
-                lastView=''
-                refresh()
-              }catch{revoke.disabled=false}
-            }
-            grant.append(revoke)
-            col.append(grant)
-          }
-        }
         const chatAutoLabel=hasChatOverride
           ?(entry.chatAutoApprove?'Chat-Freigabe entfernen':'Projekt-Standard nutzen')
           :(entry.autoApprove?'In diesem Chat nachfragen':'Für Chat ohne Rückfrage')
@@ -4556,7 +4602,7 @@ function renderProjectScriptsView(data,p,feed){
         }
         acts.append(chatAutoBtn)
 
-        const autoBtn=el('button',entry.autoApprove?'Projekt: Mit Rückfrage':'Projekt: Ohne Rückfrage')
+        const autoBtn=el('button',entry.autoApprove?'Projektweit nachfragen':'Projektweit ohne Rückfrage')
         autoBtn.type='button'
         autoBtn.onclick=async()=>{
           autoBtn.disabled=true
@@ -4705,6 +4751,7 @@ function renderProjectScriptsView(data,p,feed){
   footerBtns.append(manageBtn,cronBtn)
   availSec.append(footerBtns)
   wrap.append(availSec)
+  if(grants?.others)wrap.append(grants.others)
 
   feed.replaceChildren(wrap)
 }

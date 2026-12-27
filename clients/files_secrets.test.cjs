@@ -476,7 +476,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
   assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1).body.content)),
     {autoApprove:true,scope:'project',exact:true})
 
-  // 2) Scripts tab renders per-chat badges, other-chat overrides, and triggers chat_approval
+  // 2) Group rules by scope, keeping mixed rules together and chat exceptions explicit.
   sent.length=0
   const feed=makeEl('div')
   ctx.renderProjectScriptsView({
@@ -484,10 +484,12 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
     vmRunning:false,
     chats:[{id:'main',name:'Hauptchat'},{id:'c1',name:'Release'},{id:'c2',name:'Analyse'}],
     enabled:[
-      {name:'deploy-site',autoApprove:false,chatAutoApprove:null,effectiveAutoApprove:false},
+      {name:'deploy-site',autoApprove:false,chatAutoApprove:null,effectiveAutoApprove:false,
+        prefixes:[['list','--open']],exactArgs:[['status']]},
       {name:'check-logs',autoApprove:true,chatAutoApprove:false,effectiveAutoApprove:false},
     ],
-    prefixesByChat:{main:{'deploy-site':[['preview']]}},
+    prefixesByChat:{main:{'deploy-site':[['preview']]},c1:{'deploy-site':[['run','release candidate']]}},
+    exactArgsByChat:{c1:{'deploy-site':[[]]},main:{'deploy-site':[['test','--quiet']]}},
     chatOverrides:{c2:{'deploy-site':true},c1:{'check-logs':false}},
     available:[
       {name:'deploy-site',description:'Deploy',target:'controller',timeout:60,secrets:[],sandbox:true,network:true},
@@ -497,12 +499,33 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
     runs:[],
   },{id:'p1',name:'Werkstatt'},feed)
 
-  const viewText=collectText(feed)
-  assert.match(viewText,/Mit Rückfrage \(Projekt\)/)
-  assert.match(viewText,/Mit Rückfrage \(nur dieser Chat\)/)
-  assert.match(viewText,/Hauptchat.*preview/)
-  assert.match(viewText,/Chat-Ausnahmen: Analyse \(ohne Rückfrage\)/)
+  const sections=feed.children[0].children.filter(n=>n.tag==='section')
+  const [current,project,enabled]=sections
+  const others=sections.at(-1)
+  assert.equal(enabled.children[0].textContent,'Für dieses Projekt aktiviert (2)')
+  assert.equal(current.children[0].textContent,'Nur für diesen Chat „Release“ (2)')
+  assert.match(collectText(current.children[1]),/deploy-site Nur dieser Chat Präfix "run" "release candidate" Entziehen Ohne Argumente/)
+  assert.match(collectText(current.children[2]),/check-logs Nur dieser Chat Mit Rückfrage/)
+  assert.equal(project.children[0].textContent,'Projektweite Freigaben (2)')
+  assert.match(collectText(project.children[1]),/deploy-site Projektstandard Präfix "list" "--open" Entziehen Exakt "status"/)
+  assert.match(collectText(project.children[2]),/check-logs Projektstandard Alle Aufrufe ohne Rückfrage Gilt nicht in „Release“/)
+  assert.equal(others.children[0].textContent,'Regeln in anderen Chats (2)')
+  assert.match(collectText(others.children[1]),/deploy-site Chat „Hauptchat“ Präfix "preview" Entziehen Exakt "test" "--quiet"/)
+  assert.match(collectText(others.children[2]),/deploy-site Chat „Analyse“ Alle Aufrufe ohne Rückfrage/)
+  assert.doesNotMatch(collectText(enabled),/preview|Analyse|release candidate/)
 
+  for(const section of [current,project,others]){
+    for(const button of findButtons(section))await button.onclick()
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[
+    {path:'/p1/scripts',body:{action:'remove_prefix',name:'deploy-site',prefix:['run','release candidate'],chatId:'c1'}},
+    {path:'/p1/scripts',body:{action:'remove_exact',name:'deploy-site',prefix:[],chatId:'c1'}},
+    {path:'/p1/scripts',body:{action:'remove_prefix',name:'deploy-site',prefix:['list','--open']}},
+    {path:'/p1/scripts',body:{action:'remove_exact',name:'deploy-site',prefix:['status']}},
+    {path:'/p1/scripts',body:{action:'remove_prefix',name:'deploy-site',prefix:['preview'],chatId:'main'}},
+    {path:'/p1/scripts',body:{action:'remove_exact',name:'deploy-site',prefix:['test','--quiet'],chatId:'main'}},
+  ])
+  sent.length=0
   const vBtns=findButtons(feed)
   const allowChatBtn=vBtns.find(b=>b.textContent==='Für Chat ohne Rückfrage')
   const resetChatBtn=vBtns.find(b=>b.textContent==='Projekt-Standard nutzen')
