@@ -247,7 +247,7 @@ test('rich notifications include unread previews, question choices, permission a
           step:'working',
           question:{
             id:'s-1',chatId:'sec',
-            secretRequest:{name:'gh-token',reason:'Für Release-Upload',exists:true}
+            secretRequest:{supportsDuration:true,name:'gh-token',reason:'Für Release-Upload',exists:true}
           }
         }
       },
@@ -257,7 +257,7 @@ test('rich notifications include unread previews, question choices, permission a
           step:'working',
           question:{
             id:'sc-1',chatId:'scr',
-            scriptRequest:{name:'deploy-prod',reason:'Version 2.0 ausrollen',target:'controller'}
+            scriptRequest:{supportsDuration:true,supportsExact:true,name:'deploy-prod',reason:'Version 2.0 ausrollen',target:'controller'}
           }
         }
       }
@@ -293,7 +293,7 @@ test('rich notifications include unread previews, question choices, permission a
   const sec=map.get('p1/sec')
   assert.equal(sec.reason,'Secret „gh-token“ angefragt: Für Release-Upload')
   assert.deepEqual(plain(sec.actions).map(a=>[a.label,a.action,a.content]),[
-    ['Für Chat freigeben','accept',{mode:'grant_existing',name:'gh-token',scope:'chat'}],
+    ['Chat · 1 Std.','accept',{mode:'grant_existing',name:'gh-token',scope:'chat',durationMinutes:60}],
     ['Ablehnen','cancel',{}]
   ])
 
@@ -301,7 +301,7 @@ test('rich notifications include unread previews, question choices, permission a
   assert.equal(scr.reason,'Skript „deploy-prod“ ausführen: Version 2.0 ausrollen')
   assert.deepEqual(plain(scr.actions).map(a=>[a.label,a.action,a.content]),[
     ['Ausführen','accept',{autoApprove:false,scope:'once'}],
-    ['Für Chat','accept',{autoApprove:true,scope:'chat'}],
+    ['Chat · exakt · 1 Std.','accept',{autoApprove:true,scope:'chat',exact:true,durationMinutes:60}],
     ['Ablehnen','cancel',{}]
   ])
 

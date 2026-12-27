@@ -34,6 +34,11 @@ function tick(){
   $('elapsed').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
 }
 setInterval(tick,1000)
+setInterval(()=>{
+  if(!document.hidden&&(secretsTab||scriptsTab||$('connection').open)){
+    for(const node of document.querySelectorAll('.grant-expiry'))updateGrantTime(node)
+  }
+},15000)
 setInterval(()=>{if(!document.hidden&&document.body.classList.contains("overview"))renderBudget()},30000)
 function progressLabel(progress){
   if(progress?.question)return progress.question.permission?'Freigabe offen':'Rückfrage offen'
@@ -336,7 +341,7 @@ function extractStatus(message){
   return null
 }
 function updateErrorTab(){
-  const tab=$('errorsTab')
+  const tab=$('errorsTabLabel')
   if(tab)tab.textContent=errorLogs.length?'Fehler ('+errorLogs.length+')':'Fehler'
 }
 function recordError({operation='Fehler',error:err,message,method='',url='',ms=null,context='',detail='',time=Date.now()}={}){
@@ -486,7 +491,7 @@ async function request(path='',body=null,download='',credentials=config,extra=nu
 }
 if(window.Android){
   $('updates').hidden=false
-  $('versionsTab').textContent='Versionen & Updates'
+  $('versionsTabLabel').textContent='Versionen & Updates'
   let available
   async function checkUpdate(){
     $('checkUpdate').disabled=true
@@ -2897,6 +2902,11 @@ function selectTab(tab){
 // the toolbar. Handle Escape before native dialog dismissal so repeated
 // back actions cannot skip an intermediate page.
 window.chatOverviewBack=()=>{
+  if($('connection').open){
+    if(!config||document.querySelector('dialog[open]:not(#connection):not(#sections)'))return false
+    backInSettings()
+    return true
+  }
   if($('sections').open&&$('chatDialog').open){
     $('chatDialog').close()
     return true
@@ -2910,9 +2920,9 @@ window.chatOverviewBack=()=>{
 document.addEventListener('keydown',event=>{
   if(event.defaultPrevented||event.isComposing)return
   if(event.key!=='Escape'&&!(event.altKey&&event.key==='ArrowLeft'))return
-  if(document.querySelector('dialog[open]:not(#sections)'))return
+  if(document.querySelector('dialog[open]:not(#sections):not(#connection)'))return
   if(event.repeat){
-    if($('sections').open)event.preventDefault()
+    if($('sections').open||$('connection').open)event.preventDefault()
     return
   }
   if(window.chatOverviewBack())event.preventDefault()
@@ -3723,17 +3733,52 @@ function paintFilesView(p,feed){
   if(focused){search.focus();if(pos!=null)search.setSelectionRange(pos,pos)}
 }
 
-function secretDuration(parent){
-  const label=el('label','Freigabedauer ')
+function grantDuration(parent,caption='Freigabedauer '){
+  const label=el('label',caption,'grant-duration')
   const select=el('select','')
-  for(const [minutes,text] of [[0,'Unbefristet'],[15,'15 Minuten'],[60,'1 Stunde'],[240,'4 Stunden'],[1440,'24 Stunden']]){
+  for(const [minutes,text] of [[15,'15 Minuten'],[60,'1 Stunde'],[240,'4 Stunden'],[1440,'24 Stunden'],[0,'Unbefristet']]){
     const option=el('option',text)
     option.value=String(minutes)
     select.append(option)
   }
+  select.value='60'
   label.append(select)
   parent.append(label)
-  return ()=>select.value && select.value!=='0'?{durationMinutes:Number(select.value)}:{}
+  return ()=>({durationMinutes:Number(select.value)})
+}
+
+function updateGrantTime(node){
+  const until=node.grantExpiresAt
+  const minutes=Math.ceil((until*1000-Date.now())/60000)
+  const left=minutes<60?minutes+' Min.':Math.floor(minutes/60)+' Std.'+(minutes%60?' '+minutes%60+' Min.':'')
+  const date=new Date(until*1000).toLocaleString('de-DE',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})
+  node.textContent=minutes>0?'Noch '+left+' · bis '+date:'Abgelaufen'
+}
+
+function grantEditor(parent,until,path,target,reload){
+  const status=el('span','Unbefristet','secret-pill')
+  if(until){
+    status.className+=' grant-expiry'
+    status.grantExpiresAt=until
+    updateGrantTime(status)
+  }
+  const editor=el('details','','grant-editor')
+  const controls=el('div','','secret-actions')
+  const duration=grantDuration(controls,'Neue Dauer ab jetzt ')
+  const save=el('button','Übernehmen')
+  save.type='button'
+  save.onclick=async()=>{
+    save.disabled=true
+    try{
+      await request(path,{action:'set_duration',...target,...duration()})
+      if(reload)await reload()
+      lastView=''
+      refresh()
+    }catch(e){save.disabled=false;alert(e.message)}
+  }
+  controls.append(save)
+  editor.append(el('summary','Dauer ändern'),controls)
+  parent.append(status,editor)
 }
 
 function renderProjectSecretsView(data,p,feed){
@@ -3761,10 +3806,13 @@ function renderProjectSecretsView(data,p,feed){
   )
   const pill=el('span',data.vmRunning?'VM aktiv · Sofort synchronisiert':'VM aus · Übertragung beim Start','source-badge'+(data.vmRunning?' live':''))
   banner.append(info,pill)
-  const duration=secretDuration(banner)
-  function showExpiry(title,scope,name){
-    const until=data.secretExpiries?.[scope]?.[name]
-    if(until)title.append(el('span','Bis '+new Date(until*1000).toLocaleString('de-DE'),'secret-pill'))
+  info.append(' Nach Ablauf endet nur die Freigabe. Das Secret bleibt auf dem Server gespeichert.')
+  function editDuration(col,name,chatId){
+    const scope=chatId?'chat:'+chatId:'project'
+    const controls=el('div','','secret-actions')
+    grantEditor(controls,data.secretExpiries?.[scope]?.[name],'/'+p.id+'/secrets',
+      chatId?{name,scope:'chat',chatId}:{name,scope:'project'})
+    col.append(controls)
   }
   wrap.append(banner)
 
@@ -3779,7 +3827,6 @@ function renderProjectSecretsView(data,p,feed){
       const col=el('div','','secret-info')
       const title=el('div','','secret-title')
       title.append(el('strong',name),el('span','Nur dieser Chat','secret-pill chat-scope'))
-      showExpiry(title,'chat:'+activeChatId,name)
       if(item?.readonly)title.append(el('span','Server','secret-pill'))
       col.append(title)
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
@@ -3791,6 +3838,7 @@ function renderProjectSecretsView(data,p,feed){
         if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
       }else meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
       col.append(meta)
+      editDuration(col,name,activeChatId)
       const acts=el('div','','secret-actions')
       if(navigator.clipboard?.writeText){
         const cp=el('button','Pfad kopieren')
@@ -3801,7 +3849,13 @@ function renderProjectSecretsView(data,p,feed){
         }
         acts.append(cp)
       }
-      const promote=el('button','Projektweit')
+      const promotion=el('details','','grant-editor')
+      promotion.append(el('summary','Projektweit freigeben'))
+      const promotionControls=el('div','','secret-actions')
+      const duration=grantDuration(promotionControls)
+      const promote=el('button','Für alle Chats freigeben')
+      promotionControls.append(promote)
+      promotion.append(el('small','Ersetzt die Chat-Freigaben dieses Secrets.'),promotionControls)
       promote.type='button'
       promote.onclick=async()=>{
         promote.disabled=true
@@ -3821,7 +3875,7 @@ function renderProjectSecretsView(data,p,feed){
           refresh()
         }catch{revoke.disabled=false}
       }
-      acts.append(promote,revoke)
+      acts.append(promotion,revoke)
       row.append(col,acts)
       chatSec.append(row)
     }
@@ -3839,7 +3893,6 @@ function renderProjectSecretsView(data,p,feed){
       const col=el('div','','secret-info')
       const title=el('div','','secret-title')
       title.append(el('strong',name),el('span','Ganzes Projekt','secret-pill granted'))
-      showExpiry(title,'project',name)
       if(item?.readonly)title.append(el('span','Server','secret-pill'))
       col.append(title)
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
@@ -3851,6 +3904,7 @@ function renderProjectSecretsView(data,p,feed){
         if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
       }else meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
       col.append(meta)
+      editDuration(col,name)
       const acts=el('div','','secret-actions')
       if(navigator.clipboard?.writeText){
         const cp=el('button','Pfad kopieren')
@@ -3895,9 +3949,9 @@ function renderProjectSecretsView(data,p,feed){
       const col=el('div','','secret-info')
       const title=el('div','','secret-title')
       title.append(el('strong',entry.name),el('span','Chat: '+entry.cname,'secret-pill chat-scope'))
-      showExpiry(title,'chat:'+entry.cid,entry.name)
       col.append(title)
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
+      editDuration(col,entry.name,entry.cid)
       const acts=el('div','','secret-actions')
       const revoke=el('button','Entziehen','danger-btn')
       revoke.type='button'
@@ -3936,6 +3990,8 @@ function renderProjectSecretsView(data,p,feed){
       const usedScripts=secretScriptNames(item)
       if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
       col.append(meta)
+      const grantControls=el('div','','secret-actions')
+      const duration=grantDuration(grantControls)
       const grantChat=el('button','Für diesen Chat','primary')
       grantChat.type='button'
       grantChat.onclick=async()=>{
@@ -3956,8 +4012,8 @@ function renderProjectSecretsView(data,p,feed){
           refresh()
         }catch{grantProj.disabled=false}
       }
-      row.append(col,el('div','','secret-actions'))
-      row.lastChild.append(grantChat,grantProj)
+      grantControls.append(grantChat,grantProj)
+      row.append(col,grantControls)
       availSec.append(row)
     }
   }
@@ -4060,7 +4116,9 @@ function renderProjectSecretsView(data,p,feed){
     submit.textContent='Speichern & für Projekt freigeben'
   }
 
-  form.append(errBox,scopeSwitch,nameLabel,descLabel,switcher,textWrap,fileWrap,actionsDiv)
+  form.append(errBox,scopeSwitch,nameLabel,descLabel,switcher,textWrap,fileWrap)
+  const duration=grantDuration(form)
+  form.append(actionsDiv)
   form.onsubmit=async e=>{
     e.preventDefault()
     errBox.hidden=true
@@ -4123,7 +4181,7 @@ function renderSecretQuestion(form,p,q,agent){
   const row3=el('p','')
   row3.append('Ziel auf der VM: ',targetCode,' (0600)')
   const scopeNote=el('small','')
-  const note=el('small','Der Wert wird nicht im Chatverlauf gespeichert. Der Agent erhält nur den Dateipfad.')
+  const note=el('small','Nach Ablauf endet nur die Freigabe. Das Secret bleibt auf dem Server gespeichert. Der Wert erscheint nicht im Chatverlauf.')
   card.append(row1,row2)
   if(req.exists&&req.description)card.append(el('p','Server-Beschreibung: '+req.description))
   card.append(row3,scopeNote,note)
@@ -4155,7 +4213,7 @@ function renderSecretQuestion(form,p,q,agent){
     targetCode.textContent=(scope==='chat'?chatBase:projBase)+'/'+chosen
     scopeNote.textContent=scope==='chat'
       ?'Wird nur während aktiver Aufträge dieses Chats auf der VM bereitgestellt und danach automatisch entfernt.'
-      :'Steht allen Chats dieses Projekts auf der VM dauerhaft zur Verfügung.'
+      :'Steht allen Chats dieses Projekts für die gewählte Dauer zur Verfügung.'
     if(mode==='grant_existing'){
       submit.textContent=scope==='chat'?'Für diesen Chat freigeben':'Für dieses Projekt freigeben'
     }else{
@@ -4250,7 +4308,7 @@ function renderSecretQuestion(form,p,q,agent){
   }
 
   syncScopeUI()
-  const duration=secretDuration(form)
+  const duration=grantDuration(form)
   const warning=el('div','','questionError')
   warning.setAttribute('role','alert')
   const decisionReason=appendDecisionField(form,!!q.permission)
@@ -4505,10 +4563,17 @@ function renderScriptGrants(data,p,activeChatId,chatNameById){
 
     function addRule(label,body){
       const args=body.prefix
+      const kind=!args?'all':body.action==='remove_exact'?'exact':'prefix'
+      const target={name:entry.name,kind,args:args||[],...(cid===null?{}:{chatId:cid})}
+      const timed=entry.timedGrants?.find(g=>g.chatId===cid&&g.kind===kind&&JSON.stringify(g.args)===JSON.stringify(target.args))
       const line=el('div','','script-grant-rule secret-actions')
       const value=el('div','','secret-meta')
       value.append(el('span',label,args?'':'secret-pill auto'))
       for(const arg of args||[])value.append(el('code',JSON.stringify(arg)))
+      if(data.supportsDuration){
+        grantEditor(value,timed?.expiresAt,'/'+p.id+'/scripts',target)
+        body={action:'revoke_grant',...target}
+      }
       const revoke=el('button','Entziehen','danger-btn')
       revoke.type='button'
       const description=args?label+' '+JSON.stringify(args):label
@@ -4545,6 +4610,7 @@ function renderScriptGrants(data,p,activeChatId,chatNameById){
       if(approvalFor(entry,cid)===false)exceptions.push('„'+name+'“')
     }
     if(exceptions.length)row.append(el('div','Gilt nicht in '+exceptions.join(', '),'secret-desc'))
+    if(entry.autoApproveOnRestart)row.append(el('div','Nix erlaubt beim nächsten Controller-Start wieder alle Aufrufe.','secret-desc'))
     project.push(row)
   }
   for(const cid of chatNameById.keys()){
@@ -4587,7 +4653,7 @@ function renderProjectScriptsView(data,p,feed){
 
   const banner=el('div','','secrets-banner')
   const info=el('p','')
-  info.append('Ohne passende Freigabe fragt der Agent nach. Bei einem ',el('strong','Präfix'),' darf er weitere Argumente anhängen. Bei ',el('strong','Exakt'),' müssen alle Argumente übereinstimmen.')
+  info.append('Nach Ablauf fragt der Agent wieder nach, sofern keine andere Regel greift. Der Ablauf stoppt keine laufenden Skripte. Bei einem ',el('strong','Präfix'),' darf er weitere Argumente anhängen. Bei ',el('strong','Exakt'),' müssen alle Argumente übereinstimmen.')
   const pill=el('span',data.vmRunning?'VM aktiv · Controller & Worker-VM verfügbar':'VM aus · Controller-Skripte verfügbar','source-badge'+(data.vmRunning?' live':''))
   banner.append(info,pill)
   wrap.append(banner)
@@ -4621,6 +4687,7 @@ function renderProjectScriptsView(data,p,feed){
       const meta=el('div','','secret-meta')
       if(item){
         meta.append(el('span','Timeout: '+item.timeout+' s'))
+        if(entry.autoApproveOnRestart)meta.append(el('span','Nix erlaubt beim Controller-Start alle Aufrufe.'))
         for(const pText of formatScriptPolicyParts(item))meta.append(el('span',pText))
         if(item.secrets?.length){
           meta.append(el('span','Secrets: '))
@@ -4647,34 +4714,43 @@ function renderProjectScriptsView(data,p,feed){
           ?(entry.chatAutoApprove?'Chat-Freigabe entfernen':'Projekt-Standard nutzen')
           :(entry.autoApprove?'In diesem Chat nachfragen':'Für Chat ohne Rückfrage')
         const nextChatAuto=hasChatOverride?null:!entry.autoApprove
+        const approvalControls=el('div','','secret-actions grant-controls')
+        const revokeAll={action:'revoke_grant',kind:'all',name:entry.name}
+        const chatTarget=nextChatAuto===true?approvalControls:acts
+        const projectTarget=entry.autoApprove?acts:approvalControls
+        const duration=data.supportsDuration&&(nextChatAuto===true||!entry.autoApprove)
+          ?grantDuration(approvalControls,'Alle Aufrufe freigeben für '):()=>({})
         const chatAutoBtn=el('button',chatAutoLabel)
         chatAutoBtn.type='button'
         chatAutoBtn.onclick=async()=>{
           chatAutoBtn.disabled=true
           try{
-            await request('/'+p.id+'/scripts',{
-              action:'chat_approval',
-              chatId:activeChatId,
-              name:entry.name,
-              autoApprove:nextChatAuto
-            })
+            const body=entry.chatAutoApprove===true&&data.supportsDuration
+              ?{...revokeAll,chatId:activeChatId}
+              :{action:'chat_approval',chatId:activeChatId,name:entry.name,autoApprove:nextChatAuto,
+                ...(nextChatAuto===true?duration():{})}
+            await request('/'+p.id+'/scripts',body)
             lastView=''
             refresh()
           }catch{chatAutoBtn.disabled=false}
         }
-        acts.append(chatAutoBtn)
+        chatTarget.append(chatAutoBtn)
 
         const autoBtn=el('button',entry.autoApprove?'Projektweit nachfragen':'Projektweit ohne Rückfrage')
         autoBtn.type='button'
         autoBtn.onclick=async()=>{
           autoBtn.disabled=true
           try{
-            await request('/'+p.id+'/scripts',{action:'enable',name:entry.name,autoApprove:!entry.autoApprove})
+            const body=entry.autoApprove&&data.supportsDuration
+              ?revokeAll
+              :{action:'enable',name:entry.name,autoApprove:!entry.autoApprove,...(entry.autoApprove?{}:duration())}
+            await request('/'+p.id+'/scripts',body)
             lastView=''
             refresh()
           }catch{autoBtn.disabled=false}
         }
-        acts.append(autoBtn)
+        projectTarget.append(autoBtn)
+        if(!entry.autoApprove||nextChatAuto===true)col.append(approvalControls)
       }
 
       const disable=el('button','Deaktivieren','danger-btn')
@@ -4998,6 +5074,8 @@ function renderScriptQuestion(form,p,q,agent){
   exactBtn.onclick=()=>{exact=true;syncScope()}
   if(req.supportsExact)choices.append(exactBtn)
   picker.append(el('div','Welche Aufrufe dürfen künftig ohne Rückfrage laufen?'),choices,hint)
+  const duration=req.supportsDuration?grantDuration(picker):()=>({})
+  if(!req.supportsDuration)picker.append(el('small','Dieser Controller unterstützt nur unbefristete Skriptfreigaben.'))
   form.append(picker)
 
   const cancel=el('button','Ablehnen')
@@ -5042,7 +5120,10 @@ function renderScriptQuestion(form,p,q,agent){
         chatId:q.chatId,
         action,
         ...decisionReason(),
-        content:action==='accept'?{autoApprove:scope!=='once',scope,...(scope==='once'?{}:exact?{exact:true}:args.length?{prefixLength}:{})}:{}
+        content:action==='accept'?{
+          autoApprove:scope!=='once',scope,
+          ...(scope==='once'?{}:{...duration(),...(exact?{exact:true}:args.length?{prefixLength}:{})})
+        }:{}
       })
       refresh()
     }catch(e){
@@ -5076,12 +5157,62 @@ function formatServerSecretMeta(item){
   const usedProjects=(item.projects||[]).map(pr=>pr.name).filter(Boolean)
   const usedChats=(item.chats||[]).map(ch=>ch.projectName&&ch.chatName?ch.projectName+' / '+ch.chatName:(ch.chatName||ch.chatId)).filter(Boolean)
   const usedScripts=secretScriptNames(item)
-  if(usedProjects.length)parts.push('Projekte: '+usedProjects.join(', '))
-  if(usedChats.length)parts.push('Chats: '+usedChats.join(', '))
+  if(!Array.isArray(item.grants)){
+    if(usedProjects.length)parts.push('Projekte: '+usedProjects.join(', '))
+    if(usedChats.length)parts.push('Chats: '+usedChats.join(', '))
+  }
   if(usedScripts.length)parts.push('Skripte: '+usedScripts.join(', '))
-  if(!usedProjects.length&&!usedChats.length&&!usedScripts.length)parts.push('Noch keinem Projekt, Chat oder Skript zugeordnet')
+  if(!item.grants&&!usedProjects.length&&!usedChats.length&&!usedScripts.length)parts.push('Noch keinem Projekt, Chat oder Skript zugeordnet')
   return parts.join(' · ')
 }
+function appendServerGrants(row,item,type){
+  if(!Array.isArray(item.grants))return
+  const script=type==='scripts'
+  if(!item.grants.length){
+    row.append(el('div',script?'Keine Freigaben ohne Rückfrage.':'Keine Chat- oder Projektfreigaben.','server-grant-empty'))
+    return
+  }
+  const reload=script?loadServerScripts:loadServerSecrets
+  for(const grant of item.grants){
+    const {projectId,projectName,chatId,chatName,kind,args}=grant
+    const path='/'+projectId+'/'+type
+    const target={name:item.name,...(chatId?{chatId}:{}),
+      ...(script?{kind,args}:{scope:chatId?'chat':'project'})}
+    const line=el('div','','server-grant')
+    const scope=chatId?'Chat „'+chatName+'“':'Ganzes Projekt'
+    const title=el('div','','secret-title')
+    title.append(el('b',projectName),el('span',scope,'secret-pill '+(chatId?'chat-scope':'granted')))
+    line.append(title)
+    if(script){
+      const rule=el('div','','secret-meta')
+      const label=kind==='all'?'Alle Aufrufe':kind==='prefix'?'Präfix':args.length?'Exakt':'Ohne Argumente'
+      rule.append(el('span',label))
+      for(const arg of args)rule.append(el('code',JSON.stringify(arg)))
+      line.append(rule)
+      if(grant.exceptChats?.length)line.append(el('div','Ausgenommen: '+grant.exceptChats.join(', '),'secret-desc'))
+      if(grant.autoApproveOnRestart)line.append(el('div','Nix erlaubt beim nächsten Controller-Start wieder alle Aufrufe.','secret-desc'))
+    }
+    const actions=el('div','','secret-actions')
+    grantEditor(actions,grant.expiresAt,path,target,reload)
+    const revoke=el('button','Entziehen','danger-btn')
+    revoke.type='button'
+    const ruleName=script?' · '+(kind==='all'?'Alle Aufrufe':(kind==='prefix'?'Präfix ':'Exakt ')+JSON.stringify(args)):''
+    revoke.setAttribute('aria-label','Freigabe für '+item.name+' in '+projectName+' ('+scope+ruleName+') entziehen')
+    revoke.onclick=async()=>{
+      revoke.disabled=true
+      try{
+        await request(path,{action:script?'revoke_grant':'revoke',...target})
+        await reload()
+        lastView=''
+        refresh()
+      }catch(e){revoke.disabled=false;alert(e.message)}
+    }
+    actions.append(revoke)
+    line.append(actions)
+    row.append(line)
+  }
+}
+
 function renderServerSecrets(){
   const list=$('serverSecretsList')
   if(!serverSecrets.length){
@@ -5141,6 +5272,7 @@ function renderServerSecrets(){
       acts.append(edit,del)
     }
     row.append(col,acts)
+    appendServerGrants(row,item,'secrets')
     return row
   }))
 }
@@ -5188,6 +5320,7 @@ function renderServerScripts(){
     const meta=el('div',secInfo+' · Timeout '+item.timeout+' s'+policyInfo+(used?' · Aktiv für: '+used:' · Noch keinem Projekt zugeordnet')+lastInfo,'secret-meta')
     col.append(meta)
     row.append(col)
+    appendServerGrants(row,item,'scripts')
     if(item.content)row.append(renderScriptCodePreview(item.content))
     return row
   }))
@@ -5242,14 +5375,16 @@ async function loadServerCron(){
 }
 const wideSettings=matchMedia('(min-width: 760px)')
 let settingsSection
+function backInSettings(){
+  if(!wideSettings.matches&&settingsSection)selectSettings(null)
+  else $('connection').close()
+}
 $('connection').oncancel=e=>{
-  if(!config)e.preventDefault()
-  else if(!wideSettings.matches&&settingsSection){
-    e.preventDefault()
-    selectSettings(null)
-  }
+  e.preventDefault()
+  if(config)backInSettings()
 }
 function selectSettings(section){
+  const previous=settingsSection
   if(wideSettings.matches&&!section)section='connect'
   settingsSection=section
   $('settingsTabs').hidden=!wideSettings.matches&&!!section
@@ -5259,9 +5394,11 @@ function selectSettings(section){
     const active=panel===section
     $(tab).setAttribute('aria-pressed',String(active))
     $(panel).hidden=!active
+    if(!section&&panel===previous)$(tab).focus()
   }
   $('join').hidden=section!=='connect'
-  $('connection').scrollTop=0
+  if(section!==previous)$('settingsDetail').scrollTop=0
+  if(section&&section!==previous&&!wideSettings.matches)$('settingsBack').focus()
   showDiagnostics()
   showErrors()
 }
@@ -5272,11 +5409,21 @@ function openSettings(section){
   $('settingsTitle').textContent='Einstellungen'
   $('connection').classList.add('settings-view')
   $('cancel').hidden=false
-  selectSettings(section)
+  settingsSection=null
+  $('settingsTabs').scrollTop=0
   $('connection').showModal()
+  selectSettings(section)
+  focusSettingsNavigation()
+}
+function focusSettingsNavigation(){
+  if(!wideSettings.matches&&settingsSection)$('settingsBack').focus()
+  else ($('settingsTabs').querySelector('[aria-pressed="true"]')||$('connectionTab')).focus()
 }
 wideSettings.addEventListener('change',()=>{
-  if(config&&$('connection').open)selectSettings(settingsSection)
+  if(!config||!$('connection').open)return
+  const inNavigation=$('settingsTabs').contains(document.activeElement)||document.activeElement===$('settingsBack')
+  selectSettings(settingsSection)
+  if(inNavigation)focusSettingsNavigation()
 })
 $('settings').onclick=()=>openSettings(null)
 $('settingsBack').onclick=()=>selectSettings(null)

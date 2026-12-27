@@ -575,12 +575,13 @@ final class Push {
                 : "Secret-Freigabe erforderlich";
             if (!qid.isEmpty()) {
                 try {
-                    if (secretReq.optBoolean("exists", false) && !name.isEmpty()) {
+                    if (secretReq.optBoolean("exists") && !name.isEmpty() && secretReq.optBoolean("supportsDuration")) {
                         JSONObject content = new JSONObject();
                         content.put("mode", "grant_existing");
                         content.put("name", name);
                         content.put("scope", "chat");
-                        actionsOut.add(new NotifyAction("Für Chat freigeben", "answer",
+                        content.put("durationMinutes", 60);
+                        actionsOut.add(new NotifyAction("Chat · 1 Std.", "answer",
                             buildAnswerPayload(qid, cid, "accept", content)));
                     }
                     actionsOut.add(new NotifyAction("Ablehnen", "answer",
@@ -604,11 +605,15 @@ final class Push {
                     onceContent.put("scope", "once");
                     actionsOut.add(new NotifyAction("Ausführen", "answer",
                         buildAnswerPayload(qid, cid, "accept", onceContent)));
-                    JSONObject chatContent = new JSONObject();
-                    chatContent.put("autoApprove", true);
-                    chatContent.put("scope", "chat");
-                    actionsOut.add(new NotifyAction("Für Chat", "answer",
-                        buildAnswerPayload(qid, cid, "accept", chatContent)));
+                    if (scriptReq.optBoolean("supportsDuration") && scriptReq.optBoolean("supportsExact")) {
+                        JSONObject chatContent = new JSONObject();
+                        chatContent.put("autoApprove", true);
+                        chatContent.put("scope", "chat");
+                        chatContent.put("exact", true);
+                        chatContent.put("durationMinutes", 60);
+                        actionsOut.add(new NotifyAction("Chat · exakt · 1 Std.", "answer",
+                            buildAnswerPayload(qid, cid, "accept", chatContent)));
+                    }
                     actionsOut.add(new NotifyAction("Ablehnen", "answer",
                         buildAnswerPayload(qid, cid, "cancel", new JSONObject())));
                 } catch (Exception ignored) {}

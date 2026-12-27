@@ -33,16 +33,35 @@ test('Android checks on startup, offers only newer builds and retries after fail
 
 test('settings navigate to details on mobile and retain list on desktop',()=>{
   const fields={}
-  const $=id=>fields[id]??={classList:{add(){}},showModal(){this.open=true},setAttribute(){}}
+  const document={querySelector:()=>null,addEventListener(){}}
+  const $=id=>fields[id]??={
+    id,classList:{add(value){this.value=value}},showModal(){this.open=true},close(){this.open=false},
+    setAttribute(k,v){this[k]=v},focus(){document.activeElement=this},
+    contains:node=>node?.id.endsWith('Tab'),
+    querySelector:()=>Object.values(fields).find(f=>f['aria-pressed']==='true')
+  }
   const media={matches:false,addEventListener(_,fn){this.resize=fn}}
   let shownErrors=0
-  vm.runInNewContext(part('const wideSettings=', 'let saved'),{$,matchMedia:()=>media,config:{},showDiagnostics(){},showErrors(){shownErrors++}})
+  const ctx=vm.createContext({$,window:{},document,matchMedia:()=>media,config:{},showDiagnostics(){},showErrors(){shownErrors++}})
+  vm.runInContext(part('const wideSettings=', 'let saved'),ctx)
+  vm.runInContext(part('window.chatOverviewBack=',"$('title').onclick"),ctx)
   $('settings').onclick()
+  assert.equal($('connection').classList.value,'settings-view')
+  assert.equal(document.activeElement,$('connectionTab'))
   assert.equal($('settingsDetail').hidden,true)
   $('versionsTab').onclick()
   assert.equal($('settingsTabs').hidden,true)
   assert.equal($('versions').hidden,false)
+  assert.equal(document.activeElement,$('settingsBack'))
   $('settingsBack').onclick()
+  assert.equal(document.activeElement,$('versionsTab'))
+  $('versionsTab').onclick()
+  assert.equal(ctx.window.chatOverviewBack(),true)
+  assert.equal($('connection').open,true)
+  assert.equal($('settingsDetail').hidden,true)
+  assert.equal(ctx.window.chatOverviewBack(),true)
+  assert.equal($('connection').open,false)
+  $('settings').onclick()
   assert.equal($('settingsTabs').hidden,false)
   media.matches=true
   media.resize()
@@ -55,4 +74,23 @@ test('settings navigate to details on mobile and retain list on desktop',()=>{
   assert.equal($('settingsTabs').hidden,false)
   assert.equal($('accountSettings').hidden,false)
   assert.equal($('join').hidden,true)
+  $('connectionTab').onclick()
+  $('address').focus()
+  $('settingsDetail').scrollTop=95
+  media.matches=false
+  media.resize()
+  assert.equal(document.activeElement,$('address'))
+  assert.equal($('settingsDetail').scrollTop,95)
+  $('connection').oncancel({preventDefault(){}})
+  assert.equal($('settingsDetail').hidden,true)
+  $('errorsTab').onclick()
+  assert.equal($('settingsDetail').scrollTop,0)
+  $('cancel').onclick()
+  assert.equal($('connection').open,false)
+  media.matches=true
+  ctx.openSettings('scriptsSettings')
+  assert.equal(document.activeElement,$('scriptsSettingsTab'))
+  assert.equal($('settingsBack').hidden,true)
+  ctx.window.chatOverviewBack()
+  assert.equal($('connection').open,false)
 })

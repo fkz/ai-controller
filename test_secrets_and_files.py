@@ -168,6 +168,58 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.call("/secrets", {"action": "delete", "name": "signing.p12"})
             self.assertFalse(secrets_store.exists("signing.p12"))
 
+    def test_global_grants_are_addressable_across_projects(self):
+        first, second = [self.call("", {"name": name}, 201)["id"] for name in ("Website", "Staging")]
+        chat = self.call(f"/{first}/chats", {"name": "Release"}, 201)["id"]
+        secrets_store.set_secret("token", b"private-test-value")
+        api.grant_chat_secret(first, chat, "token", minutes=15)
+        api.grant_project_secret(second, "token")
+        listing = self.call("/secrets")
+        self.assertNotIn("private-test-value", json.dumps(listing))
+        grants = {g["projectId"]: g for g in listing[0]["grants"]}
+        self.assertEqual(grants[first]["chatName"], "Release")
+        self.assertEqual(grants[first]["chatId"], chat)
+        self.assertIsNone(grants[second]["expiresAt"])
+        self.assertNotIn("chatId", grants[second])
+        self.call(f"/{first}/secrets", dict(action="set_duration", name="token", scope="chat",
+                                            chatId=chat, durationMinutes=60))
+        changed = {g["projectId"]: g for g in self.call("/secrets")[0]["grants"]}
+        self.assertGreater(changed[first]["expiresAt"], grants[first]["expiresAt"])
+        self.assertEqual(changed[second], grants[second])
+        self.call(f"/{first}/secrets", dict(action="revoke", name="token", scope="chat", chatId=chat))
+        self.assertEqual(self.call("/secrets")[0]["grants"], [grants[second]])
+        self.assertTrue(secrets_store.exists("token"))
+
+        name = "deploy"
+        self.enterContext(patch.object(scripts_store, "exists", return_value=True))
+        self.enterContext(patch.object(scripts_store, "list_metadata", side_effect=lambda **kw: [dict(name=name)]))
+        api.enable_project_script(first, name)
+        api.enable_project_script(second, name, True)
+        api.set_chat_script_auto_approve(second, "main", name, False)
+        api.set_chat_script_auto_approve(first, "main", name, True, minutes=60)
+        api.update_script_prefix(first, chat, name, ["staging"], exact=True, minutes=15)
+        api.update_script_prefix(first, None, name, ["staging"])
+
+        def rules():
+            return {(g["projectId"], g.get("chatId"), g["kind"]): g for g in self.call("/scripts")[0]["grants"]}
+
+        before = rules()
+        self.assertEqual(len(before), 4)
+        self.assertEqual(before[second, None, "all"]["exceptChats"], ["Hauptchat"])
+        self.assertIsNone(before[first, None, "prefix"]["expiresAt"])
+        exact = before[first, chat, "exact"]
+        self.assertEqual(exact["args"], ["staging"])
+        with patch.object(api.time, "time", return_value=exact["expiresAt"]):
+            self.assertNotIn((first, chat, "exact"), rules())
+        self.call(f"/{first}/scripts", dict(action="revoke_grant", name=name, kind="exact",
+                                             args=exact["args"], chatId=chat))
+        before.pop((first, chat, "exact"))
+        self.assertEqual(rules(), before)
+        self.call(f"/{second}/scripts", dict(action="set_duration", name=name, kind="all",
+                                              args=[], durationMinutes=15))
+        self.assertIsNotNone(rules()[second, None, "all"]["expiresAt"])
+        self.assertFalse(api.script_auto_approve_info(api.projects()[second], "main", name)[0])
+
     def test_timed_secrets(self):
         pid = self.call("", {"name": "demo"}, 201)["id"]
         path = f"/{pid}/secrets"
@@ -179,6 +231,15 @@ class SecretsAndFilesTests(unittest.TestCase):
         view = self.call(path)
         self.assertEqual(view["chatGranted"], ["chat"])
         self.assertEqual(view["granted"], ["project"])
+        edit = dict(action="set_duration", name="chat", scope="chat", chatId="main")
+        self.call(path, dict(edit, durationMinutes=15))
+        updated = self.call(path)["secretExpiries"]
+        self.assertEqual(updated["project"], view["secretExpiries"]["project"])
+        self.assertLess(updated["chat:main"]["chat"], view["secretExpiries"]["chat:main"]["chat"])
+        with patch.object(api.time, "time", return_value=time.time()+901):
+            self.assertEqual(self.call(path)["chatGranted"], [])
+            self.assertEqual(self.call(path)["granted"], ["project"])
+            self.call(path, dict(edit, durationMinutes=0), 400)
         p = api.projects()[pid]
         api.save(p, "running")
         with patch.object(api.time, "time", return_value=time.time()+3601), \
@@ -2145,6 +2206,100 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
             view = self.call(f"/{pid}/scripts?chatId=main")
             self.assertEqual(view["prefixesByChat"][other][name], [["edit"]])
             self.assertEqual(view["enabled"][0]["prefixes"], [["list"], ["show"]])
+
+    def test_script_grant_persists_across_project_configuration(self):
+        self.addCleanup(api.configure_projects, None)
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        spec = {pid: dict(name="demo", repositories={}, scripts={"example": {"autoApprove": False}})}
+        api.configure_projects(spec)
+        path = f"/{pid}/scripts"
+        with patch.object(scripts_store, "exists", return_value=True):
+            self.call(path, dict(action="enable", name="example", autoApprove=True, durationMinutes=15))
+        grant = self.call(path)["enabled"][0]["timedGrants"][0]
+        api.configure_projects(spec)
+        self.assertEqual(self.call(path)["enabled"][0]["timedGrants"], [grant])
+        with patch.object(api.time, "time", return_value=grant["expiresAt"]):
+            self.assertFalse(self.call(path)["enabled"][0]["autoApprove"])
+        spec[pid]["scripts"]["example"]["autoApprove"] = True
+        api.configure_projects(spec)
+        entry = self.call(path)["enabled"][0]
+        self.assertTrue(entry["autoApproveOnRestart"])
+        self.assertNotIn("timedGrants", entry)
+
+    def test_timed_script_grants(self):
+        pid = self.call("", {"name": "timed"}, 201)["id"]
+        path = f"/{pid}/scripts"
+        other = self.call(f"/{pid}/chats", {"name": "Other"}, 201)["id"]
+        name = "example"
+        script = dict(name=name, description="Test", target="controller", secrets=[], timeout=30)
+        result = dict(target="controller", exitCode=0, timedOut=False, durationMs=1)
+        self.enterContext(patch.object(scripts_store, "exists", return_value=True))
+        self.enterContext(patch.object(scripts_store, "get_script", return_value=script))
+        self.enterContext(patch.object(scripts_store, "list_metadata", return_value=[script]))
+        self.enterContext(patch.object(api, "execute_project_script", return_value=result))
+
+        def answer(pid, cid, form, seconds):
+            self.assertTrue(form["scriptRequest"]["supportsDuration"])
+            reply = {}
+            with patch.dict(api.questions, {(pid, cid): (form, threading.Event(), reply)}):
+                body = dict(id=form["id"], chatId=cid, action="accept")
+                for bad in (dict(scope="once", durationMinutes=15), dict(scope="chat", durationMinutes=True)):
+                    with self.assertRaises(ValueError):
+                        api.answer_question(pid, dict(body, content=bad))
+                api.answer_question(pid, dict(body, content=options))
+            return reply
+
+        def run(cid, args, ask=False):
+            return api.mcp_run_script(pid, cid, ask, name, "Test", args)["status"]
+
+        self.enterContext(patch.object(api, "wait_for_answer", side_effect=answer))
+        api.enable_project_script(pid, name)
+        options = dict(scope="chat", durationMinutes=15, exact=True)
+        self.assertEqual(run("main", [], True), "completed")
+        self.assertEqual(run(other, []), "denied")
+        self.assertEqual(run("main", ["extra"]), "denied")
+        options = dict(scope="project", durationMinutes=60, prefixLength=1)
+        self.assertEqual(run("main", ["read", "a"], True), "completed")
+        self.assertEqual(run(other, ["read", "b"]), "completed")
+        self.assertEqual(run("main", ["reader"]), "denied")
+        view = self.call(path)
+        self.assertTrue(view["supportsDuration"])
+        self.assertEqual(view["exactArgsByChat"]["main"][name], [[]])
+        grants = view["enabled"][0]["timedGrants"]
+        self.assertEqual(len(grants), 2)
+        with patch.object(api.time, "time", return_value=grants[0]["expiresAt"]):
+            self.assertEqual(run("main", []), "denied")
+            self.assertEqual(run(other, ["read"]), "completed")
+            self.assertEqual(self.call(path)["exactArgsByChat"]["main"], {})
+        edit = dict(action="set_duration", kind="prefix", args=["read"], name=name)
+        self.call(path, dict(edit, durationMinutes=0))
+        self.call(path, dict(edit, durationMinutes=30), 400)
+        options = dict(scope="chat", durationMinutes=240)
+        self.assertEqual(run("main", ["write"], True), "completed")
+        self.assertEqual(run(other, ["write"]), "denied")
+        self.assertFalse(api.mcp_list_scripts(pid)["scripts"][0]["requiresApproval"])
+        self.call(path, dict(action="enable", name=name, autoApprove=True, durationMinutes=15))
+        self.assertEqual(run(other, ["write"]), "completed")
+        with patch.object(api.time, "time", return_value=time.time()+901):
+            self.assertEqual(run(other, ["write"]), "denied")
+            self.assertEqual(run("main", ["write"]), "completed")
+        with patch.object(api.time, "time", return_value=time.time()+14401):
+            self.assertEqual(run("main", ["write"]), "denied")
+            self.assertTrue(api.mcp_list_scripts(pid)["scripts"][0]["requiresApproval"])
+            self.assertEqual(run(other, ["read"]), "completed")
+            self.assertNotIn("timedGrants", self.call(path)["enabled"][0])
+        # Back at the original time, revoking one of two overlapping grants leaves the other active.
+        self.call(path, dict(action="revoke_grant", kind="all", name=name, chatId="main"))
+        self.assertEqual(run("main", ["write"]), "completed")
+        self.call(path, dict(action="revoke_grant", kind="all", name=name))
+        self.assertEqual(run("main", ["write"]), "denied")
+        self.assertEqual(run("main", []), "completed")
+        self.call(path, dict(edit, durationMinutes=15))
+        with patch.object(api.time, "time", return_value=time.time()+901):
+            self.assertEqual(run("main", ["read"]), "denied")
+            self.call(path, dict(edit, durationMinutes=0), 400)
+            api.expire_secrets()
+            self.assertNotIn("timedGrants", api.projects()[pid]["scripts"][name])
 
     def test_per_chat_script_auto_approve_overrides_mcp_and_lifecycle(self):
         p = self.call("", {"name": "chat-scripts-proj"}, 201)

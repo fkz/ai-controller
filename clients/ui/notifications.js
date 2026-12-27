@@ -40,14 +40,14 @@ function describeQuestionNotification(question) {
       ? 'Secret „' + name + '“ angefragt' + (why ? ': ' + _truncateText(why, 200) : '')
       : 'Secret-Freigabe erforderlich'
     if (qid) {
-      if (req.exists && name) {
+      if (req.exists && name && req.supportsDuration) {
         actions.push({
           id: 'grant',
-          label: 'Für Chat freigeben',
+          label: 'Chat · 1 Std.',
           type: 'answer',
           questionId: qid,
           action: 'accept',
-          content: { mode: 'grant_existing', name, scope: 'chat' }
+          content: { mode: 'grant_existing', name, scope: 'chat', durationMinutes: 60 }
         })
       }
       actions.push({
@@ -78,13 +78,13 @@ function describeQuestionNotification(question) {
         action: 'accept',
         content: { autoApprove: false, scope: 'once' }
       })
-      actions.push({
+      if (req.supportsDuration && req.supportsExact) actions.push({
         id: 'run_chat',
-        label: 'Für Chat',
+        label: 'Chat · exakt · 1 Std.',
         type: 'answer',
         questionId: qid,
         action: 'accept',
-        content: { autoApprove: true, scope: 'chat' }
+        content: { autoApprove: true, scope: 'chat', exact: true, durationMinutes: 60 }
       })
       actions.push({
         id: 'cancel',

@@ -201,7 +201,7 @@ test('formatRunSource and formatRunStatusBadge format cron and script run status
   assert.deepEqual({...ctx.formatRunStatusBadge({status:'error'})},{text:'Fehler',cls:'err'})
 })
 
-test('formatServerSecretMeta and secret views display associated projects and scripts',()=>{
+test('formatServerSecretMeta and secret views display associated projects and scripts',async()=>{
   const makeEl=(tag,text='',cls='')=>{
     const node={
       tag,
@@ -219,20 +219,20 @@ test('formatServerSecretMeta and secret views display associated projects and sc
   }
   const collectText=node=>!node?'':[node.textContent||'',...(node.children||[]).map(collectText)].filter(Boolean).join(' ')
   const listNode=makeEl('div')
-  const confirmed=[]
+  const confirmed=[],sent=[]
   const ctx=vm.createContext({
     el:makeEl,
     $:id=>id==='serverSecretsList'?listNode:makeEl('div'),
     confirm:msg=>{confirmed.push(msg);return false},
     navigator:{},
-    request:async()=>({}),
+    request:async(path,body)=>sent.push({path,body}),
     refresh(){},
     openSettings(){},
     loadServerSecrets(){},
     lastView:'',
   })
   vm.runInContext(part('function formatBytes','let fileBrowser='),ctx)
-  vm.runInContext(part('function secretDuration','function renderSecretQuestion'),ctx)
+  vm.runInContext(part('function grantDuration','function renderSecretQuestion'),ctx)
   vm.runInContext(part('let serverSecrets=','async function loadServerSecrets'),ctx)
 
   assert.equal(
@@ -280,6 +280,7 @@ test('formatServerSecretMeta and secret views display associated projects and sc
     vmRunning:false,
     granted:['deploy-token'],
     chatGranted:['chat-temp'],
+    secretExpiries:{'chat:c1':{'chat-temp':Date.now()/1000+899}},
     chatGrants:{c1:['chat-temp'],c2:['other-chat-sec']},
     chats:[{id:'main',name:'Hauptchat'},{id:'c1',name:'Release'},{id:'c2',name:'Analyse'}],
     available:[
@@ -299,6 +300,20 @@ test('formatServerSecretMeta and secret views display associated projects and sc
   assert.match(projText,/Ganzes Projekt/)
   assert.match(projText,/Skripte: deploy-prod/)
   assert.match(projText,/Skripte: nightly/)
+  const [banner,chat,project,others,available]=feed.children[0].children
+  assert.doesNotMatch(collectText(banner),/Freigabedauer/)
+  assert.match(collectText(chat),/Noch 15 Min./)
+  const controls=chat.children[1].children[0].lastChild.lastChild.lastChild
+  controls.children[0].lastChild.value='0'
+  await controls.lastChild.onclick()
+  const grant=available.children[2].lastChild
+  grant.children[0].lastChild.value='240'
+  assert.equal(available.children[1].lastChild.children[0].lastChild.value,'60')
+  await grant.children[1].onclick()
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[
+    {path:'/p1/secrets',body:{action:'set_duration',scope:'chat',chatId:'c1',name:'chat-temp',durationMinutes:0}},
+    {path:'/p1/secrets',body:{action:'grant',scope:'chat',chatId:'c1',name:'script-only',durationMinutes:240}},
+  ])
 })
 
 test('renderSecretQuestion defaults to chat scope and toggles between chat and project scope',async()=>{
@@ -332,7 +347,7 @@ test('renderSecretQuestion defaults to chat scope and toggles between chat and p
     request:async(path,body)=>{sent.push({path,body});return {}},
     refresh(){},
   })
-  vm.runInContext(part('function secretDuration','function scriptSecretEnvName'),ctx)
+  vm.runInContext(part('function grantDuration','function scriptSecretEnvName'),ctx)
 
   const form=makeEl('form')
   ctx.renderSecretQuestion(
@@ -372,7 +387,9 @@ test('renderSecretQuestion defaults to chat scope and toggles between chat and p
 
   const duration=form.children.find(c=>c.textContent==='Freigabedauer ').lastChild
   assert.match(collectText(duration),/1 Stunde/)
-  duration.value='60'
+  assert.equal(duration.value,'60')
+  assert.doesNotMatch(collectText(form),/dauerhaft/)
+  assert.match(collectText(form),/bleibt auf dem Server/)
   await form.onsubmit({preventDefault(){}})
   assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{
     path:'/p1/answer',
@@ -423,7 +440,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
     lastView:'',
   })
   vm.runInContext(part('function scriptSecretEnvName','function renderPermissionQuestion'),ctx)
-  vm.runInContext(part('function appendDecisionField','function renderSecretQuestion'),ctx)
+  vm.runInContext(part('function grantDuration','function renderSecretQuestion'),ctx)
   vm.runInContext(part('function renderScriptQuestion','let serverSecrets='),ctx)
 
   // 1) Interactive script question defaults to once and supports chat scope
@@ -434,7 +451,7 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
     {
       id:'sq1',
       chatId:'c1',
-      scriptRequest:{name:'deploy-site',description:'Deploy',reason:'Push build',target:'controller',secrets:[],supportsExact:true,args:['read','file']},
+      scriptRequest:{supportsDuration:true,name:'deploy-site',description:'Deploy',reason:'Push build',target:'controller',secrets:[],supportsExact:true,args:['read','file']},
     },
     'Antigravity'
   )
@@ -446,7 +463,13 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
   assert.equal(onceBtn.attrs['aria-pressed'],'true')
   assert.equal(submitBtn.textContent,'Ausführen')
 
+  const picker=form.children.find(c=>c.children.some(x=>x.className==='grant-duration'))
+  assert.ok(picker.hidden)
   chatBtn.onclick()
+  assert.equal(picker.hidden,false)
+  const duration=picker.lastChild.lastChild
+  assert.equal(duration.value,'60')
+  duration.value='15'
   assert.equal(chatBtn.attrs['aria-pressed'],'true')
   assert.equal(projBtn.attrs['aria-pressed'],'false')
   assert.equal(submitBtn.textContent,'Ausführen & für Chat erlauben')
@@ -463,9 +486,15 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
       id:'sq1',
       chatId:'c1',
       action:'accept',
-      content:{autoApprove:true,scope:'chat',prefixLength:1},
+      content:{autoApprove:true,scope:'chat',prefixLength:1,durationMinutes:15},
     },
   }])
+
+  const once=makeEl('form')
+  ctx.renderScriptQuestion(once,{id:'p1'},{id:'sq0',chatId:'c1',
+    scriptRequest:{name:'status',supportsExact:true,supportsDuration:true,args:[]}},'Codex')
+  await once.onsubmit({preventDefault(){}})
+  assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1).body.content)),{autoApprove:false,scope:'once'})
 
   const empty=makeEl('form')
   ctx.renderScriptQuestion(empty,{id:'p1'},{id:'sq2',chatId:'c1',
@@ -548,6 +577,26 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
     {path:'/p1/scripts',body:{action:'chat_approval',chatId:'c1',name:'deploy-site',autoApprove:true}},
     {path:'/p1/scripts',body:{action:'chat_approval',chatId:'c1',name:'check-logs',autoApprove:null}},
   ])
+
+  sent.length=0
+  ctx.renderProjectScriptsView({
+    supportsDuration:true,chatId:'c1',chats:[{id:'c1',name:'Release'}],
+    enabled:[{name:'status',autoApprove:false,timedGrants:[
+      {kind:'exact',args:[],chatId:'c1',expiresAt:Date.now()/1000+899}
+    ]}],
+    exactArgsByChat:{c1:{status:[[]]}},
+    available:[{name:'status',target:'controller',timeout:30,secrets:[]}]
+  },{id:'p1'},feed)
+  assert.match(collectText(feed),/Ohne Argumente Noch 15 Min./)
+  const action=label=>findButtons(feed).find(b=>b.textContent===label).onclick()
+  await action('Übernehmen')
+  await action('Entziehen')
+  await action('Projektweit ohne Rückfrage')
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[
+    {path:'/p1/scripts',body:{action:'set_duration',name:'status',kind:'exact',args:[],chatId:'c1',durationMinutes:60}},
+    {path:'/p1/scripts',body:{action:'revoke_grant',name:'status',kind:'exact',args:[],chatId:'c1'}},
+    {path:'/p1/scripts',body:{action:'enable',name:'status',autoApprove:true,durationMinutes:60}}
+  ])
 })
 
 test('formatScriptPolicyParts summarizes sandbox mode, opt-ins, and cgroup resource limits',()=>{
@@ -587,4 +636,42 @@ test('formatScriptPolicyParts summarizes sandbox mode, opt-ins, and cgroup resou
     Array.from(ctx.formatScriptPolicyParts({target:'worker',memoryMax:'1G',cpuQuota:'100%',tasksMax:64})),
     ['RAM ≤ 1G','CPU ≤ 100%','Tasks ≤ 64']
   )
+})
+
+test('server settings edit and revoke individual grants in the owning project and reload the list',async()=>{
+  const el=(tag,textContent='',className='')=>({
+    tag,textContent,className,children:[],
+    append(...nodes){this.children.push(...nodes)},
+    replaceChildren(...nodes){this.children=nodes},
+    setAttribute(){}
+  })
+  const find=(node,match)=>match(node)?node:node.children.map(n=>find(n,match)).find(Boolean)
+  const lists={serverSecretsList:el('div'),serverScriptsList:el('div')}
+  const sent=[]
+  const ctx=vm.createContext({
+    el,$:id=>lists[id]||el('div'),config:{},lastView:'',refresh(){},formatBytes:()=>'',formatScriptPolicyParts:()=>[],
+    request:async(path,body)=>{sent.push(body?[path,body]:[path]);return []},
+  })
+  vm.runInContext(part('function grantDuration','function renderProjectSecretsView'),ctx)
+  vm.runInContext(part('let serverSecrets=','let serverCronData='),ctx)
+  vm.runInContext(`
+    serverSecrets=[{name:'token',readonly:true,grants:[{projectId:'web',projectName:'Website',chatId:'abc',chatName:'Release'}]}]
+    serverScripts=[{name:'deploy',grants:[{projectId:'stage',projectName:'Staging',kind:'prefix',args:['preview']}]}]
+    renderServerSecrets()
+    renderServerScripts()
+  `,ctx)
+  for(const list of Object.values(lists)){
+    const row=find(list,n=>n.className==='server-grant')
+    find(row,n=>n.tag==='select').value='15'
+    await find(row,n=>n.textContent==='Übernehmen').onclick()
+    assert.equal(list.children[0].tag,'p')
+    await find(row,n=>n.textContent==='Entziehen').onclick()
+  }
+  const secret={name:'token',chatId:'abc',scope:'chat'},script={name:'deploy',kind:'prefix',args:['preview']}
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[
+    ['/web/secrets',{...secret,action:'set_duration',durationMinutes:15}],['/secrets'],
+    ['/web/secrets',{...secret,action:'revoke'}],['/secrets'],
+    ['/stage/scripts',{...script,action:'set_duration',durationMinutes:15}],['/scripts'],
+    ['/stage/scripts',{...script,action:'revoke_grant'}],['/scripts'],
+  ])
 })

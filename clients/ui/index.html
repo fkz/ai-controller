@@ -155,20 +155,26 @@
 <dialog id="projectInfo" aria-labelledby="infoName"><form method="dialog"><button>Schließen</button></form><h1 id="infoName"></h1><p id="infoVm"></p><p id="infoModel"></p><h2>Chats</h2><div id="infoChats"></div></dialog>
 <dialog id="connection" aria-labelledby="settingsTitle">
 <div id="connectionBrand" class="brand"><b class="logo">›_</b> AI Controller</div>
+<div id="settingsBar">
+<button type="button" id="settingsBack" hidden aria-label="Zurück zu allen Einstellungen"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button>
 <h1 id="settingsTitle">Controller verbinden</h1>
-<button type="button" id="settingsBack" hidden>← Alle Einstellungen</button>
+<button id="cancel" type="button" hidden aria-label="Einstellungen schließen" title="Einstellungen schließen"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg><span>Schließen</span></button>
+</div>
 <div id="settingsLayout">
 <div id="settingsTabs" role="group" aria-label="Einstellungsbereich" hidden>
-<button type="button" id="connectionTab" aria-pressed="true">Verbindung</button>
-<button type="button" id="accountTab" aria-pressed="false">Konten</button>
-<button type="button" id="defaultsTab" aria-pressed="false">Neue Chats</button>
-<button type="button" id="secretsSettingsTab" aria-pressed="false">Secrets</button>
-<button type="button" id="scriptsSettingsTab" aria-pressed="false">Skripte</button>
-<button type="button" id="cronSettingsTab" aria-pressed="false">Cron-Jobs</button>
-<button type="button" id="notificationsTab" aria-pressed="false">Benachrichtigungen</button>
-<button type="button" id="diagnosticsTab" aria-pressed="false">Antwortzeiten</button>
-<button type="button" id="errorsTab" aria-pressed="false">Fehler</button>
-<button type="button" id="versionsTab" aria-pressed="false">Versionen</button>
+<h2>Allgemein</h2>
+<button type="button" id="connectionTab" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.1M7 17h.1"/></svg><span>Verbindung</span></button>
+<button type="button" id="accountTab" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20v-1a5 5 0 0 1 5-5h5a5 5 0 0 1 5 5v1"/></svg><span>Konten</span></button>
+<button type="button" id="defaultsTab" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 14a4 4 0 0 1-4 4H9l-5 3V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4zM9 10.5h6M12 7.5v6"/></svg><span>Neue Chats</span></button>
+<button type="button" id="notificationsTab" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 9a6 6 0 1 1 12 0c0 5 2 6 2 8H4c0-2 2-3 2-8M10 20q2 2 4 0"/></svg><span>Benachrichtigungen</span></button>
+<h2>Server</h2>
+<button type="button" id="secretsSettingsTab" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 13a5.6 5.6 0 1 0-3-3L3 18v3h4v-3h3v-2z M16.5 7.5h.02"/></svg><span>Secrets</span></button>
+<button type="button" id="scriptsSettingsTab" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3m6 0h4"/></svg><span>Skripte</span></button>
+<button type="button" id="cronSettingsTab" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>Cron-Jobs</span></button>
+<h2>System</h2>
+<button type="button" id="diagnosticsTab" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg><span>Antwortzeiten</span></button>
+<button type="button" id="errorsTab" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v4m0 4h.01"/></svg><span id="errorsTabLabel">Fehler</span></button>
+<button type="button" id="versionsTab" aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 12h1v5h1"/></svg><span id="versionsTabLabel">Versionen</span></button>
 </div>
 <div id="settingsDetail">
 <form id="connect">
@@ -179,6 +185,7 @@
 <p>Die App speichert die Verbindung verschlüsselt auf diesem Gerät. Die Anmeldung bei ChatGPT erfolgt separat.</p>
 <button type="button" id="forget" hidden>Gespeicherte Verbindung löschen</button>
 <div id="problem" role="alert"></div>
+<footer><button class="primary" type="submit" id="join">Verbinden →</button></footer>
 </form>
 <section id="accountSettings" hidden>
 <h2>ChatGPT-Konto</h2>
@@ -242,7 +249,7 @@
 </section>
 <section id="secretsSettings" hidden>
 <h2>Server-Secrets</h2>
-<p>Zentrale Secrets auf dem Controller. Werte werden nie im Chatverlauf oder in der Storage Box gespeichert und können gezielt für einzelne Chats (<code>/home/runner/.chat-secrets/&lt;chatId&gt;</code>), für ganze Projekte (<code>/home/runner/.secrets</code>) freigegeben oder an Nix-Skripte gebunden werden.</p>
+<p>Ändere die Dauer einzelner Freigaben oder entziehe den Zugriff. Das Secret bleibt dabei gespeichert. Bindungen an Skripte verwaltest du in Nix.</p>
 <div id="secretsSettingsError" class="inline-error" role="alert" hidden></div>
 <div id="serverSecretsList"></div>
 <form id="serverSecretForm" class="secret-form">
@@ -269,7 +276,7 @@
 </section>
 <section id="scriptsSettings" hidden>
 <h2>Server-Skripte</h2>
-<p>Deklarative Skripte aus der NixOS-Konfiguration (<code>services.ai-controller.scripts</code>). Anlegen, Bearbeiten und Löschen über Oberfläche oder API sind gesperrt. Gebundene Secrets werden nur dem Skriptlauf über <code>$AI_SECRETS_DIR/&lt;name&gt;</code> und <code>$AI_SECRET_*</code> isoliert bereitgestellt – nie dem Agenten oder <code>/home/runner/.secrets</code>.</p>
+<p>Hier siehst du, welche Aufrufe der Agent ohne Rückfrage ausführen darf. Entziehen entfernt nur die gewählte Regel. Das Skript bleibt aktiviert.</p>
 <div id="scriptsSettingsError" class="inline-error" role="alert" hidden></div>
 <div id="serverScriptsList"></div>
 </section>
@@ -304,7 +311,6 @@
 </div>
 </section>
 </div></div>
-<footer><button id="cancel" type="button" hidden>Schließen</button><button class="primary" type="submit" form="connect" id="join">Verbinden →</button></footer>
 </dialog>
 <dialog id="create"><form id="projectForm"><h1>Neues Projekt</h1>
 <label>Projektname<input id="name" required maxlength="128" placeholder="Meine Webseite"></label>

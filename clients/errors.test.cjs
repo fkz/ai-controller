@@ -85,7 +85,7 @@ test('request logs HTTP error with target URL, status, context, duration and tim
   assert.equal(entry.time,Date.UTC(2026,11,22,9,56,40))
   assert.ok(!JSON.stringify(logs).includes('secret-token'))
   assert.ok(!JSON.stringify(logs).includes('Hallo'))
-  assert.equal(env.$('errorsTab').textContent,'Fehler (1)')
+  assert.equal(env.$('errorsTabLabel').textContent,'Fehler (1)')
 
   // Render in Settings -> Fehler
   env.$('connection').open=true
@@ -145,7 +145,7 @@ test('repeated identical polling errors group within 60s without evicting earlie
   env.$('clearErrors').onclick()
   assert.equal(env.api.getErrors().length,0)
   assert.equal(env.storage.has('errorLog'),false)
-  assert.equal(env.$('errorsTab').textContent,'Fehler')
+  assert.equal(env.$('errorsTabLabel').textContent,'Fehler')
   assert.equal(env.$('noErrors').hidden,true===false)
 })
 

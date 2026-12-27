@@ -2,6 +2,7 @@
 
 import base64
 import concurrent.futures
+import copy
 import gzip
 import hashlib
 import http.client
@@ -1593,7 +1594,12 @@ def configure_projects(specs):
             enabled = dict(p.get("scripts") or {})
             for sname, sopt in spec["scripts"].items():
                 if isinstance(sopt, dict):
-                    enabled[sname] = {**enabled.get(sname, {}), "autoApprove": bool(sopt.get("autoApprove", False))}
+                    cfg = enabled.setdefault(sname, {})
+                    cfg["autoApprove"] = bool(sopt.get("autoApprove", False))
+                    if cfg["autoApprove"] and "timedGrants" in cfg:
+                        # The declared blanket grant supersedes this one rule on restart.
+                        cfg["timedGrants"] = [g for g in cfg["timedGrants"]
+                                              if g["chatId"] is not None or g["kind"] != "all"]
             p["scripts"] = enabled
         save(p, p.get("status", "off"))
 
@@ -2554,7 +2560,7 @@ def answer_question(pid, body):
                 )
             else:
                 raise ValueError
-            if minutes := secret_duration(values):
+            if minutes := grant_duration(values):
                 result["content"]["durationMinutes"] = minutes
         elif form.get("scriptRequest"):
             values = body.get("content")
@@ -2573,6 +2579,10 @@ def answer_question(pid, body):
                 auto_approve = bool(vals.get("autoApprove"))
                 auto_scope = "project" if auto_approve else "once"
             content = {"autoApprove": auto_approve, "scope": auto_scope}
+            if minutes := grant_duration(vals):
+                if not auto_approve:
+                    raise ValueError("Einmalige Ausführung hat keine Freigabedauer.")
+                content["durationMinutes"] = minutes
             if "exact" in vals:
                 if vals["exact"] is not True or not auto_approve or "prefixLength" in vals:
                     raise ValueError("Ungültige exakte Freigabe.")
@@ -2619,7 +2629,9 @@ def _validate_project_chat_id(p, cid):
     return cid
 
 
-def secret_duration(payload):
+def grant_duration(payload):
+    if payload.get("action") == "set_duration" and "durationMinutes" not in payload:
+        raise ValueError("Freigabedauer fehlt.")
     minutes = payload.get("durationMinutes", 0)
     if type(minutes) is not int or minutes not in (0, 15, 60, 240, 1440):
         raise ValueError("Ungültige Freigabedauer.")
@@ -2652,6 +2664,16 @@ def project_secret_names(p):
 
 def expire_secrets():
     for pid, p in projects().items():
+        # Script checks enforce the deadline independently. Discard old arguments on disk too.
+        now = time.time()
+        if any(g["expiresAt"] <= now for cfg in p.get("scripts", {}).values() for g in cfg.get("timedGrants", [])):
+            with writer(pid):
+                latest = projects().get(pid)
+                if latest:
+                    for cfg in latest.get("scripts", {}).values():
+                        if "timedGrants" in cfg:
+                            _prune_script_grants(cfg, now)
+                    save(latest, latest["status"])
         for scope, entries in p.get("secretExpiries", {}).items():
             due = {n: t for n, t in entries.items() if t <= time.time()}
             if not due:
@@ -2898,35 +2920,39 @@ def _scripts_by_secret():
     return usage
 
 
+def _grant_scope(p, cid=None):
+    scope = {"projectId": p["id"], "projectName": p["name"]}
+    if cid is not None:
+        scope["chatId"] = cid
+        scope["chatName"] = (p.get("main_name", "Hauptchat") if cid == "main"
+                             else p["chats"][cid].get("name", cid))
+    return scope
+
+
 def list_server_secrets_public():
     all_projects = projects()
     usage_by_secret = {}
     chat_usage_by_secret = {}
+    grants = {}
     for pid, p in all_projects.items():
+        deadlines = p.get("secretExpiries", {})
         for name in project_secret_names(p):
-            usage_by_secret.setdefault(name, []).append(
-                {"id": pid, "name": p["name"]}
-            )
+            usage_by_secret.setdefault(name, []).append({"id": pid, "name": p["name"]})
+            if visible(p):
+                grants.setdefault(name, []).append(dict(_grant_scope(p), expiresAt=deadlines.get("project", {}).get(name)))
         for cid, names in _chat_secrets_map(p).items():
-            cname = (
-                p.get("main_name", "Hauptchat")
-                if cid == "main"
-                else (p.get("chats", {}).get(cid) or {}).get("name", cid)
-            )
+            scope = _grant_scope(p, cid)
             for name in names:
-                chat_usage_by_secret.setdefault(name, []).append(
-                    {
-                        "projectId": pid,
-                        "projectName": p["name"],
-                        "chatId": cid,
-                        "chatName": cname,
-                    }
-                )
+                chat_usage_by_secret.setdefault(name, []).append(scope)
+                if visible(p):
+                    until = deadlines.get("chat:" + cid, {}).get(name)
+                    grants.setdefault(name, []).append(dict(scope, expiresAt=until))
     scripts_by_secret = _scripts_by_secret()
     items = secrets_store.list_metadata()
     for item in items:
         item["projects"] = usage_by_secret.get(item["name"], [])
         item["chats"] = chat_usage_by_secret.get(item["name"], [])
+        item["grants"] = grants.get(item["name"], [])
         item["scripts"] = scripts_by_secret.get(item["name"], [])
     return items
 
@@ -3033,6 +3059,7 @@ def mcp_request_secret(pid, cid, forms, name, reason):
                 "chatTargetPath": f"{chat_dir}/{name}",
                 "projectTargetPath": f"{secrets_store.VM_SECRETS_DIR}/{name}",
                 "defaultScope": "chat",
+                "supportsDuration": True,
             },
             "fields": {},
         }
@@ -3054,10 +3081,10 @@ def mcp_request_secret(pid, cid, forms, name, reason):
         else:
             chosen_name = choice["name"]
         if scope == "project":
-            grant_project_secret(pid, chosen_name, minutes=secret_duration(choice))
+            grant_project_secret(pid, chosen_name, minutes=grant_duration(choice))
             target_path = f"{secrets_store.VM_SECRETS_DIR}/{chosen_name}"
         else:
-            grant_chat_secret(pid, cid, chosen_name, minutes=secret_duration(choice), force_sync=True)
+            grant_chat_secret(pid, cid, chosen_name, minutes=grant_duration(choice), force_sync=True)
             target_path = f"{chat_dir}/{chosen_name}"
         event(
             p,
@@ -3093,14 +3120,87 @@ def _chat_scripts_map(p):
             if sname not in enabled or not isinstance(val, bool):
                 continue
             proj_default = bool((enabled.get(sname) or {}).get("autoApprove", False))
-            if val != proj_default:
+            # Keep chat rules visible while a temporary project grant overlaps them.
+            timed = enabled[sname].get("timedGrants", [])
+            if val != proj_default or any(g["kind"] == "all" and g["chatId"] in (None, cid) for g in timed):
                 cleaned[sname] = val
         if cleaned:
             result[cid] = dict(sorted(cleaned.items()))
     return result
 
 
-def update_script_prefix(pid, cid, name, prefix, *, remove=False, exact=False):
+def _argument_rules(cfg, cid, kind):
+    if cid is None:
+        return cfg.setdefault("exactArgs" if kind == "exact" else "prefixes", [])
+    key = "chatExactArgs" if kind == "exact" else "chatPrefixes"
+    return cfg.setdefault(key, {}).setdefault(cid, [])
+
+
+def _prune_script_grants(cfg, now):
+    active = [g for g in cfg["timedGrants"] if g["expiresAt"] > now]
+    if active:
+        cfg["timedGrants"] = active
+    else:
+        cfg.pop("timedGrants")
+    return active
+
+
+def _script_view(p):
+    """Overlay live timed grants for reads only. Never persist this merged view."""
+    if not any(cfg.get("timedGrants") for cfg in (p.get("scripts") or {}).values()):
+        return p
+    view = dict(p, scripts=copy.deepcopy(p["scripts"]), chatScripts=copy.deepcopy(p.get("chatScripts", {})))
+    now = time.time()
+    for name, cfg in view["scripts"].items():
+        if "timedGrants" not in cfg:
+            continue
+        for grant in _prune_script_grants(cfg, now):
+            cid = grant["chatId"]
+            if grant["kind"] != "all":
+                _argument_rules(cfg, cid, grant["kind"]).append(grant["args"])
+            elif cid is None:
+                cfg["autoApprove"] = True
+            else:
+                view["chatScripts"].setdefault(cid, {})[name] = True
+    return view
+
+
+def _change_script_grant(p, cid, name, kind, args, minutes, *, remove=False, edit=False):
+    """Move one rule between permanent and timed storage, keeping unrelated rules."""
+    cfg = p["scripts"][name]
+    now = time.time()
+    active = [g for g in cfg.get("timedGrants", []) if g["expiresAt"] > now]
+    key = (cid, kind, args)
+    remaining = [g for g in active if (g["chatId"], g["kind"], g["args"]) != key]
+    if kind == "all":
+        if cid is None:
+            present = cfg.get("autoApprove", False)
+            cfg["autoApprove"] = not remove and not minutes
+        else:
+            entries = p.setdefault("chatScripts", {}).setdefault(cid, {})
+            present = entries.get(name) is True
+            if present:
+                entries.pop(name)
+            if not remove and not minutes:
+                entries[name] = True
+    else:
+        rules = _argument_rules(cfg, cid, kind)
+        present = args in rules
+        if present:
+            rules.remove(args)
+        if not remove and not minutes:
+            rules.append(args)
+    if (edit or remove) and not present and len(active) == len(remaining):
+        raise ValueError("Freigabe ist bereits abgelaufen oder entzogen.")
+    if minutes and not remove:
+        remaining.append(dict(chatId=cid, kind=kind, args=args, expiresAt=now + minutes * 60))
+    if remaining:
+        cfg["timedGrants"] = remaining
+    else:
+        cfg.pop("timedGrants", None)
+
+
+def update_script_prefix(pid, cid, name, prefix, *, remove=False, exact=False, minutes=0):
     if not isinstance(prefix, list):
         raise ValueError("Argumentliste fehlt.")
     prefix = scripts_store.validate_args(prefix)
@@ -3108,20 +3208,30 @@ def update_script_prefix(pid, cid, name, prefix, *, remove=False, exact=False):
         raise ValueError("Leeres Präfix.")
     with writer(pid):
         p = projects()[pid]
-        cfg = p["scripts"][name]
-        if cid is None:
-            rules = cfg.setdefault("exactArgs" if exact else "prefixes", [])
-        else:
+        if cid is not None:
             cid = _validate_project_chat_id(p, cid)
-            rules = cfg.setdefault("chatExactArgs" if exact else "chatPrefixes", {}).setdefault(cid, [])
-        if remove:
-            rules.remove(prefix)
-        elif prefix not in rules:
-            rules.append(prefix)
+        _change_script_grant(p, cid, name, "exact" if exact else "prefix", prefix, minutes, remove=remove)
+        save(p, p["status"])
+
+
+def edit_script_grant(pid, body):
+    name = scripts_store.validate_name(body.get("name"))
+    kind = body.get("kind")
+    if kind not in ("all", "prefix", "exact") or (kind == "exact" and not isinstance(body.get("args"), list)):
+        raise ValueError("Ungültige Skriptregel.")
+    args = scripts_store.validate_args(body.get("args"))
+    if (kind == "all" and args) or (kind == "prefix" and not args):
+        raise ValueError("Ungültige Argumente.")
+    with writer(pid):
+        p = projects()[pid]
+        cid = _validate_project_chat_id(p, body["chatId"]) if "chatId" in body else None
+        _change_script_grant(p, cid, name, kind, args, grant_duration(body),
+                             edit=True, remove=body["action"] == "revoke_grant")
         save(p, p["status"])
 
 
 def script_auto_approve_info(p, cid, name, args=None):
+    p = _script_view(p)
     enabled = p.get("scripts") or {}
     proj_default = bool((enabled.get(name) or {}).get("autoApprove", False))
     override = _chat_scripts_map(p).get(cid, {}).get(name)
@@ -3140,10 +3250,15 @@ def script_auto_approve_info(p, cid, name, args=None):
 def _enabled_scripts_list(p, cid=None):
     enabled = p.get("scripts") or {}
     chat_overrides = _chat_scripts_map(p).get(cid, {}) if cid is not None else {}
+    declared = worker.specs.get(p["id"], {}).get("scripts") or {}
     out = []
     for k, v in sorted(enabled.items()):
         proj_default = bool((v or {}).get("autoApprove"))
         entry = {"name": k, "autoApprove": proj_default}
+        if (declared.get(k) or {}).get("autoApprove"):
+            entry["autoApproveOnRestart"] = True
+        if v.get("timedGrants"):
+            entry["timedGrants"] = v["timedGrants"]
         if cid is not None:
             override = chat_overrides.get(k)
             entry["chatAutoApprove"] = override
@@ -3158,57 +3273,66 @@ def _enabled_scripts_list(p, cid=None):
     return out
 
 
-def set_chat_script_auto_approve(pid, cid, name, auto_approve):
+def _clear_script_scope(cfg, cid):
+    if cid is None:
+        cfg.pop("prefixes", None)
+        cfg.pop("exactArgs", None)
+    else:
+        cfg.get("chatPrefixes", {}).pop(cid, None)
+        cfg.get("chatExactArgs", {}).pop(cid, None)
+    if "timedGrants" in cfg:
+        cfg["timedGrants"] = [g for g in cfg["timedGrants"] if g["chatId"] != cid]
+
+
+def set_chat_script_auto_approve(pid, cid, name, auto_approve, *, minutes=0):
     name = scripts_store.validate_name(name)
-    if auto_approve is not None and not isinstance(auto_approve, bool):
+    if (auto_approve is not None and not isinstance(auto_approve, bool)) or (minutes and auto_approve is not True):
         raise ValueError("Ungültiger Freigabe-Wert.")
     with writer(pid):
         p = projects()[pid]
         cid = _validate_project_chat_id(p, cid)
-        enabled = p.get("scripts") or {}
-        if name not in enabled:
+        cfg = p.get("scripts", {}).get(name)
+        if cfg is None:
             raise ValueError(f"Skript „{name}“ ist für dieses Projekt nicht aktiviert.")
-        proj_default = bool((enabled.get(name) or {}).get("autoApprove", False))
-        enabled[name].get("chatPrefixes", {}).pop(cid, None)
-        enabled[name].get("chatExactArgs", {}).pop(cid, None)
-        chat_map = dict(p.get("chatScripts") or {})
-        entries = dict(chat_map.get(cid) or {})
-        if auto_approve is None or auto_approve == proj_default:
-            entries.pop(name, None)
+        if minutes:
+            _change_script_grant(p, cid, name, "all", [], minutes)
         else:
-            entries[name] = auto_approve
-        if entries:
-            chat_map[cid] = dict(sorted(entries.items()))
-        else:
-            chat_map.pop(cid, None)
-        if chat_map:
-            p["chatScripts"] = chat_map
-        else:
-            p.pop("chatScripts", None)
+            _clear_script_scope(cfg, cid)
+            entries = p.setdefault("chatScripts", {}).setdefault(cid, {})
+            if auto_approve is None or auto_approve == _script_view(p)["scripts"][name].get("autoApprove", False):
+                entries.pop(name, None)
+            else:
+                entries[name] = auto_approve
+            if not entries:
+                p["chatScripts"].pop(cid)
+            if not p["chatScripts"]:
+                p.pop("chatScripts")
         save(p, p["status"])
-        return _enabled_scripts_list(p, cid), _chat_scripts_map(p)
+        view = _script_view(p)
+        return _enabled_scripts_list(view, cid), _chat_scripts_map(view)
 
 
-def enable_project_script(pid, name, auto_approve=False):
+def enable_project_script(pid, name, auto_approve=False, *, minutes=0):
     name = scripts_store.validate_name(name)
     if not scripts_store.exists(name):
         raise KeyError(name)
-    flag = bool(auto_approve)
+    if not isinstance(auto_approve, bool) or (minutes and not auto_approve):
+        raise ValueError("Ungültiger Freigabe-Wert.")
     with writer(pid):
         p = projects()[pid]
-        enabled = dict(p.get("scripts") or {})
-        cfg = enabled.setdefault(name, {})
-        cfg["autoApprove"] = flag
-        cfg.pop("prefixes", None)
-        cfg.pop("exactArgs", None)
-        p["scripts"] = enabled
-        chat_map = _chat_scripts_map(p)
-        if chat_map:
-            p["chatScripts"] = chat_map
+        cfg = p.setdefault("scripts", {}).setdefault(name, {})
+        if minutes:
+            _change_script_grant(p, None, name, "all", [], minutes)
         else:
-            p.pop("chatScripts", None)
+            _clear_script_scope(cfg, None)
+            cfg["autoApprove"] = bool(auto_approve)
+            chat_map = _chat_scripts_map(p)
+            if chat_map:
+                p["chatScripts"] = chat_map
+            else:
+                p.pop("chatScripts", None)
         save(p, p["status"])
-    return _enabled_scripts_list(p)
+    return _enabled_scripts_list(_script_view(p))
 
 
 def disable_project_script(pid, name):
@@ -3224,7 +3348,7 @@ def disable_project_script(pid, name):
         else:
             p.pop("chatScripts", None)
         save(p, p["status"])
-    return _enabled_scripts_list(p)
+    return _enabled_scripts_list(_script_view(p))
 
 
 def _format_script_run_row(row, project_names=None):
@@ -3470,22 +3594,53 @@ def _latest_run_summary_by_col(col):
     return out
 
 
+def _server_script_grants(p, entry, overrides):
+    name = entry["name"]
+    cfg = p["scripts"][name]
+    deadlines = {(g["chatId"], g["kind"], tuple(g["args"])): g["expiresAt"]
+                 for g in entry.get("timedGrants", [])}
+    exceptions = [_grant_scope(p, cid)["chatName"] for cid, rules in overrides.items()
+                  if rules.get(name) is False]
+    chat_ids = set(cfg.get("chatPrefixes", {})) | set(cfg.get("chatExactArgs", {}))
+    chat_ids.update(cid for cid, rules in overrides.items() if rules.get(name) is True)
+    chat_ids.intersection_update({"main", *p.get("chats", {})})
+    for cid in [None, *sorted(chat_ids)]:
+        scope = _grant_scope(p, cid)
+        if cid is None:
+            approval = entry["autoApprove"]
+            prefixes = cfg.get("prefixes", [])
+            exact = cfg.get("exactArgs", [])
+            if exceptions:
+                scope["exceptChats"] = exceptions
+            if entry.get("autoApproveOnRestart"):
+                scope["autoApproveOnRestart"] = True
+        else:
+            approval = overrides.get(cid, {}).get(name)
+            prefixes = cfg.get("chatPrefixes", {}).get(cid, [])
+            exact = cfg.get("chatExactArgs", {}).get(cid, [])
+        for kind, rules in (("all", [[]] if approval else []), ("prefix", prefixes), ("exact", exact)):
+            for args in rules:
+                yield dict(scope, kind=kind, args=args, expiresAt=deadlines.get((cid, kind, tuple(args))))
+
+
 def list_server_scripts_public():
-    all_projects = projects()
     usage_by_script = {}
-    for pid, p in all_projects.items():
-        for name, cfg in (p.get("scripts") or {}).items():
+    grants = {}
+    for pid, project in projects().items():
+        p = _script_view(project)
+        overrides = _chat_scripts_map(p)
+        for entry in _enabled_scripts_list(p):
+            name = entry["name"]
             usage_by_script.setdefault(name, []).append(
-                {
-                    "id": pid,
-                    "name": p["name"],
-                    "autoApprove": bool((cfg or {}).get("autoApprove")),
-                }
+                {"id": pid, "name": p["name"], "autoApprove": entry["autoApprove"]}
             )
+            if visible(p):
+                grants.setdefault(name, []).extend(_server_script_grants(p, entry, overrides))
     latest = _latest_run_summary_by_col("script")
     items = scripts_store.list_metadata(include_content=True)
     for item in items:
         item["projects"] = usage_by_script.get(item["name"], [])
+        item["grants"] = grants.get(item["name"], [])
         item["lastRun"] = latest.get(item["name"])
     return items
 
@@ -4093,13 +4248,13 @@ def cron_monitor():
 
 
 def mcp_list_scripts(pid, cid="main"):
-    p = projects()[pid]
-    enabled = p.get("scripts") or {}
+    p = _script_view(projects()[pid])
+    enabled = {item["name"]: item["effectiveAutoApprove"] for item in _enabled_scripts_list(p, cid)}
     items = []
     for meta in scripts_store.list_metadata(include_content=False):
         if meta["name"] not in enabled:
             continue
-        effective, _, _ = script_auto_approve_info(p, cid, meta["name"])
+        effective = enabled[meta["name"]]
         items.append(
             {
                 "name": meta["name"],
@@ -4145,6 +4300,7 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
                 "chatId": cid,
                 "scriptRequest": {
                     "supportsExact": True,
+                    "supportsDuration": True,
                     "name": name,
                     "description": script["description"],
                     "reason": reason,
@@ -4163,16 +4319,17 @@ def mcp_run_script(pid, cid, forms, name, reason, args=None, touch=None):
                 return {"status": "denied", "name": name, **detail}
             reply_content = reply.get("content") or {}
             if reply_content.get("autoApprove"):
+                minutes = grant_duration(reply_content)
                 length = reply_content.get("prefixLength", 0)
                 chat_scope = reply_content.get("scope") == "chat"
                 if reply_content.get("exact"):
-                    update_script_prefix(pid, cid if chat_scope else None, name, clean_args, exact=True)
+                    update_script_prefix(pid, cid if chat_scope else None, name, clean_args, exact=True, minutes=minutes)
                 elif length:
-                    update_script_prefix(pid, cid if chat_scope else None, name, clean_args[:length])
+                    update_script_prefix(pid, cid if chat_scope else None, name, clean_args[:length], minutes=minutes)
                 elif chat_scope:
-                    set_chat_script_auto_approve(pid, cid, name, True)
+                    set_chat_script_auto_approve(pid, cid, name, True, minutes=minutes)
                 else:
-                    enable_project_script(pid, name, auto_approve=True)
+                    enable_project_script(pid, name, auto_approve=True, minutes=minutes)
         stop_beat = threading.Event()
         if touch:
             def _beat():
@@ -6382,8 +6539,7 @@ def move_chat(source_pid, cid, target_pid):
                 else:
                     src.pop("chatSecrets", None)
             for cfg in src.get("scripts", {}).values():
-                cfg.get("chatPrefixes", {}).pop(cid, None)
-                cfg.get("chatExactArgs", {}).pop(cid, None)
+                _clear_script_scope(cfg, cid)
             src_chat_scripts = src.get("chatScripts")
             if isinstance(src_chat_scripts, dict) and cid in src_chat_scripts:
                 src_chat_scripts = dict(src_chat_scripts)
@@ -8005,6 +8161,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(400, {"error": str(exc)})
                     except KeyError:
                         return self.reply(404, {"error": "Unknown chat"})
+                    p = _script_view(p)
                     enabled = _enabled_scripts_list(p, req_cid)
                     chats_list = [{"id": "main", "name": p.get("main_name", "Hauptchat")}] + [
                         {"id": cid, "name": item["name"]}
@@ -8015,6 +8172,7 @@ class Handler(BaseHTTPRequestHandler):
                         {
                             "enabled": enabled,
                             "chatId": req_cid,
+                            "supportsDuration": True,
                             "chatOverrides": _chat_scripts_map(p),
                             "prefixesByChat": {
                                 chat["id"]: {
@@ -8089,7 +8247,17 @@ class Handler(BaseHTTPRequestHandler):
                         target_cid = _validate_project_chat_id(p, raw_cid)
                     else:
                         target_cid = None
-                    minutes = secret_duration(body)
+                    minutes = grant_duration(body)
+                    if act == "set_duration":
+                        name = secrets_store.validate_name(body.get("name"))
+                        with writer(pid):
+                            latest = projects()[pid]
+                            names = chat_secret_names(latest, target_cid) if use_chat else project_secret_names(latest)
+                            if name not in names:
+                                raise ValueError("Freigabe ist bereits abgelaufen oder entzogen.")
+                            _set_expiry(latest, "chat:" + target_cid if use_chat else "project", name, minutes)
+                            save(latest, latest["status"])
+                        return self.reply(200, {"ok": True})
                     if act == "grant":
                         if use_chat:
                             chat_granted = grant_chat_secret(pid, target_cid, body.get("name"), minutes=minutes)
@@ -8181,6 +8349,9 @@ class Handler(BaseHTTPRequestHandler):
             if action == "scripts":
                 act = body.get("action")
                 try:
+                    if act in ("set_duration", "revoke_grant"):
+                        edit_script_grant(pid, body)
+                        return self.reply(200, {"ok": True})
                     if act in ("remove_prefix", "remove_exact"):
                         cid = _validate_project_chat_id(p, body["chatId"]) if "chatId" in body else None
                         update_script_prefix(pid, cid, scripts_store.validate_name(body.get("name")),
@@ -8192,7 +8363,7 @@ class Handler(BaseHTTPRequestHandler):
                         if auto_val is not None and not isinstance(auto_val, bool):
                             raise ValueError("Ungültiger Freigabe-Wert.")
                         enabled, overrides = set_chat_script_auto_approve(
-                            pid, target_cid, body.get("name"), auto_val
+                            pid, target_cid, body.get("name"), auto_val, minutes=grant_duration(body)
                         )
                         return self.reply(
                             200,
@@ -8209,7 +8380,7 @@ class Handler(BaseHTTPRequestHandler):
                             if auto_val is not None and not isinstance(auto_val, bool):
                                 raise ValueError("Ungültiger Freigabe-Wert.")
                             enabled, overrides = set_chat_script_auto_approve(
-                                pid, target_cid, body.get("name"), auto_val
+                                pid, target_cid, body.get("name"), auto_val, minutes=grant_duration(body)
                             )
                             return self.reply(
                                 200,
@@ -8220,7 +8391,7 @@ class Handler(BaseHTTPRequestHandler):
                                 },
                             )
                         enabled = enable_project_script(
-                            pid, body.get("name"), auto_approve=bool(body.get("autoApprove"))
+                            pid, body.get("name"), auto_approve=body.get("autoApprove", False), minutes=grant_duration(body)
                         )
                         return self.reply(200, {"enabled": enabled})
                     if act == "disable":

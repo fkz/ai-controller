@@ -160,21 +160,67 @@ nav .children .waiting{color:#9a5b00}
 #loading progress{grid-column:1/-1;width:100%;height:5px;accent-color:var(--accent)}
 #loadingElapsed{font-variant-numeric:tabular-nums}
 #connection{max-height:calc(100dvh - 32px);overflow:auto}
-#settingsTabs{display:flex;flex-direction:column;gap:6px}
-#settingsTabs button{text-align:left;padding:13px;display:flex;justify-content:space-between;align-items:center}
-#settingsTabs button:after{content:"›";color:var(--mute)}
-#settingsBack{margin-bottom:18px}
 #settingsLayout{margin-top:20px}
-#settingsDetail{min-width:0}
-#updateNotice,#updateStatus{color:var(--accent)}
-#updates button{margin-bottom:8px}
-@media(min-width:760px){
-  #connection.settings-view{width:min(92%,860px)}
-  .settings-view #settingsLayout{display:grid;grid-template-columns:210px minmax(0,1fr);gap:26px;min-height:320px}
-  .settings-view #settingsTabs{border-right:1px solid var(--stroke);padding-right:16px}
+#connection.settings-view[open]{
+  position:fixed;inset:0;width:100%;height:100%;height:100dvh;max-width:none;max-height:none;
+  margin:0;padding:0;border:0;border-radius:0;box-shadow:none;overflow:hidden;
+  display:grid;grid-template-rows:auto minmax(0,1fr);grid-template-columns:minmax(0,1fr)
 }
-#settingsTabs button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:#e4f4ee}
-#connection section h2{font-size:17px}
+.settings-view #settingsBar{
+  display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--stroke)
+}
+.settings-view #settingsTitle{flex:1;margin:0 6px;font-size:19px;letter-spacing:-.4px}
+#settingsBar button,#settingsTabs button{
+  display:flex;align-items:center;gap:12px;min-height:44px;background:transparent;border:0
+}
+#settingsBar svg,#settingsTabs svg{
+  width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;
+  stroke-linecap:round;stroke-linejoin:round;flex:none
+}
+#settingsBar button{padding:10px 12px}
+#settingsBar button:hover,#settingsTabs button:hover{background:#e8edf1}
+#settingsBack{color:var(--accent);margin-right:-8px}
+#cancel span{display:none}
+.settings-view #settingsLayout{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);margin:0}
+#settingsTabs,.settings-view #settingsDetail{
+  min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere
+}
+#settingsTabs{padding:18px 12px 28px;background:#f7f8fa}
+#settingsTabs h2{margin:20px 12px 7px;font-size:13px;font-weight:600;color:var(--mute)}
+#settingsTabs h2:first-child{margin-top:0}
+#settingsTabs button{width:100%;padding:12px;text-align:left;background:white;border-radius:0;min-height:50px}
+#settingsTabs button svg{color:var(--mute)}
+#settingsTabs button:after{content:"";margin-left:auto;width:7px;height:7px;transform:rotate(45deg);border:solid var(--mute);border-width:1.5px 1.5px 0 0}
+@media(max-width:759px){
+  #settingsTabs h2+button{border-radius:12px 12px 0 0}
+  #settingsTabs button:has(+h2),#settingsTabs button:last-child{border-radius:0 0 12px 12px}
+  #settingsTabs button+button{border-top:1px solid #e8edf1}
+}
+#settingsTabs button[aria-pressed=true]{color:var(--accent);background:#dff2ea}
+#settingsTabs button[aria-pressed=true] svg{color:inherit}
+.settings-view #settingsDetail{padding:22px 16px 36px}
+.settings-view #settingsDetail>*,.settings-view #settingsDetail>section>form{max-width:720px}
+.settings-view #settingsDetail>:is(#secretsSettings,#scriptsSettings,#cronSettings,#diagnostics,#errors){max-width:1100px}
+.settings-view #settingsDetail h2{font-size:21px;letter-spacing:-.45px;white-space:normal;overflow:visible}
+.settings-view #accountSettings h2:not(:first-child){margin-top:28px;padding-top:24px;border-top:1px solid var(--stroke)}
+.settings-view #settingsDetail :is(input,textarea,select,button){min-width:0;max-width:100%}
+.settings-view #settingsDetail .secret-form-actions{flex-wrap:wrap}
+.settings-view :is(#errorList,#timings){max-height:none}
+.settings-view :is(#serverCronJobsList,#serverScriptRunsList){display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:760px){
+  .settings-view #settingsBar{padding:12px 24px}
+  .settings-view #settingsTitle{font-size:22px;margin:0}
+  #settingsBar #cancel{border:1px solid var(--stroke);gap:8px;font-size:14px}
+  #cancel span{display:inline}
+  .settings-view #settingsLayout{grid-template-columns:clamp(246px,21vw,290px) minmax(0,1fr)}
+  #settingsTabs{padding:26px 14px;border-right:1px solid var(--stroke)}
+  #settingsTabs h2{margin-top:26px}
+  #settingsTabs button{min-height:44px;background:transparent;margin-top:3px;padding-block:10px;border-radius:10px}
+  #settingsTabs button:after{display:none}
+  .settings-view #settingsDetail{padding:clamp(26px,3vw,48px) clamp(24px,4vw,70px) 60px}
+  .settings-view #settingsDetail h2{font-size:24px}
+  .settings-view #settingsDetail>section>p:first-of-type{max-width:80ch}
+}
 #accountStatus{font-weight:600;color:var(--accent);margin-bottom:8px}
 #accountProblem{color:#b91c1c}
 #timings,#errorList{max-height:45vh;overflow:auto;margin-bottom:12px}
@@ -507,6 +553,35 @@ body:not(.overview) #limits{padding:9px 10px}
 .secret-actions button{padding:7px 11px;font-size:13px;background:var(--bg)}
 .secret-actions button:hover{background:#e7ecf0}
 .secret-actions button.primary,.secret-actions button.primary:hover{background:var(--accent);color:#ffffff}
+.grant-duration{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px;color:var(--mute)}
+.grant-duration select{font-size:14px;padding:6px 8px;max-width:100%;width:auto;margin:0}
+.secret-actions .grant-duration{margin:0}
+#serverScriptsList,#serverSecretsList{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.server-grant,.server-grant-empty{flex:1 0 100%;min-width:0;border-top:1px solid var(--stroke);padding-top:10px;overflow-wrap:anywhere}
+.server-grant{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;font-size:14px}
+.server-grant .secret-actions{gap:6px 12px}
+.server-grant .danger-btn{margin-left:auto}
+.server-grant code{white-space:pre-wrap;max-width:100%}
+.server-grant-empty{font-size:13px;color:var(--mute)}
+.server-grant .grant-editor[open]{order:1}
+@media(min-width:1100px){
+  .server-grant{grid-template-columns:minmax(0,1fr) auto;column-gap:20px;align-items:center}
+  .server-grant>.secret-actions{grid-column:2;grid-row:1/3;justify-content:flex-end}
+  .server-grant>.secret-actions:has(.grant-editor[open]){grid-column:1/-1;grid-row:auto;justify-content:start}
+  .server-grant>:not(.secret-actions){grid-column:1}
+  .server-grant .danger-btn{margin-left:4px}
+}
+@media(max-width:600px){
+  .server-grant>.secret-actions{display:grid;grid-template-columns:minmax(0,1fr) auto}
+  .server-grant>.secret-actions>.secret-pill,.server-grant .grant-editor[open]{grid-column:1/-1;justify-self:start}
+  .server-grant .danger-btn{grid-column:2}
+}
+.grant-editor{max-width:100%;font-size:13px}
+.grant-editor summary{cursor:pointer;color:var(--accent);padding:5px 0}
+.grant-editor[open]{flex-basis:100%}
+.grant-controls{margin-top:7px}
+.grant-expiry{color:#754500;background:#fff2d6}
+.secret-form .grant-duration{margin-top:12px}
 .danger-btn{color:#b91c1c;border-color:#e5b4b4}
 .danger-btn:hover{background:#fdeceb}
 .ghost-btn{padding:4px 9px;font-size:12px;background:var(--bg);border:1px solid var(--stroke)}
