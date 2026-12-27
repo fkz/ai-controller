@@ -1512,7 +1512,7 @@ class Lifecycle(unittest.TestCase):
             )
 
         # Verify post-chat cache invalidation does NOT wipe persisted limits or historical samples
-        api.invalidate_limits_cache()
+        api.invalidate_weekly_spend_cache()
         self.assertIsNotNone(api.last_known_limits)
 
         # Per-chat Gemini: current week is only 2% used, so calibration carries over from W1+W2 ($120/week)!
@@ -2820,6 +2820,36 @@ class LimitsTests(unittest.TestCase):
         self.assertEqual(windows[2]["usedPercent"], 0)
         self.assertIsNone(windows[2]["resetsAt"])
 
+    def test_limits_monitor_and_stale_reads(self):
+        with patch.object(api, "read_limits") as read, patch.object(
+            api.time, "sleep", side_effect=StopIteration
+        ) as sleep:
+            with self.assertRaises(StopIteration):
+                api.limits_monitor()
+            read.assert_called_once_with(refresh=True)
+            sleep.assert_called_once_with(900)
+
+        with patch.object(account, "limits", return_value={"state": "connected"}), patch.object(
+            agy_login, "limits", return_value={"state": "disconnected"}
+        ), patch.object(api.vibe_login, "limits", return_value={"state": "disconnected"}):
+            with patch.object(api.time, "time", return_value=1000):
+                first = api.read_limits()
+            api.invalidate_weekly_spend_cache()
+            with patch.object(api, "limits_lock", None):
+                self.assertEqual(api.read_limits(), first)
+            with patch.object(account, "limits", return_value={"state": "error"}):
+                self.assertEqual(api.read_limits(refresh=True), first)
+                self.assertEqual(api._load_persisted_limits()["fetchedAt"], 1000)
+            fresh = api.read_limits(refresh=True)
+            self.assertGreater(fresh["fetchedAt"], 1000)
+            api.invalidate_limits(clear_persisted=False)
+            api.restore_limits_cache()
+            self.assertEqual(api.limits_cache, fresh)
+            api.invalidate_limits(provider="chatgpt")
+            api.restore_limits_cache()
+            self.assertIsNone(api.limits_cache)
+            self.assertNotIn("chatgpt", api.last_known_limits)
+
     def test_limits_endpoint_caching_and_refresh(self):
         self.call("/limits", token="wrong", code=401)
         # Disconnected accounts require no subprocesses.
@@ -2890,7 +2920,7 @@ class LimitsTests(unittest.TestCase):
             self.assertEqual(codex_rpc.call_count, 2)
             self.assertEqual(agy_run.call_count, 2)
 
-    def test_limits_errors_do_not_leak_or_cache(self):
+    def test_limits_errors_are_redacted_and_retried_on_refresh(self):
         account.home().mkdir()
         (account.home() / "auth.json").write_text(
             json.dumps({"auth_mode": "chatgpt", "tokens": {"access_token": "secret-tok", "account_id": "acc"}})
@@ -2909,8 +2939,9 @@ class LimitsTests(unittest.TestCase):
             self.assertEqual(res["chatgpt"]["state"], "error")
             self.assertEqual(res["antigravity"]["state"], "error")
             self.assertNotIn("secret", json.dumps(res))
-            # Errors are not cached; next call retries.
             self.call("/limits")
+            self.assertEqual(agy_run.call_count, 1)
+            self.call("/limits?refresh=1")
             self.assertEqual(agy_run.call_count, 2)
 
     def test_agy_login_models_acp(self):

@@ -73,7 +73,8 @@ def end_vm_transition(pid, lock):
         lock.release()
 
 turn = threading.local()
-LIMITS_TTL = 60
+LIMITS_INTERVAL = 15 * 60
+LIMIT_PROVIDERS = ("chatgpt", "antigravity", "vibe")
 limits_lock = threading.Lock()
 limits_cache = None
 last_known_limits = None
@@ -84,10 +85,9 @@ antigravity_models_cache = {}
 vibe_models_cache = {}
 
 
-def invalidate_limits_cache():
-    """Expire the short-lived /limits HTTP cache without discarding persisted history."""
-    global limits_cache, weekly_spend_cache
-    limits_cache = None
+def invalidate_weekly_spend_cache():
+    """Chat completion changes spend estimates, not the last provider snapshot."""
+    global weekly_spend_cache
     weekly_spend_cache = None
 
 
@@ -350,11 +350,21 @@ def _persist_limits(payload, sampled_at=None):
     if not isinstance(payload, dict):
         return
     merged = dict(last_known_limits or {})
-    merged["fetchedAt"] = payload.get("fetchedAt")
+    sampled = payload.get("fetchedAt")
+    timestamps = dict(merged.get("sampleTimes", {}))
     for key in ("chatgpt", "antigravity", "vibe"):
         info = payload.get(key)
         if isinstance(info, dict) and info.get("state") != "error":
             merged[key] = info
+            timestamps[key] = sampled
+        elif key in merged:
+            timestamps.setdefault(key, merged.get("fetchedAt"))
+    merged["sampleTimes"] = timestamps
+    merged["fetchedAt"] = min(
+        (timestamps[k] for k in LIMIT_PROVIDERS
+         if merged.get(k, {}).get("state") == "connected" and timestamps.get(k)),
+        default=sampled,
+    )
     last_known_limits = merged
     if db is not None:
         with contextlib.suppress(sqlite3.Error):
@@ -953,12 +963,32 @@ def project_usage(p, chat_id=None, now=None):
     )
 
 
+def restore_limits_cache():
+    global limits_cache
+    saved = _load_persisted_limits()
+    keys = (*LIMIT_PROVIDERS, "fetchedAt")
+    if saved and all(k in saved for k in keys):
+        limits_cache = {k: saved[k] for k in keys}
+
+
+def limits_monitor():
+    while True:
+        try:
+            read_limits(refresh=True)
+        except Exception as exc:
+            print("Quota refresh failed", type(exc).__name__, flush=True)
+        time.sleep(LIMITS_INTERVAL)
+
+
 def read_limits(refresh=False):
     global limits_cache
+    # Snapshots are replaced atomically. Readers never wait on a warm cache.
+    cached = limits_cache
+    if not refresh and cached is not None:
+        return cached
     with limits_lock:
-        cached = limits_cache
-        if not refresh and cached and time.monotonic() - cached[0] < LIMITS_TTL:
-            return cached[1]
+        if not refresh and limits_cache is not None:
+            return limits_cache
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             chatgpt = pool.submit(account.limits)
             antigravity = pool.submit(agy_login.limits)
@@ -974,15 +1004,18 @@ def read_limits(refresh=False):
                 vibe=vb_res,
             )
         _persist_limits(payload, sampled_at=sampled_at)
-        if (
-            payload["chatgpt"].get("state") != "error"
-            and payload["antigravity"].get("state") != "error"
-            and payload["vibe"].get("state") != "error"
-        ):
-            limits_cache = (time.monotonic(), payload)
-        else:
+        snapshot = dict(payload)
+        for key in LIMIT_PROVIDERS:
+            previous = last_known_limits.get(key, {})
+            if payload[key].get("state") == "error" and previous.get("state") == "connected":
+                snapshot[key] = previous
+        snapshot["fetchedAt"] = last_known_limits["fetchedAt"]
+        # Pending logins must be checked again on the next visit.
+        if any(snapshot[k].get("state") == "pending" for k in LIMIT_PROVIDERS):
             limits_cache = None
-        return payload
+        else:
+            limits_cache = snapshot
+        return snapshot
 
 
 secret_sync_locks = {}
@@ -1530,7 +1563,7 @@ def init():
     _migrate_mcp_server_grants()
     with db_lock:
         sync_usage_index()
-    _load_persisted_limits()
+    restore_limits_cache()
     push.init(db)
     path = os.getenv("AI_PROJECTS")
     configure_projects(json.loads(Path(path).read_text()) if path else None)
@@ -3580,7 +3613,7 @@ def _trigger_chat_from_script(
                             [],
                         )
                     finally:
-                        invalidate_limits_cache()
+                        invalidate_weekly_spend_cache()
                         with writer(pid):
                             notify_completed = touch(pid, cid)
                 if notify_completed:
@@ -7743,17 +7776,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, agy_login.status())
                 if body.get("action") == "logout" and active:
                     raise Conflict("Bitte laufende Aufträge abwarten.")
-                invalidate_limits(provider="google")
-                invalidate_models("google")
-                return self.reply(200, agy_login.manage(body.get("action"), body.get("code")))
+                with limits_lock:
+                    invalidate_limits(provider="google")
+                    invalidate_models("google")
+                    result = agy_login.manage(body.get("action"), body.get("code"))
+                return self.reply(200, result)
             if parts == ["projects", "mistral"]:
                 if not post:
                     return self.reply(200, vibe_login.status())
                 if body.get("action") == "logout" and active:
                     raise Conflict("Bitte laufende Aufträge abwarten.")
-                invalidate_limits(provider="mistral")
-                invalidate_models("mistral")
-                return self.reply(200, vibe_login.manage(body.get("action")))
+                with limits_lock:
+                    invalidate_limits(provider="mistral")
+                    invalidate_models("mistral")
+                    result = vibe_login.manage(body.get("action"))
+                return self.reply(200, result)
             if parts == ["projects", "settings"]:
                 if not post:
                     return self.reply(
@@ -7801,13 +7838,17 @@ class Handler(BaseHTTPRequestHandler):
                         },
                     )
                 if body.get("action") == "login":
-                    invalidate_limits(provider="chatgpt")
-                    return self.reply(200, account.login())
+                    with limits_lock:
+                        invalidate_limits(provider="chatgpt")
+                        result = account.login()
+                    return self.reply(200, result)
                 if body.get("action") == "logout":
                     if any(lock.locked() for lock in list(locks.values())):
                         raise Conflict("Project busy")
-                    invalidate_limits(provider="chatgpt")
-                    return self.reply(200, account.logout())
+                    with limits_lock:
+                        invalidate_limits(provider="chatgpt")
+                        result = account.logout()
+                    return self.reply(200, result)
                 return self.reply(400, {"error": "Unknown action"})
             if parts == ["projects"]:
                 if not post:
@@ -8482,7 +8523,7 @@ class Handler(BaseHTTPRequestHandler):
                         result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode, turn_images, recover_session=body.get("recoverSession"))
                         completed = cid
                     finally:
-                        invalidate_limits_cache()
+                        invalidate_weekly_spend_cache()
                         with writer(pid):
                             notify_completed = touch(pid, completed)
                 elif action in ("start", "stop"):
@@ -8562,4 +8603,5 @@ if __name__ == "__main__":
     threading.Thread(target=retention_monitor, daemon=True).start()
     threading.Thread(target=cron_monitor, daemon=True).start()
     threading.Thread(target=secret_expiry_monitor, daemon=True).start()
+    threading.Thread(target=limits_monitor, daemon=True).start()
     server.serve_forever()
