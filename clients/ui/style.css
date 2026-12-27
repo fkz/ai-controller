@@ -5,12 +5,17 @@ button{cursor:pointer;background:var(--panel);border:1px solid var(--stroke);bor
 aside,main{display:flex;flex-direction:column;min-width:0}aside{width:265px;padding:24px 16px 16px;background:#f7f8fa;border-right:1px solid var(--stroke);gap:14px}
 .brand{font-size:17px;font-weight:660;display:flex;gap:12px;align-items:center;margin-bottom:12px}
 .logo{display:grid;place-items:center;background:var(--accent);color:#ffffff;width:34px;height:34px;font:700 23px monospace;border-radius:10px;padding-bottom:4px}
-small,#auth,#hint,time{font-size:12px;color:var(--mute)}small{letter-spacing:1.6px;font-weight:600;margin:12px 10px 0}
+small,#hint,time{font-size:12px;color:var(--mute)}small{letter-spacing:1.6px;font-weight:600;margin:12px 10px 0}
 nav{flex:1;overflow:auto}nav button{display:flex;align-items:center;gap:10px;text-align:left;width:100%;margin-bottom:4px;background:none;border:none}
 nav span,h2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}nav button.active{background:#e4f4ee;color:var(--accent)}
 i{display:inline-block;width:8px;height:8px;flex-shrink:0;border-radius:100%;background:#8c959f}i.running{background:var(--accent)}i.starting,i.deleting{background:#c67f17}
-main{flex:1}header,#tabs,footer{display:flex;align-items:center;gap:12px}header{min-height:74px;padding:12px 26px;border-bottom:1px solid var(--stroke)}h2{font-size:19px;flex:1;margin:0}#status{color:var(--mute);font-size:13px}#toggle{font-size:13px}#menu{display:none}
-#tabs{padding:0 24px;border-bottom:1px solid var(--stroke)}#tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;color:var(--mute);padding:13px 10px}#tabs .selected{color:var(--accent);border-color:var(--accent)}#auth{margin-left:auto}
+main{flex:1}header,footer{display:flex;align-items:center;gap:12px}header{min-height:74px;padding:12px 26px;border-bottom:1px solid var(--stroke)}h2{font-size:19px;flex:1;margin:0}#status{color:var(--mute);font-size:13px}#toggle{font-size:13px}#menu{display:none}
+header h2{min-width:0}
+header #title{display:block;width:100%;text-align:left;font:inherit;color:inherit;background:none;border:0;padding:4px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+header #title:disabled{opacity:1;cursor:default}
+header #title:enabled{position:relative;padding-right:24px}
+header #title:enabled::after{content:"⌄";position:absolute;right:4px;color:var(--mute)}
+header #title:enabled:hover{color:var(--accent)}
 #feed{flex:1;overflow:auto;padding:28px max(5%,(100% - 800px)/2);overflow-wrap:anywhere;display:flex;flex-direction:column;gap:20px}
 .empty{margin:auto;text-align:center;max-width:440px}.empty .logo{height:54px;width:54px;margin:auto;font-size:33px;border-radius:16px}
 .chat-auth-section{margin-top:18px;display:flex;flex-direction:column;gap:8px}
@@ -31,7 +36,7 @@ dialog{background:var(--bg);border:1px solid #cbd3dc;border-radius:20px;width:mi
 h1{font-size:24px;line-height:1.25;letter-spacing:-.7px;margin:20px 0 10px}p{color:var(--mute);font-size:14px;margin:8px 0 18px}label{display:block;font-size:13px;font-weight:600;margin:16px 0}input,select{display:block;width:100%;padding:12px;background:var(--bg);border:1px solid #bcc5d0;border-radius:9px;font-size:15px;font-weight:400;margin-top:6px}
 footer{justify-content:flex-end;margin-top:20px}#warning,#login{padding:14px 5%;background:#fff4db;color:#7a4b00}#problem{color:#b91c1c}#login{background:#e4f4ee;color:var(--accent)}#code{letter-spacing:2px;font-size:19px;margin-right:10px}
 [hidden]{display:none!important}
-@media(max-width:740px){aside{position:fixed;inset:0 auto 0 0;width:min(85%,310px);display:none;z-index:5;box-shadow:0 0 0 100vw #0005}body.drawer aside{display:flex}#menu{display:block}header{padding:10px;gap:7px;min-height:60px}header button{padding:9px}h2{font-size:16px}#tabs{padding:0 10px}#feed{padding:18px 14px}#composer{padding:8px 10px}#hint{font-size:11px}dialog{padding:22px}#login p{margin-bottom:8px}#toggle{max-width:104px;line-height:1.25}#status{font-size:11px}}
+@media(max-width:740px){aside{position:fixed;inset:0 auto 0 0;width:min(85%,310px);display:none;z-index:5;box-shadow:0 0 0 100vw #0005}body.drawer aside{display:flex}#menu{display:block}header{padding:10px;gap:7px;min-height:60px}header button{padding:9px}h2{font-size:16px}#feed{padding:18px 14px}#composer{padding:8px 10px}#hint{font-size:11px}dialog{padding:22px}#login p{margin-bottom:8px}#toggle{max-width:104px;line-height:1.25}#status{font-size:11px}}
 .metric{padding:10px 0;border-bottom:1px solid var(--stroke);font-variant-numeric:tabular-nums}
 .metric b{text-align:right}
 .metric-right{display:flex;flex-direction:column;align-items:flex-end;gap:2px;text-align:right;flex-shrink:0}
@@ -74,7 +79,6 @@ footer{justify-content:flex-end;margin-top:20px}#warning,#login{padding:14px 5%;
 .context-fill.warn{background:#d97706}
 .context-fill.high{background:#dc2626}
 .context-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-@media(max-width:520px){#auth{display:none}#tabs{gap:4px}#tabs button{padding:10px 8px}}
 .options,#progress{display:flex;align-items:center;gap:12px}
 .options{margin-top:8px;justify-content:space-between}
 #chatAuth,#model,#effort,#permissionMode{width:auto;max-width:49%;font-size:13px;margin:0;padding:6px 8px;border-radius:9px}
@@ -343,7 +347,7 @@ header #toggle{order:2}
   header #headerActions button:not(#chatActions button)::after{content:attr(aria-label)}
   header #headerActions #editChat{font-size:18px}
   header #editChat::after{font-size:14px}
-  .reading-chat #tabs,.reading-chat #composer .options{display:none}
+  .reading-chat #composer .options{display:none}
 }
 @media(max-width:520px){
   #replyStatus{padding-inline:10px;gap:5px}

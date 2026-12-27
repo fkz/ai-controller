@@ -1362,6 +1362,7 @@ function render(){
   if(typeof renderShareTarget==='function')renderShareTarget()
   if(typeof renderAttachments==='function')renderAttachments()
   $('sessionRecovery').hidden=true
+  if($('sections').open)syncChatOverview(p,chat)
   if(composingNewChat&&!p){
     renderQuickNewChat()
     return
@@ -1392,7 +1393,7 @@ function render(){
     moveBtn.disabled=moveBusy
   }
   $('title').textContent=p&&inChat&&chat?chat.name:p?.name||'Projekte'
-  $('tabs').hidden=$('toggle').hidden=!p
+  $('title').disabled=$('toggle').hidden=!p
   $('feed').dataset.agent=chat?.agent||p?.agent||'codex'
   $('feed').classList.toggle('files-mode',!!p&&files)
   renderQuestion(p)
@@ -1430,12 +1431,6 @@ function render(){
     return
   }
   const auth=chat?.auth||p.auth
-  $('auth').textContent=authLabel(auth)
-  $('usageTab').classList.toggle('selected',usage)
-  $('chatTab').classList.toggle('selected',inChat)
-  $('filesTab').classList.toggle('selected',files)
-  $('secretsTab').classList.toggle('selected',secretsTab)
-  $('scriptsTab').classList.toggle('selected',scriptsTab)
   const task=actions.get(draftKey())||actions.get(current)
   const busy=!!(progress||task||(p.exclusive??p.busy))
   $('toggle').textContent=vmStatus==='starting'?'VM startet …':vmStatus==='stopping'?'VM fährt herunter …':p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
@@ -2736,6 +2731,7 @@ async function manageLogin(){
 $('account').onclick=manageLogin
 $('verify').onclick=()=>transport({login:true})
 function selectTab(tab){
+  if($('sections')?.open)$('sections').close()
   if(tab===tabName())return
   usage=tab==='usage';files=tab==='files';secretsTab=tab==='secrets';scriptsTab=tab==='scripts'
   if(files)resetFileBrowser()
@@ -2743,8 +2739,13 @@ function selectTab(tab){
   resetView();render();refreshView()
   if(usage)loadLimits(false)
 }
-$('usageTab').onclick=()=>selectTab('usage')
-$('chatTab').onclick=()=>selectTab('history')
+$('title').onclick=openChatOverview
+$('sectionRename').onclick=()=>$('editChat').click()
+$('usageTab').onclick=()=>{
+  if(usage)setUsageScope('chat')
+  else usageScope='chat'
+  selectTab('usage')
+}
 $('filesTab').onclick=()=>selectTab('files')
 $('secretsTab').onclick=()=>selectTab('secrets')
 $('scriptsTab').onclick=()=>selectTab('scripts')
@@ -2798,6 +2799,18 @@ const deDateTimeFormatter=typeof Intl!=='undefined'
   :null
 const fmtDeInt=n=>deIntFormatter?deIntFormatter.format(n):n.toLocaleString('de-DE')
 const fmtDeDateTime=ts=>deDateTimeFormatter?deDateTimeFormatter.format(new Date(ts*1000)):new Date(ts*1000).toLocaleString('de-DE')
+// Some providers include cache reads in inputTokens. Check individual
+// measurements because a chat can switch models between requests.
+function uncachedInputTokens(data){
+  let input=data?.totals?.inputTokens
+  if(!Number.isFinite(input))return null
+  for(const {usage:u} of data.prompts||[]){
+    if(!u?.cachedReadTokens||u.inputTokens<u.cachedReadTokens||!Number.isFinite(u.outputTokens))continue
+    const base=u.inputTokens+(u.cachedWriteTokens||0)+Math.max(u.outputTokens,u.thoughtTokens||0)
+    if(u.totalTokens===base)input-=u.cachedReadTokens
+  }
+  return input
+}
 function formatPromptTokenBreakdown(u){
   if(!u||typeof u!=='object')return []
   const fmt=fmtDeInt
@@ -3025,7 +3038,7 @@ function usageViewNodes(data,p){
   nodes.push(el('small',isChatScope?'AKTUELLER CHAT · '+activeChatName.toUpperCase():'PROJEKT GESAMT'))
   row('Gemessene Token',fmt(data.totals.totalTokens))
   row('Prompts mit Messwert',data.measured+' / '+data.prompts.length)
-  row('Eingabe ohne Cache',fmt(data.totals.inputTokens),cost.inputUsd>0?'≈ '+formatUsd(cost.inputUsd):'')
+  row('Eingabe ohne Cache',fmt(uncachedInputTokens(data)),cost.inputUsd>0?'≈ '+formatUsd(cost.inputUsd):'')
   row('Cache gelesen',fmt(data.totals.cachedReadTokens),cost.cachedReadUsd>0?'≈ '+formatUsd(cost.cachedReadUsd):'')
   row('Cache geschrieben',fmt(data.totals.cachedWriteTokens),cost.cachedWriteUsd>0?'≈ '+formatUsd(cost.cachedWriteUsd):'')
   row('Ausgabe',fmt(data.totals.outputTokens),cost.outputUsd>0?'≈ '+formatUsd(cost.outputUsd):'')
@@ -5484,7 +5497,7 @@ function renderQuickNewChat(){
   if($('regenTitle'))$('regenTitle').hidden=true
   if($('moveChat'))$('moveChat').hidden=true
   $('title').textContent='Neuer Chat'
-  $('tabs').hidden=$('toggle').hidden=true
+  $('title').disabled=$('toggle').hidden=true
   $('status').textContent=''
   $('status').title=''
   $('questionForm').hidden=true
