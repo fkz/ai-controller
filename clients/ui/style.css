@@ -526,9 +526,9 @@ nav{min-height:110px}
 .script-code-preview pre{margin:6px 0 0;padding:10px 12px;background:var(--bg);border:1px solid var(--stroke);border-radius:8px;font:12px/1.45 monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto}
 .secret-pill.target{background:#e8eefc;color:#1d4ed8}
 .secret-pill.auto{background:#fef3c7;color:#92400e}
-.script-grants{flex-direction:column;align-items:stretch;gap:6px}
-.script-grant-rule{padding-top:6px;border-top:1px solid var(--stroke)}
-.script-grant-rule .secret-meta{flex:1 1 160px;min-width:0;gap:4px 6px}
+.script-grants{flex-flow:column nowrap;align-items:stretch;gap:6px}
+.script-grant-rule{display:grid;grid-template-columns:minmax(0,1fr) auto;padding-top:6px;border-top:1px solid var(--stroke)}
+.script-grant-rule .secret-meta{gap:4px 6px}
 .script-grant-rule code{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
 .script-run-panel{flex-basis:100%;margin-top:8px;padding:12px;background:var(--bg);border:1px solid var(--stroke);border-radius:9px;display:flex;flex-direction:column;gap:8px}
 .script-run-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}

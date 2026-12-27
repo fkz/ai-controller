@@ -4491,10 +4491,19 @@ function renderScriptGrants(data,p,activeChatId,chatNameById){
     const title=el('div','','secret-title')
     const scope=cid===null?'Projektstandard':cid===activeChatId?'Nur dieser Chat':'Chat „'+chatNameById.get(cid)+'“'
     title.append(el('strong',entry.name),el('span',scope,'secret-pill '+(cid===null?'granted':'chat-scope')))
-    function revokeButton(label,body){
+    if(approval===false)title.append(el('span',prefixes.length||exactArgs.length?'Sonst mit Rückfrage':'Mit Rückfrage','secret-pill'))
+    row.append(title)
+
+    function addRule(label,body){
+      const args=body.prefix
+      const line=el('div','','script-grant-rule secret-actions')
+      const value=el('div','','secret-meta')
+      value.append(el('span',label,args?'':'secret-pill auto'))
+      for(const arg of args||[])value.append(el('code',JSON.stringify(arg)))
       const revoke=el('button','Entziehen','danger-btn')
       revoke.type='button'
-      revoke.setAttribute('aria-label',label+' für '+entry.name+' ('+scope+') entziehen')
+      const description=args?label+' '+JSON.stringify(args):label
+      revoke.setAttribute('aria-label',description+' für '+entry.name+' ('+scope+') entziehen')
       revoke.onclick=async()=>{
         revoke.disabled=true
         try{
@@ -4503,33 +4512,19 @@ function renderScriptGrants(data,p,activeChatId,chatNameById){
           refresh()
         }catch{revoke.disabled=false}
       }
-      return revoke
-    }
-
-    if(approval===true){
-      const label='Alle Aufrufe ohne Rückfrage'
-      const body=cid===null
-        ? {action:'enable',autoApprove:false}
-        : {action:'chat_approval',chatId:cid,autoApprove:entry.autoApprove?false:null}
-      title.append(el('span',label,'secret-pill auto'),revokeButton(label,body))
-    }
-    if(approval===false)title.append(el('span',prefixes.length||exactArgs.length?'Sonst mit Rückfrage':'Mit Rückfrage','secret-pill'))
-    row.append(title)
-
-    function addRule(args,exact){
-      const line=el('div','','script-grant-rule secret-actions')
-      const label=exact?(args.length?'Exakt':'Ohne Argumente'):'Präfix'
-      const value=el('div','','secret-meta')
-      value.append(el('span',label))
-      for(const arg of args)value.append(el('code',JSON.stringify(arg)))
-      const revoke=revokeButton(label+' '+JSON.stringify(args),{
-        action:exact?'remove_exact':'remove_prefix',prefix:args,...(cid===null?{}:{chatId:cid})
-      })
       line.append(value,revoke)
       row.append(line)
     }
-    for(const args of prefixes)addRule(args,false)
-    for(const args of exactArgs)addRule(args,true)
+
+    if(approval===true){
+      const body=cid===null
+        ? {action:'enable',autoApprove:false}
+        : {action:'chat_approval',chatId:cid,autoApprove:entry.autoApprove?false:null}
+      addRule('Alle Aufrufe ohne Rückfrage',body)
+    }
+    const target=cid===null?{}:{chatId:cid}
+    for(const args of prefixes)addRule('Präfix',{action:'remove_prefix',prefix:args,...target})
+    for(const args of exactArgs)addRule(args.length?'Exakt':'Ohne Argumente',{action:'remove_exact',prefix:args,...target})
     return row
   }
 

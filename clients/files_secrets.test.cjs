@@ -515,6 +515,14 @@ test('renderScriptQuestion supports once, chat, and project approval scopes and 
   assert.doesNotMatch(collectText(enabled),/preview|Analyse|release candidate/)
 
   for(const section of [current,project,others]){
+    for(const card of section.children.slice(1)){
+      assert.equal(findButtons(card.children[0]).length,0)
+      for(const line of card.children.slice(1).filter(node=>findButtons(node).length)){
+        assert.match(line.className,/\bscript-grant-rule\b/)
+        assert.match(line.className,/\bsecret-actions\b/)
+        assert.equal(line.lastChild.textContent,'Entziehen')
+      }
+    }
     for(const button of findButtons(section))await button.onclick()
   }
   assert.deepEqual(JSON.parse(JSON.stringify(sent)),[
