@@ -69,7 +69,7 @@ test('drafts first, then newly created chats, then latest replies within each pr
   )
 })
 
-test('renderTree places drafts at the very top and newly started chats at the top in project and status views',()=>{
+test('renderTree places drafts at the very top and newly started chats at the top in the status overview',()=>{
   const makeEl=(tag,text='',cls='')=>({
     tag,text,cls,hidden:false,disabled:false,dataset:{},attrs:{},children:[],
     append(...items){this.children.push(...items)},
@@ -106,31 +106,10 @@ test('renderTree places drafts at the very top and newly started chats at the to
     newChat(){},
     stamp(node,time){node.append(makeEl('time','t:'+time))}
   })
-  const slice=source.slice(source.indexOf('let byStatus=false'),source.indexOf('const DEFAULT_PLACEHOLDER'))
+  const slice=source.slice(source.indexOf('let groupMore=true'),source.indexOf('const DEFAULT_PLACEHOLDER'))
   vm.runInContext(slice,ctx)
 
-  // Project view: project with draft leads even if another project has a newer reply.
   ctx.renderTree()
-  const projGroups=$('list').children
-  assert.equal(projGroups.length,2)
-  const firstProjHeader=projGroups[0].children[0].children[0]
-  assert.equal(firstProjHeader.children[2].text,'Alpha')
-  assert.ok(firstProjHeader.children.some(ch=>ch.text==='1 Entwurf'&&ch.cls==='draft'))
-  assert.ok(firstProjHeader.children.some(ch=>ch.text==='1 offen'&&ch.cls==='waiting'))
-
-  const alphaChats=projGroups[0].children[1].children.slice(0,-1).map(btn=>btn.cls==='fresh-chat'?btn.children[0].children[0].text:btn.children[0].text)
-  assert.deepEqual(alphaChats,['Mit Entwurf','Neuer Chat','Offen','Alt'])
-
-  // Typing live into the currently selected chat promotes it (and its project) immediately.
-  $('prompt').value='Direkt getippt'
-  draftUpdatedAt.set('p2/b_main',now)
-  ctx.renderTree()
-  assert.equal($('list').children[0].children[0].children[0].children[2].text,'Beta')
-
-  // Status view: Entwürfe first, then Neu, then Aufmerksamkeit (with .waiting), then Aktiv/Für später.
-  $('prompt').value=''
-  draftUpdatedAt.delete('p2/b_main')
-  vm.runInContext('byStatus=true;renderTree()',ctx)
   const summaryButtons=$('summary').children
   assert.deepEqual(summaryButtons.map(b=>b.text),[
     '1 · Entwürfe','1 · Neu','1 · Aufmerksamkeit','0 · Aktiv','0 · Für später'
@@ -151,10 +130,22 @@ test('renderTree places drafts at the very top and newly started chats at the to
   const [more,content]=sections.at(-1).children
   assert.equal(more.children[0].text,'1 × Alpha · 1 × Beta')
   more.onclick()
-  assert.deepEqual(content.children.map(node=>node.tag==='h3'?node.text:node.children[0].text),
-    ['Alpha','Alt','Beta','Hauptchat'])
-  more.onclick()
-  assert.equal(content.hidden,true)
+  assert.equal(content.children[1].children[0].children.at(-1).text,'VM aktiv')
+  assert.equal(content.children[2].children[0].text,'Alt')
+  const dialog=$('projectInfo')
+  dialog.showModal=()=>{dialog.open=true}
+  content.children[1].children[1].onclick()
+  assert.equal($('infoName').textContent,'Alpha')
+  assert.equal($('infoVm').textContent,'VM aktiv')
+  assert.equal($('infoChats').children.length,4)
+  dialog.open=false
+  content.children[1].children[0].onclick()
+  const panel=()=>$('list').children.at(-1).children[1]
+  assert.equal(panel().children[2].cls,'project-row')
+  panel().children[0].children[1].onclick()
+  assert.deepEqual(panel().children.slice(1).map(btn=>btn.children[0].text),['Beta · Hauptchat','Alpha · Alt'])
+  $('list').children.at(-1).children[0].onclick()
+  assert.equal(panel().hidden,true)
 
   assert.deepEqual(summaryButtons.map(b=>b.children[0]?.text),['1 × Alpha','1 × Alpha','1 × Alpha',undefined,undefined])
   projects[1].chats.push({id:'question',progress:{question:true}},{id:'reply',completedAt:now})
@@ -181,7 +172,7 @@ test('renderTree places drafts at the very top and newly started chats at the to
   assert.equal(start.children[1].text,'Alles erledigt')
   for(const button of start.children.at(-1).children)button.onclick()
   assert.deepEqual(clicks,['newVoiceChat','newProject'])
-  assert.equal(read.children[0].text,'3 gelesene Chats')
+  assert.equal(read.children[0].text,'Weitere · 3 gelesene Chats')
   read.children[0].onclick()
   assert.equal(read.children[1].hidden,false)
   $('newVoiceChat').hidden=true
@@ -199,7 +190,7 @@ test('chatButton puts agent name and reply time in one muted meta line',()=>{
     setAttribute(k,v){this.attrs[k]=v}
   })
   const context={
-    current:'one',chatId:()=>'main',byStatus:false,el,select(){},
+    current:'one',chatId:()=>'main',groupMore:true,el,select(){},
     stamp(node,time){
       const label=el('time','t:'+time)
       label.dataset.seconds=time
@@ -454,7 +445,7 @@ test('overview header houses icon actions and toggles collapsible search panel',
   }
   const fields={}
   const $=id=>fields[id]??=makeNode(id)
-  const block=source.slice(source.indexOf('let byStatus=false'),source.indexOf("$('archiveChat').onclick"))
+  const block=source.slice(source.indexOf('let groupMore=true'),source.indexOf("$('archiveChat').onclick"))
   vm.runInNewContext(block,{$,renderTree(){renders++}})
 
   assert.equal($('searchPanel').hidden,true)
@@ -548,7 +539,7 @@ test('read chats older than 1 day are hidden by default, kept when important or 
     current:null,chatId:()=>'main',select(){},newChat(){},
     stamp(node,time){node.append(makeEl('time','t:'+time))}
   })
-  const slice=source.slice(source.indexOf('let byStatus=false'),source.indexOf('const DEFAULT_PLACEHOLDER'))
+  const slice=source.slice(source.indexOf('let groupMore=true'),source.indexOf('const DEFAULT_PLACEHOLDER'))
   vm.runInContext(slice,ctx)
 
   // Unit checks on isOldReadChat
@@ -562,38 +553,6 @@ test('read chats older than 1 day are hidden by default, kept when important or 
   assert.equal(ctx.isOldReadChat(projects[0],projects[0].chats[8],now),false) // archived handled separately
   assert.equal(ctx.isOldReadChat(projects[0],{id:'notime',lastSeq:2},now),false) // missing timestamp not hidden
 
-  // Project view: old read chats hidden by default; Beta still sorts ahead of Gamma by true latest activity.
-  ctx.renderTree()
-  const groups=$('list').children
-  assert.deepEqual(groups.map(g=>g.children[0].children[0].children[2].text),['Alpha','Beta','Gamma'])
-
-  const alphaChildren=groups[0].children[1].children
-  const alphaNames=alphaChildren.filter(c=>c.cls!=='older-toggle'&&c.cls!=='add').map(b=>b.cls==='fresh-chat'?b.children[0].children[0].text:b.children[0].text)
-  assert.deepEqual(alphaNames,['Alt mit Entwurf','Alt leer','Alt ungelesen','Alt aktiv','Alt für später','Heute gelesen'])
-  const alphaToggle=alphaChildren.find(c=>c.cls==='older-toggle')
-  assert.equal(alphaToggle.text,'2 ältere Chats anzeigen')
-
-  const betaChildren=groups[1].children[1].children
-  assert.equal(betaChildren.length,2) // toggle + add
-  assert.equal(betaChildren[0].text,'1 älteren Chat anzeigen')
-  assert.equal(betaChildren[1].cls,'add')
-
-  // Clicking the inline toggle checks #showOlder, lights up search indicator, and reveals older (non-archived) chats.
-  alphaToggle.onclick()
-  assert.equal($('showOlder').checked,true)
-  assert.equal($('toggleSearch').classList.contains('filtered'),true)
-  const alphaShown=$('list').children[0].children[1].children
-  const alphaShownNames=alphaShown.filter(c=>c.cls!=='older-toggle'&&c.cls!=='add').map(b=>b.children[0].text)
-  assert.ok(alphaShownNames.includes('Vor 2 Tagen gelesen')&&alphaShownNames.includes('Vor 5 Tagen gelesen'))
-  assert.ok(!alphaShownNames.includes('Alt archiviert'))
-  const hideToggle=alphaShown.find(c=>c.cls==='older-toggle')
-  assert.equal(hideToggle.text,'Ältere Chats ausblenden')
-
-  // Clicking "Ältere Chats ausblenden" hides them again.
-  hideToggle.onclick()
-  assert.equal($('showOlder').checked,false)
-  assert.equal($('toggleSearch').classList.contains('filtered'),false)
-
   // Searching finds older non-archived chats even when showOlder is unchecked, while still hiding archived chats.
   const searchOlder=ctx.visibleProjects(projects,'vor 2 tagen',false,null,false,now)
   assert.equal(searchOlder.length,1)
@@ -602,7 +561,7 @@ test('read chats older than 1 day are hidden by default, kept when important or 
   assert.equal(searchArchived.length,0)
 
   // Weitere is only in the list and stays expanded across filter updates.
-  vm.runInContext('byStatus=true;renderTree()',ctx)
+  vm.runInContext('renderTree()',ctx)
   assert.ok(!$('summary').children.some(b=>b.text.endsWith('Weitere')))
   const more=()=>$('list').children.at(-1).children
   const [toggle,content]=more()
@@ -694,7 +653,7 @@ test('message search matches chat bodies, renders highlighted snippets and handl
   const timers=[]
   const context=vm.createContext({
     $:id=>id==='chatSearch'?searchInput:{},
-    current:'p1',chatId:()=>'main',byStatus:false,el,select(){},
+    current:'p1',chatId:()=>'main',groupMore:true,el,select(){},
     stamp(node,time){node.append(el('time','t:'+time))},
     config:{url:'https://srv'},
     renderTree(){renders++},

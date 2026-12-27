@@ -531,8 +531,6 @@ function el(tag,text,cls='') {
 }
 const project=()=>projects.find(p=>p.id===current)
 $('menu').onclick=()=>select()
-$('byProject').onclick=()=>{byStatus=false;renderTree()}
-$('byStatus').onclick=()=>{byStatus=true;renderTree()}
 const selectedChats=new Map()
 const chatId=()=>selectedChats.get(current)||'main'
 const draftKey=()=>composingNewChat?'__new__':current+'/'+chatId()
@@ -833,7 +831,7 @@ function renderQuestion(p){
   form.onsubmit=e=>{e.preventDefault();respond('accept')}
 }
 
-let byStatus=false
+let groupMore=true
 let moreChatsOpen=false
 function syncSearchButton(){
   const btn=$('toggleSearch')
@@ -978,7 +976,7 @@ function chatButton({p,c,rank,label,attention,draft},match,query){
   const selected=p.id===current&&c.id===chatId()
   const button=el('button','',selected?'active':'')
   if(selected)button.setAttribute('aria-current','true')
-  button.append(el('span',byStatus&&rank!==5?p.name+' · '+c.name:c.name))
+  button.append(el('span',(rank!==5||!groupMore)?p.name+' · '+c.name:c.name))
   const meta=el('span',c.agent==='antigravity'?'Antigravity':c.agent==='vibe'?'Mistral Vibe':'Codex','meta')
   if(Number.isFinite(c.lastReplyAt)){
     meta.append(' · ')
@@ -1117,25 +1115,24 @@ function idleStart(){
   return panel
 }
 function renderTree(){
+  refreshProjectInfo()
   const list=$('list'), summary=$('summary')
   const query=$('chatSearch').value.trim().toLowerCase(), showArchived=$('showArchived').checked, showOlder=Boolean($('showOlder')?.checked)
   const activeMatches=query&&searchState.query===query?searchState.matches:null
   const searching=Boolean(query&&searchState.query===query&&searchState.loading)
   const ordered=visibleProjects(projects,query,showArchived,activeMatches,showOlder)
-  if(!byStatus)ordered.sort((a,b)=>projectDraftAt(b)-projectDraftAt(a)||latestReply(b)-latestReply(a))
   const groups=ordered.map(p=>p.chats
     .map(c=>chatRow(p,c)).sort(compareChats))
   const matchFor=(p,c)=>activeMatches?.get(p.id+'/'+c.id)||null
-  const signature=JSON.stringify([byStatus,$('newVoiceChat')?.hidden,query,showArchived,showOlder,searching,current,chatId(),[...expanded],[...actions.keys()],
+  if(!groups.some(rows=>rows.some(row=>row.rank===5)))groupMore=true
+  const signature=JSON.stringify([groupMore,$('newVoiceChat')?.hidden,query,showArchived,showOlder,searching,current,chatId(),[...expanded],[...actions.keys()],
     ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,p.hiddenOlder||0,p.olderCount||0,groups[i].map(({c,rank,label,draft,attention,active})=>{
       const m=matchFor(p,c)
       return [c.id,c.name,c.agent,c.lastReplyAt,rank,label,draft,attention,active,m?.count||0,m?.snippet||'']
     })])])
   if(list.dataset.signature===signature)return
   list.dataset.signature=signature
-  $('byProject').setAttribute('aria-pressed',String(!byStatus))
-  $('byStatus').setAttribute('aria-pressed',String(byStatus))
-  summary.hidden=!byStatus
+  summary.hidden=false
   summary.replaceChildren()
   if(query&&!ordered.length){
     list.replaceChildren(el('p',searching?'Suche in Nachrichten …':'Keine Chats gefunden.'))
@@ -1153,122 +1150,134 @@ function renderTree(){
     wrapper.append(button,remove)
     return wrapper
   }
-  if(byStatus){
-    const rows=groups.flat().sort(compareChats)
-    const totalHiddenOlder=ordered.reduce((sum,p)=>sum+(p.hiddenOlder||0),0)
-    const totalOlder=ordered.reduce((sum,p)=>sum+(p.olderCount||0),0)
-    const specs=[
-      {rank:0,title:'Entwürfe',optional:true,cls:'draft'},
-      {rank:1,title:'Neu',optional:true},
-      {rank:2,title:'Aufmerksamkeit',cls:'waiting'},
-      {rank:3,title:'Aktiv'},
-      {rank:4,title:'Für später'},
-      {rank:5,title:'Weitere'}
-    ]
-    if(showArchived)specs.push({rank:6,title:'Archiviert'})
-    const idle=!query&&!showArchived&&rows.every(row=>row.rank===5)
-    const sections=[]
-    if(idle){
-      summary.hidden=true
-      sections.push(idleStart())
-    }
-    for(const {rank,title,optional,cls} of specs){
-      if(idle&&rank!==5)continue
-      const matches=rows.filter(row=>row.rank===rank)
-      if(optional&&!matches.length)continue
-      const heading=matches.length+' · '+title
-      const section=el('div','','children')
-      if(rank===5){
-        const older=query?null:olderToggleButton(totalHiddenOlder,totalOlder,showOlder)
-        if(!matches.length&&!older)continue
-        const byProject=new Map()
-        for(const row of matches){
-          if(!byProject.has(row.p))byProject.set(row.p,[])
-          byProject.get(row.p).push(row)
-        }
-        const groups=[...byProject].sort(([a],[b])=>a.name.localeCompare(b.name,'de',{numeric:true}))
-        const readLabel=matches.length===1?'1 gelesener Chat':matches.length+' gelesene Chats'
-        const toggle=el('button',idle?(matches.length?readLabel:'Ältere Chats'):heading,'more-chats')
-        const detail=groups.map(([p,chats])=>chats.length+' × '+p.name).join(' · ')
-        if(detail)toggle.append(el('span',detail))
-        const content=el('div','')
-        const update=()=>{
-          toggle.setAttribute('aria-expanded',String(moreChatsOpen))
-          content.hidden=!moreChatsOpen
-          if(moreChatsOpen&&!content.children.length){
-            for(const [p,chats] of groups){
-              content.append(el('h3',p.name,'more-project'),...chats.map(renderChatButton))
-            }
-            if(older)content.append(older)
-          }
-        }
-        toggle.onclick=()=>{moreChatsOpen=!moreChatsOpen;update()}
-        update()
-        section.append(toggle,content)
-        sections.push(section)
-        continue
-      }
-      const counts=new Map()
-      for(const {p} of matches)counts.set(p,(counts.get(p)||0)+1)
-      const jump=el('button',heading,cls||'')
-      if(!matches.length){
-        jump.className+=' empty-status'
-        section.className+=' empty-status'
-      }
-      const parts=Array.from(counts,([p,n])=>n+' × '+p.name)
-      const detail=parts.join(' · ')
-      if(detail)jump.append(el('span',detail))
-      jump.title=detail
-      jump.onclick=()=>section.scrollIntoView({block:'start'})
-      summary.append(jump)
-      section.append(el('h3',heading),...matches.map(renderChatButton))
-      sections.push(section)
-    }
-    list.replaceChildren(...sections)
-    return
+  const rows=groups.flat().sort(compareChats)
+  const totalHiddenOlder=ordered.reduce((sum,p)=>sum+(p.hiddenOlder||0),0)
+  const totalOlder=ordered.reduce((sum,p)=>sum+(p.olderCount||0),0)
+  const specs=[
+    {rank:0,title:'Entwürfe',optional:true,cls:'draft'},
+    {rank:1,title:'Neu',optional:true},
+    {rank:2,title:'Aufmerksamkeit',cls:'waiting'},
+    {rank:3,title:'Aktiv'},
+    {rank:4,title:'Für später'},
+    {rank:5,title:'Weitere'}
+  ]
+  if(showArchived)specs.push({rank:6,title:'Archiviert'})
+  const idle=!query&&!showArchived&&rows.every(row=>row.rank===5)
+  const sections=[]
+  if(idle){
+    summary.hidden=true
+    sections.push(idleStart())
   }
-  const nodes=ordered.map((item,i)=>{
-    const group=el('div','')
-    const open=!!query||expanded.has(item.id)
-    const b=el('button','','project')
-    const rows=groups[i]
-    const draftCount=rows.filter(r=>r.draft).length
-    const attention=rows.filter(r=>r.attention).length
-    const running=rows.filter(r=>r.active).length
-    b.setAttribute('aria-expanded',String(open))
-    b.append(el('b','❯'),el('i','',item.status),el('span',item.name))
-    if(draftCount)b.append(el('time',draftCount===1?'1 Entwurf':draftCount+' Entwürfe','draft'))
-    if(attention)b.append(el('time',attention+' offen','waiting'))
-    if(running)b.append(el('time',running+' aktiv'))
-    b.disabled=!!query
-    b.onclick=()=>{
-      if(open)expanded.delete(item.id)
-      else expanded.add(item.id)
-      renderTree()
+  for(const {rank,title,optional,cls} of specs){
+    if(idle&&rank!==5)continue
+    const matches=rows.filter(row=>row.rank===rank)
+    if(optional&&!matches.length)continue
+    const heading=matches.length+' · '+title
+    const section=el('div','','children')
+    if(rank===5){
+      const older=query?null:olderToggleButton(totalHiddenOlder,totalOlder,showOlder)
+      if(!ordered.length)continue
+      const byProject=new Map(ordered.map(p=>[p,[]]))
+      for(const row of matches){
+        byProject.get(row.p).push(row)
+      }
+      const groups=[...byProject].sort(([a],[b])=>a.name.localeCompare(b.name,'de',{numeric:true}))
+      const readLabel=matches.length===1?'1 gelesener Chat':matches.length+' gelesene Chats'
+      const toggle=el('button',idle&&matches.length?'Weitere · '+readLabel:heading,'more-chats')
+      const detail=groups.filter(([,chats])=>chats.length).map(([p,chats])=>chats.length+' × '+p.name).join(' · ')
+      if(detail)toggle.append(el('span',detail))
+      const content=el('div','')
+      const update=()=>{
+        toggle.setAttribute('aria-expanded',String(moreChatsOpen))
+        content.hidden=!moreChatsOpen
+        if(moreChatsOpen&&!content.children.length){
+          const views=el('div','','views')
+          for(const [label,grouped] of [['Nach Projekt',true],['Zuletzt aktiv',false]]){
+            const choice=el('button',label)
+            choice.setAttribute('aria-pressed',String(grouped===groupMore))
+            choice.disabled=!grouped&&!matches.length
+            choice.onclick=()=>{groupMore=grouped;renderTree()}
+            views.append(choice)
+          }
+          content.append(views)
+          if(groupMore){
+            for(const [p,chats] of groups){
+              const header=el('div','','project-row')
+              const open=expanded.has(p.id)
+              const button=el('button','','project')
+              button.setAttribute('aria-expanded',String(open))
+              button.append(el('b','❯'),el('i','',p.status),el('span',p.name+' ('+chats.length+')'),el('small',vmLabel(p)))
+              button.onclick=()=>{
+                if(open)expanded.delete(p.id)
+                else expanded.add(p.id)
+                renderTree()
+              }
+              const info=el('button','Details','info')
+              info.setAttribute('aria-label','Projektdetails für '+p.name)
+              info.onclick=()=>openProjectInfo(p.id)
+              header.append(button,info)
+              content.append(header)
+              if(open){
+                const add=el('button','＋ Neuer Chat','add')
+                add.disabled=!!(p.exclusive||actions.has(p.id))
+                add.onclick=()=>newChat(p.id)
+                content.append(...chats.map(renderChatButton),add)
+              }
+            }
+          }else content.append(...matches.map(renderChatButton))
+          if(older)content.append(older)
+        }
+      }
+      toggle.onclick=()=>{moreChatsOpen=!moreChatsOpen;update()}
+      update()
+      section.append(toggle,content)
+      sections.push(section)
+      continue
     }
-    const header=el('div','','project-row')
-    const plus=el('button','＋','add')
-    plus.title='Neuer Chat in „'+item.name+'“'
-    plus.setAttribute('aria-label',plus.title)
-    plus.disabled=!!(item.exclusive||actions.has(item.id))
-    plus.onclick=()=>newChat(item.id)
-    header.append(b,plus)
-    group.append(header)
-    if(!open)return group
-    const children=el('div','','children')
-    children.append(...rows.map(renderChatButton))
-    if(!query){
-      const toggle=olderToggleButton(item.hiddenOlder||0,item.olderCount||0,showOlder)
-      if(toggle)children.append(toggle)
+    const counts=new Map()
+    for(const {p} of matches)counts.set(p,(counts.get(p)||0)+1)
+    const jump=el('button',heading,cls||'')
+    if(!matches.length){
+      jump.className+=' empty-status'
+      section.className+=' empty-status'
     }
-    const add=el('button','＋ Neuer Chat','add')
-    add.disabled=plus.disabled
-    add.onclick=plus.onclick
-    children.append(add)
-    group.append(children)
-    return group
-  })
-  list.replaceChildren(...nodes)
+    const parts=Array.from(counts,([p,n])=>n+' × '+p.name)
+    const detail=parts.join(' · ')
+    if(detail)jump.append(el('span',detail))
+    jump.title=detail
+    jump.onclick=()=>section.scrollIntoView({block:'start'})
+    summary.append(jump)
+    section.append(el('h3',heading),...matches.map(renderChatButton))
+    sections.push(section)
+  }
+  list.replaceChildren(...sections)
+}
+
+function vmLabel(p){
+  return ({running:'VM aktiv',starting:'VM startet',stopping:'VM stoppt',off:'VM aus',deleting:'Wird gelöscht'})[p.status]||p.status||'VM unbekannt'
+}
+function openProjectInfo(id){
+  const dialog=$('projectInfo')
+  dialog.dataset.pid=id
+  dialog.showModal()
+  refreshProjectInfo()
+}
+function refreshProjectInfo(){
+  const dialog=$('projectInfo')
+  if(!dialog.open)return
+  const p=projects.find(item=>item.id===dialog.dataset.pid)
+  if(!p)return dialog.close()
+  $('infoName').textContent=p.name
+  $('infoVm').textContent=vmLabel(p)
+  $('infoModel').textContent=[p.agent,p.model].filter(Boolean).join(' · ')
+  const chats=(p.chats||[]).filter(c=>!c.archived).map(c=>chatRow(p,c)).sort(compareChats)
+  $('infoChats').replaceChildren(...chats.map(row=>{
+    const button=el('button',row.c.name)
+    if(row.label)button.append(el('small',row.label))
+    button.onclick=()=>{dialog.close();select(id,row.c.id)}
+    return button
+  }))
+  if(!chats.length)$('infoChats').textContent='Keine Chats außerhalb des Archivs.'
 }
 
 const DEFAULT_PLACEHOLDER='Aufgabe eingeben …'
@@ -1392,7 +1401,7 @@ function render(){
     moveBtn.hidden=!canShowMove
     moveBtn.disabled=moveBusy
   }
-  $('title').textContent=p&&inChat&&chat?chat.name:p?.name||'Projekte'
+  $('title').textContent=p&&inChat&&chat?chat.name:p?.name||'Status'
   $('title').disabled=$('toggle').hidden=!p
   $('feed').dataset.agent=chat?.agent||p?.agent||'codex'
   $('feed').classList.toggle('files-mode',!!p&&files)
