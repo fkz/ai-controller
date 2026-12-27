@@ -743,6 +743,7 @@ function select(id,cid) {
     }
   }
   refresh()
+  if(!id)loadOverviewLimits()
 }
 function renderQuestion(p){
   const form=$('questionForm'), q=selectedChat()?.progress?.question
@@ -2612,6 +2613,20 @@ function formatReset(resetsAt,now=Date.now()){
   const dayStr=date.toLocaleDateString('de-DE',{weekday:'short',day:'2-digit',month:'2-digit'})
   return 'Reset '+dayStr+', '+clock+' (in '+(days===1?'1 Tag':days+' Tagen')+')'
 }
+function quotaPercent(win){
+  return Number.isFinite(win.usedPercent)?Math.max(0,Math.min(100,Math.round(win.usedPercent))):null
+}
+function quotaLevel(pct){
+  return pct>=90?'high':pct>=70?'warn':''
+}
+function quotaBar(pct){
+  const level=quotaLevel(pct)
+  const bar=el('span','','quota-bar')
+  const fill=el('span','','quota-fill'+(level?' '+level:''))
+  fill.style.width=pct+'%'
+  bar.append(fill)
+  return bar
+}
 function providerCard(title,info,now=Date.now()){
   const card=el('div','','quota-card')
   const head=el('div','','quota-head')
@@ -2635,24 +2650,18 @@ function providerCard(title,info,now=Date.now()){
   const showGroupTitles=groups.length>1||(groups.length===1&&groups[0].name&&groups[0].name!=='Codex'&&groups[0].name!=='Antigravity')
   for(const group of groups){
     const box=el('div','','quota-group')
-    if(showGroupTitles&&group.name)box.append(el('div',group.name,'quota-group-title'))
+    if(showGroupTitles&&group.name&&group.name!==title)box.append(el('div',group.name,'quota-group-title'))
     if(group.description)box.append(el('p',group.description,'quota-note'))
     for(const win of group.windows||[]){
       const item=el('div','','quota-window')
       const row=el('div','','quota-row')
       row.append(el('span',win.label||'Kontingent'))
-      const pct=Number.isFinite(win.usedPercent)?Math.max(0,Math.min(100,Math.round(win.usedPercent))):null
-      const level=pct==null?'':pct>=90?'high':pct>=70?'warn':''
+      const pct=quotaPercent(win)
+      const level=quotaLevel(pct)
       const value=win.disabled?'Deaktiviert':pct!=null?pct+' % verbraucht':win.remainingAmount!=null?win.remainingAmount.toLocaleString('de-DE')+' übrig':'–'
       row.append(el('b',value,level))
       item.append(row)
-      if(pct!=null&&!win.disabled){
-        const bar=el('div','','quota-bar')
-        const fill=el('div','','quota-fill'+(level?' '+level:''))
-        fill.style.width=pct+'%'
-        bar.append(fill)
-        item.append(bar)
-      }
+      if(pct!=null&&!win.disabled)item.append(quotaBar(pct))
       const reset=formatReset(win.resetsAt,now)
       if(reset)item.append(el('time',reset))
       if(win.description)item.append(el('p',win.description,'quota-note'))
@@ -2694,7 +2703,63 @@ function limitsNodes(onRefresh,withHeading=false,now=Date.now()){
   }
   return [section]
 }
+function budgetPeriod(win){
+  const label=win.label?.split(' · ').pop()
+  if(win.windowMins===300||label==='5-Stunden-Fenster')return '5 h'
+  if(win.windowMins===10080||label==='Wochenfenster')return 'Woche'
+  return null
+}
+function budgetSummary(data){
+  const summary=[]
+  for(const [provider,name] of [[data?.chatgpt,'Codex'],[data?.antigravity,'Antigravity'],[data?.vibe,'Mistral Vibe']]){
+    if(provider?.state!=='connected')continue
+    for(const group of provider.groups||[]){
+      let highest=null
+      for(const win of group.windows||[]){
+        const pct=quotaPercent(win)
+        if(win.disabled||pct==null)continue
+        const period=budgetPeriod(win)
+        if(!period)continue
+        const used=Number.isFinite(win.usedPercentExact)?win.usedPercentExact:win.usedPercent
+        if(!highest||used>highest.used)highest={name:group.name||name,period,used,pct}
+      }
+      if(highest)summary.push(highest)
+    }
+  }
+  // Preserve the usual order unless more than two rows would be needed.
+  if(summary.length>4)summary.sort((a,b)=>b.used-a.used)
+  return summary.slice(0,4)
+}
+function budgetWindow({name,period,pct}){
+  const item=el('span','','budget-window')
+  const row=el('span','','quota-row')
+  const duration=el('span',period,'budget-period')
+  row.append(el('span',name,'budget-name'),duration)
+  if(period==='Woche'){
+    duration.className+=' budget-week'
+    row.append(el('span','7 T.','budget-period budget-short'))
+  }
+  row.append(el('b',pct+' %',quotaLevel(pct)))
+  item.append(row,quotaBar(pct))
+  return item
+}
+function renderBudget(){
+  const data=limitsOrigin===config?limitsData:null
+  const summary=budgetSummary(data)
+  const box=$('budgetWindows')
+  if(summary.length&&!limitsError){
+    box.replaceChildren(...summary.map(budgetWindow))
+    return
+  }
+  const failed=limitsError||[data?.chatgpt,data?.antigravity,data?.vibe].some(p=>p?.state==='error')
+  const note=limitsLoading?'Wird geladen …':failed?'Verbrauch derzeit nicht verfügbar':'Keine 5-Stunden- oder Wochenwerte verfügbar'
+  box.replaceChildren(el('span',note,'budget-note'))
+}
+function loadOverviewLimits(){
+  if(!current&&!composingNewChat&&!document.hidden)return loadLimits()
+}
 function renderLimitsDialog(){
+  renderBudget()
   if($('sections').open&&$('sectionLimits').open){
     $('sectionLimitsContent').replaceChildren(...limitsNodes(()=>loadLimits(true),true))
   }
@@ -2710,13 +2775,15 @@ function resetLimitsCache(){
   limitsLoadedAt=0
   limitsData=null
   limitsError=''
+  limitsRequest=null
+  limitsLoading=false
+  renderBudget()
 }
 async function loadLimits(force=false){
   if(!config)return
   if(limitsOrigin!==config){
     limitsOrigin=config
     resetLimitsCache()
-    limitsRequest=null
   }
   if(limitsRequest&&!force)return
   if(!force&&limitsData&&Date.now()-limitsLoadedAt<60000){
@@ -2776,6 +2843,8 @@ async function manageLogin(){
   }catch(e){if(config===origin){$('accountProblem').textContent=e.message;$('accountProblem').hidden=false}}
   finally{if(accountRequest===task)accountRequest=null;render()}
 }
+document.addEventListener('visibilitychange',loadOverviewLimits)
+$('connection').addEventListener('close',loadOverviewLimits)
 $('account').onclick=manageLogin
 $('verify').onclick=()=>transport({login:true})
 function selectTab(tab){
@@ -5172,7 +5241,6 @@ wideSettings.addEventListener('change',()=>{
   if(config&&$('connection').open)selectSettings(settingsSection)
 })
 $('settings').onclick=()=>openSettings(null)
-$('cronJobsBtn').onclick=()=>{openSettings('cronSettings');loadServerCron()}
 $('settingsBack').onclick=()=>selectSettings(null)
 $('versionsTab').onclick=()=>selectSettings('versions')
 $('connectionTab').onclick=()=>selectSettings('connect')

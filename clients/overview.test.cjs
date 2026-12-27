@@ -457,10 +457,14 @@ test('available auth methods filter selectors and empty chat picker switches age
 
 test('overview header houses icon actions and toggles collapsible search panel',()=>{
   const html=require('node:fs').readFileSync(__dirname+'/ui/index.html','utf8')
-  const head=html.slice(html.indexOf('<div class="aside-head">'),html.indexOf('<div class="views">'))
-  for(const id of ['newProject','toggleSearch','limits','settings']){
+  const head=html.slice(html.indexOf('<div class="aside-head">'),html.indexOf('<div id="searchPanel"'))
+  for(const id of ['newProject','newVoiceChat','toggleSearch','settings']){
     assert.ok(head.includes('id="'+id+'"'),id+' should be in aside-head')
   }
+  assert.doesNotMatch(head,/class="brand"|class="logo"|id="limits"|id="cronJobsBtn"/)
+  assert.match(head,/>Neuer Chat<\/span>/)
+  assert.match(html,/id="cronSettingsTab"/)
+  assert.match(html,/<nav id="list"><\/nav>\s*<button id="limits".*aria-controls="limitsDialog"/)
   const panel=html.slice(html.indexOf('<div id="searchPanel" hidden>'),html.indexOf('<div id="summary"'))
   assert.ok(panel.includes('id="chatSearch"')&&panel.includes('id="showOlder"')&&panel.includes('id="showArchived"'))
 

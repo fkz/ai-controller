@@ -90,3 +90,86 @@ test('loadLimits caches for 60s, refreshes on demand and updates open dialog',as
   await ctx.loadLimits(true)
   assert.deepEqual(calls,['/limits','/limits?refresh=1'])
 })
+
+test('start screen shows the higher usage and shares all cached windows with details',async()=>{
+  const calls=[]
+  const {ctx,$}=loadHelpers({
+    document:{hidden:false},composingNewChat:false,
+    request:async path=>{
+      calls.push(path)
+      return {chatgpt:{state:'connected',groups:[{name:'Codex',windows:[
+        {label:'5-Stunden-Fenster',usedPercent:99,disabled:true},
+        {label:'5-Stunden-Fenster',usedPercent:0,resetsAt:Date.now()/1000+3600},
+        {label:'Wochenfenster',usedPercent:92.1},
+        {label:'Monatsfenster',usedPercent:98}
+      ]}]}}
+    }
+  })
+  ctx.current='p1'
+  await ctx.loadOverviewLimits()
+  ctx.current=null
+  ctx.document.hidden=true
+  await ctx.loadOverviewLimits()
+  ctx.document.hidden=false
+  ctx.composingNewChat=true
+  await ctx.loadOverviewLimits()
+  assert.deepEqual(calls,[])
+  ctx.composingNewChat=false
+  await ctx.loadOverviewLimits()
+  await ctx.loadOverviewLimits()
+  const windows=$('budgetWindows').children
+  assert.equal(windows.length,1)
+  const [name,period,shortPeriod,value]=windows[0].children[0].children
+  assert.equal(shortPeriod.text,'7 T.')
+  assert.equal(name.text,'Codex')
+  assert.equal(period.text,'Woche')
+  assert.equal(value.text,'92 %')
+  assert.equal(windows[0].children[1].children[0].cls,'quota-fill high')
+  $('limits').onclick()
+  assert.equal($('limitsDialog').open,true)
+  const group=$('limitsContent').children[0].children[0].children[1]
+  assert.equal(group.children.length,4)
+  assert.match(group.children[1].children[2].text,/^Reset /)
+  assert.deepEqual(calls,['/limits'])
+})
+
+test('budget skips missing percentages and clears values after errors or a server change',async()=>{
+  const {ctx,$}=loadHelpers({
+    request:async()=>({
+      chatgpt:{state:'disconnected'},
+      antigravity:{state:'connected',groups:[{windows:[{remainingAmount:12}]}]},
+      vibe:{state:'connected',groups:[{windows:[{label:'Wochenfenster',usedPercent:75}]}]}
+    })
+  })
+  await ctx.loadLimits()
+  assert.equal($('budgetWindows').children[0].children[0].children[0].text,'Mistral Vibe')
+  assert.equal($('budgetWindows').children[0].children[1].children[0].style.width,'75%')
+  ctx.request=async()=>{throw new Error('offline')}
+  await ctx.loadLimits(true)
+  assert.match($('budgetWindows').children[0].text,/nicht verfügbar/)
+  ctx.config={url:'https://b'}
+  ctx.request=async()=>({chatgpt:{state:'disconnected'}})
+  await ctx.loadLimits()
+  assert.match($('budgetWindows').children[0].text,/Keine 5-Stunden-/)
+})
+
+test('budget compares each quota independently and caps the overview at four groups',()=>{
+  const {ctx}=loadHelpers()
+  const data={
+    chatgpt:{state:'connected',groups:[{name:'Codex',windows:[
+      {windowMins:300,usedPercent:60,usedPercentExact:60.4},
+      {windowMins:10080,usedPercent:60,usedPercentExact:60.1}
+    ]}]},
+    antigravity:{state:'connected',groups:[
+      {name:'Gemini',windows:[{label:'Wochenfenster',usedPercent:19},{label:'5-Stunden-Fenster',usedPercent:73}]},
+      {name:'Claude & GPT',windows:[{label:'Partner · Wochenfenster',usedPercent:0}]}
+    ]},
+    vibe:{state:'connected',groups:[{name:'Vibe',windows:[{label:'Wochenfenster',usedPercent:38},{label:'Monatsfenster',usedPercent:86}]}]}
+  }
+  assert.deepEqual(Array.from(ctx.budgetSummary(data),g=>[g.name,g.period,g.pct]),[
+    ['Codex','5 h',60],['Gemini','5 h',73],['Claude & GPT','Woche',0],['Vibe','Woche',38]
+  ])
+  data.chatgpt.groups.push({name:'Spark',windows:[{label:'5-Stunden-Fenster',usedPercent:96}]})
+  assert.deepEqual(Array.from(ctx.budgetSummary(data),g=>g.name),['Spark','Gemini','Codex','Vibe'])
+  assert.equal(ctx.budgetPeriod({label:'15-Stunden-Fenster'}),null)
+})

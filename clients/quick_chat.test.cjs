@@ -46,7 +46,7 @@ function makeNode(tag='div',text='',cls=''){
 }
 
 test('markup includes voice new-chat button, moveChat button, move dialog and defaults settings panel',()=>{
-  const head=html.slice(html.indexOf('<div class="aside-head">'),html.indexOf('<div class="views">'))
+  const head=html.slice(html.indexOf('<div class="aside-head">'),html.indexOf('<div id="searchPanel"'))
   assert.ok(head.includes('id="newProject"'))
   assert.ok(head.includes('id="newVoiceChat"'))
   assert.ok(html.includes('id="moveChat"'))
