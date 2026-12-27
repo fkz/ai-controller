@@ -778,19 +778,30 @@ fi"""
         configure_ipv6(p)
     if archive:
         _report("unpack")
-        with archive.open("rb") as f:
-            subprocess.run(
-                ssh(
-                    p,
-                    "cd /home/runner && runuser -u runner -- tar xzf - --no-same-owner",
-                ),
-                stdin=f,
-                check=True,
-                timeout=7200,
-            )
+        command = "cd /home/runner && runuser -u runner -- tar xzf - --no-same-owner"
+        with worker_pipe(p, command, stdin=subprocess.PIPE) as proc:
+            with proc.stdin:
+                archive(proc.stdin)
 
 
-def backup(p, folder):
+@contextlib.contextmanager
+def worker_pipe(p, command, **pipes):
+    args = ssh(p, command)
+    with subprocess.Popen(args, **pipes) as proc:
+        timer = threading.Timer(7200, proc.kill)
+        timer.start()
+        try:
+            yield proc
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, args)
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                proc.kill()
+
+
+@contextlib.contextmanager
+def backup(p):
     # Stop leftover user processes before copying SQLite journals and workspace.
     cmd = """set -e
 # Allow writers to flush before forcing termination. Never archive live writers.
@@ -812,8 +823,8 @@ fi
 cd /home/runner
 runuser -u runner -- mkdir -p worktrees .gemini .agy-chats .vibe-chats
 runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' --exclude='antigravity-oauth-token*' --exclude='.vibe-chats/*/.env*' --exclude='oidc_tokens*' --exclude='mcp_oauth_tokens*' --exclude='auth_mechanism.json' -czf - workspace worktrees .codex .gemini .agy-chats .vibe-chats"""
-    with (folder / "state.tgz").open("wb") as f:
-        subprocess.run(ssh(p, cmd), stdout=f, check=True, timeout=7200)
+    with worker_pipe(p, cmd, stdout=subprocess.PIPE) as proc:
+        yield proc.stdout
 
 
 def directory(chat_id):

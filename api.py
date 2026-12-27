@@ -33,7 +33,6 @@ import usage
 import shutil
 import sqlite3
 import subprocess
-import tempfile
 import threading
 import time
 import urllib.error
@@ -2312,66 +2311,58 @@ def start(p):
 
     storage.check_config()
     worker.secret("hcloud")
-    with tempfile.TemporaryDirectory() as work, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        restore_future = (
-            pool.submit(storage.restore, Path(work), p["snapshot"])
-            if p.get("snapshot")
-            else None
-        )
-        phase(p, "start")
-        fresh = p["status"] == "off"
-        if fresh:
-            p.update(instance=uuid.uuid4().hex, vm=None)
-            checkpoint("starting")
-            try:
-                server = worker.create(p)
-            except Exception as exc:
-                if (
-                    isinstance(exc, ValueError)
-                    or (isinstance(exc, worker.CloudError) and 400 <= exc.status < 500)
-                    or (isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500)
-                ):
-                    for k in ("instance", "vm", "ip", "ipv6", "from_snapshot"):
-                        p.pop(k, None)
-                    checkpoint("off")
-                raise
-        else:
-            server = worker.find(p)
-            if not server:
-                raise Conflict("No VM found. Check Hetzner, then POST /stop to reset.")
-        p["vm"] = server["id"]
+    phase(p, "start")
+    fresh = p["status"] == "off"
+    if fresh:
+        p.update(instance=uuid.uuid4().hex, vm=None)
         checkpoint("starting")
-        at = (
-            datetime.fromisoformat(server["created"]).timestamp()
-            if server.get("created")
-            else time.time()
-        )
-        event(p, dict(vmEvent="start", vm=p["vm"], at=at))
-        nixos = worker.is_nixos(worker.specs.get(p["id"]))
-        from_snapshot = bool(p.get("from_snapshot"))
         try:
-            p["ip"] = worker.address(p, server)
-            checkpoint("starting")
-            _log_vm_start(p, server, fresh=fresh, from_snapshot=from_snapshot)
-            need_install = nixos and fresh and not from_snapshot
-            phase(p, "bootstrap" if need_install else ("boot" if nixos else "setup"))
-            with worker.track_progress(lambda step: phase(p, step)):
-                if need_install:
-                    worker.install(p)
-                if restore_future is not None and not restore_future.done():
-                    phase(p, "restore")
-                archive = restore_future.result() if restore_future is not None else None
-                worker.ready(p, archive)
-        except Exception:
-            # Never repeat a disk write on a recovered or existing server.
-            if nixos and fresh:
-                stop(p)
+            server = worker.create(p)
+        except Exception as exc:
+            if (
+                isinstance(exc, ValueError)
+                or (isinstance(exc, worker.CloudError) and 400 <= exc.status < 500)
+                or (isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500)
+            ):
+                for k in ("instance", "vm", "ip", "ipv6", "from_snapshot"):
+                    p.pop(k, None)
+                checkpoint("off")
             raise
-        p.pop("from_snapshot", None)
-        checkpoint("running")
-        if p.get("secrets"):
-            phase(p, "secrets")
-            sync_project_secrets(p)
+    else:
+        server = worker.find(p)
+        if not server:
+            raise Conflict("No VM found. Check Hetzner, then POST /stop to reset.")
+    p["vm"] = server["id"]
+    checkpoint("starting")
+    at = (
+        datetime.fromisoformat(server["created"]).timestamp()
+        if server.get("created")
+        else time.time()
+    )
+    event(p, dict(vmEvent="start", vm=p["vm"], at=at))
+    nixos = worker.is_nixos(worker.specs.get(p["id"]))
+    from_snapshot = bool(p.get("from_snapshot"))
+    try:
+        p["ip"] = worker.address(p, server)
+        checkpoint("starting")
+        _log_vm_start(p, server, fresh=fresh, from_snapshot=from_snapshot)
+        need_install = nixos and fresh and not from_snapshot
+        phase(p, "bootstrap" if need_install else ("boot" if nixos else "setup"))
+        with worker.track_progress(lambda step: phase(p, step)):
+            if need_install:
+                worker.install(p)
+            archive = storage.restore(p["snapshot"]) if p.get("snapshot") else None
+            worker.ready(p, archive)
+    except Exception:
+        # Never repeat a disk write on a recovered or existing server.
+        if nixos and fresh:
+            stop(p)
+        raise
+    p.pop("from_snapshot", None)
+    checkpoint("running")
+    if p.get("secrets"):
+        phase(p, "secrets")
+        sync_project_secrets(p)
 
 
 def reconcile_missing_vm(p):
@@ -2405,11 +2396,10 @@ def stop(p):
             save_vm(p, "off")
             return
     if p["status"] != "deleting":
-        with tempfile.TemporaryDirectory() as work:
-            folder = Path(work)
-            worker.backup(p, folder)
-            p["snapshot"] = storage.publish(folder, p, history(p))
-            save_vm(p, "deleting")
+        with worker.backup(p) as source:
+            snapshot = storage.publish(source, p, history(p))
+        p["snapshot"] = snapshot
+        save_vm(p, "deleting")
     worker.remove(p)
     finish_stop(p)
 

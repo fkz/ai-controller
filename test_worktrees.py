@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock
 
 import storage
 import worker
@@ -40,7 +41,8 @@ class Worktrees(unittest.TestCase):
             self.assertEqual((b / "demo/file").read_text(), "base")
             self.assertEqual((repo / "file").read_text(), "main")
             run("tar", "czf", "state.tgz", "workspace", "worktrees")
-            files = storage.index(root)
+            with (root / "state.tgz").open("rb") as source:
+                files = storage.index(MagicMock(), "snapshot", source, {})
             self.assertIn("worktrees/aaa/demo/file", files)
             self.assertFalse(any(".git" in path for path in files))
             main.rename(root / "old")

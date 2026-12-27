@@ -5,7 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+import contextlib
+import io
+import socket
+import select
 import subprocess
 import tarfile
 import tempfile
@@ -22,7 +25,7 @@ def check_config():
         raise ValueError("Set STORAGE_BOX=user@host")
 
 
-def transfer(folder, commands):
+def ssh_options():
     check_config()
     options = []
     if "CREDENTIALS_DIRECTORY" in os.environ:
@@ -34,10 +37,14 @@ def transfer(folder, commands):
             + os.environ["CREDENTIALS_DIRECTORY"]
             + "/known-hosts",
         ]
+    return options
+
+
+def transfer(folder, commands):
     subprocess.run(
         [
             "sftp",
-            *options,
+            *ssh_options(),
             "-q",
             "-oStrictHostKeyChecking=yes",
             "-oBatchMode=yes",
@@ -71,64 +78,144 @@ def fetch(folder, remote, name, expected):
     return path
 
 
-def index(folder):
-    # Never extract worker-supplied paths on the controller.
+class SubsystemSocket:
+    """Expose the channel methods Paramiko uses and preserve socket timeouts."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.send = sock.send
+        self.recv = sock.recv
+        self.close = sock.close
+
+
+    def recv_ready(self):
+        return bool(select.select([self.sock], [], [], 0)[0])
+
+    def get_name(self):
+        return "storage-box"
+
+
+@contextlib.contextmanager
+def session():
+    # Keep OpenSSH's credential handling and host-key checks. Paramiko only
+    # speaks the SFTP subsystem protocol over the already authenticated pipe.
+    from paramiko import SFTPClient
+
+    command = ["ssh", *ssh_options(), "-oStrictHostKeyChecking=yes",
+               "-oBatchMode=yes", "-oConnectTimeout=12", "-oServerAliveInterval=20",
+               "-p", "23", "-s", BOX, "sftp"]
+    local, remote = socket.socketpair()
+    with local, remote, subprocess.Popen(command, stdin=remote, stdout=remote) as proc:
+        remote.close()
+        local.settimeout(120)
+        try:
+            with SFTPClient(SubsystemSocket(local)) as client:
+                yield client
+            local.close()
+            proc.wait(timeout=30)
+            if proc.returncode:
+                raise subprocess.CalledProcessError(proc.returncode, command)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+CHUNK = 256 * 1024
+
+
+class CopyReader:
+    def __init__(self, source, output=None):
+        self.source = source
+        self.output = output
+        self.hash = hashlib.sha256()
+
+    def read(self, size):
+        data = self.source.read(size)
+        if data:
+            self.hash.update(data)
+            if self.output is not None:
+                self.output.write(data)
+        return data
+
+    def finish(self):
+        while self.read(CHUNK):
+            pass
+        return self.hash.hexdigest()
+
+
+def upload(box, path, source):
+    with box.open(path, "wb", bufsize=CHUNK) as out:
+        out.set_pipelined(True)
+        return CopyReader(source, out).finish()
+
+
+def index(box, dest, stream, checks):
     files = {}
-    with tarfile.open(folder / "state.tgz", "r|gz") as archive:
+    # Only generated names reach SFTP. Buffer small entries to skip duplicate
+    # uploads. Large entries get a remote temporary name until their hash is known.
+    with tarfile.open(fileobj=stream, mode="r|gz", bufsize=32768) as archive:
         for entry in archive:
             if not entry.isfile() or not entry.name.startswith(("workspace/", "worktrees/")):
                 continue
             name = entry.name.removeprefix("workspace/")
             if ".git" in name.split("/") or ".." in name.split("/"):
                 continue
-            tmp = folder / "file.tmp"
-            with archive.extractfile(entry) as src, tmp.open("wb") as out:
-                shutil.copyfileobj(src, out)
-            sha = digest(tmp)
-            tmp.replace(folder / sha)
+            with archive.extractfile(entry) as src:
+                if entry.size <= CHUNK:
+                    data = src.read()
+                    sha = hashlib.sha256(data).hexdigest()
+                    if sha not in checks:
+                        upload(box, f"{dest}/{sha}", io.BytesIO(data))
+                else:
+                    tmp = f"{dest}/file.tmp"
+                    sha = upload(box, tmp, src)
+                    if sha in checks:
+                        box.remove(tmp)
+                    else:
+                        box.rename(tmp, f"{dest}/{sha}")
+            checks[sha] = sha
             files[name] = dict(sha256=sha, size=entry.size)
     return files
 
 
-def publish(folder, project, history):
+def verify(box, path, expected, output=None):
+    with box.open(path, "rb") as src:
+        if CopyReader(src, output).finish() != expected:
+            raise ValueError("Storage Box checksum mismatch")
+
+
+def publish(source, project, history):
     base = f"{PREFIX}/{project['id']}"
     dest = f"{base}/{uuid.uuid4().hex}"
-    files = index(folder)
-    manifest = dict(
-        project=project["id"],
-        session=project.get("session"),
-        agent=project["agent"],
-        files=files,
-        history=history,
-        state=digest(folder / "state.tgz"),
-    )
-    (folder / "manifest.json").write_text(json.dumps(manifest))
-    checks = {
-        "state.tgz": manifest["state"],
-        "manifest.json": digest(folder / "manifest.json"),
-    }
-    checks.update({f["sha256"]: f["sha256"] for f in files.values()})
-    transfer(
-        folder,
-        [f"-mkdir {PREFIX}", f"-mkdir {base}", f"mkdir {dest}"]
-        + [f"put {name} {dest}/{name}" for name in checks]
-        + [f"get {dest}/{name} verify-{name}" for name in checks],
-    )
-    for name, sha in checks.items():
-        if digest(folder / ("verify-" + name)) != sha:
-            raise ValueError("Backup verification failed")
-    return dict(
-        path=dest,
-        state=manifest["state"],
-        files=files,
-        manifest=checks["manifest.json"],
-    )
+    checks = {}
+    with session() as box:
+        for directory in (PREFIX, base):
+            try:
+                box.mkdir(directory)
+            except OSError:
+                box.stat(directory)
+        box.mkdir(dest)
+        with session() as writer, writer.open(dest + "/state.tgz", "wb", bufsize=CHUNK) as out:
+            out.set_pipelined(True)
+            stream = CopyReader(source, out)
+            files = index(box, dest, stream, checks)
+            # TAR ends before gzip padding and trailer.
+            state = checks["state.tgz"] = stream.finish()
+        manifest = dict(project=project["id"], session=project.get("session"),
+                        agent=project["agent"], files=files, history=history, state=state)
+        checks["manifest.json"] = upload(
+            box, dest + "/manifest.json", io.BytesIO(json.dumps(manifest).encode())
+        )
+        for name, sha in checks.items():
+            verify(box, f"{dest}/{name}", sha)
+    return dict(path=dest, state=state, files=files, manifest=checks["manifest.json"])
 
 
-def restore(folder, snapshot):
-    return fetch(
-        folder, snapshot["path"] + "/state.tgz", "state.tgz", snapshot["state"]
-    )
+def restore(snapshot):
+    def stream(output):
+        with session() as box:
+            verify(box, snapshot["path"] + "/state.tgz", snapshot["state"], output)
+    return stream
 
 
 def download(snapshot, name, output):

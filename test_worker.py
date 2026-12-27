@@ -135,18 +135,16 @@ class IPv4Worker(unittest.TestCase):
     def test_signed_system_before_restore(self, run):
         target = "/nix/store/" + "a" * 32 + "-nixos-system-test-26.05"
         worker.specs["demo"]["targetSystem"] = target
-        archive = worker.SSH_KEY.parent / "state.tar.gz"
-        archive.touch()
         seen = []
-        with worker.track_progress(seen.append):
-            worker.ready(self.project, archive)
+        with worker.track_progress(seen.append), patch("worker.worker_pipe") as pipe:
+            worker.ready(self.project, lambda out: out.write(b"archive"))
+        self.assertIn("tar xzf", pipe.call_args.args[1])
         self.assertEqual(seen, ["boot", "system", "unpack"])
         commands = [c.args[0][-1] for c in run.call_args_list]
         self.assertIn("nix-store --realise " + target, commands[1])
         self.assertIn("switch-to-configuration boot", commands[1])
         self.assertIn("/run/booted-system", commands[2])
         self.assertIn(target, commands[2])
-        self.assertIn("tar xzf", commands[3])
 
     @patch("worker.subprocess.run", return_value=Mock(returncode=0))
     def test_invalid_cached_system(self, run):
@@ -182,17 +180,15 @@ class IPv4Worker(unittest.TestCase):
 
         # Ready verifies the booted targetSystem directly without a second reboot, then unpacks backup
         run.reset_mock()
-        archive = worker.SSH_KEY.parent / "state.tar.gz"
-        archive.touch()
         seen_ready = []
-        with worker.track_progress(seen_ready.append):
-            worker.ready(self.project, archive)
+        with worker.track_progress(seen_ready.append), patch("worker.worker_pipe") as pipe:
+            worker.ready(self.project, lambda out: out.write(b"archive"))
+        self.assertIn("tar xzf", pipe.call_args.args[1])
         self.assertEqual(seen_ready, ["boot", "unpack"])
         ready_cmds = [c.args[0][-1] for c in run.call_args_list]
-        self.assertEqual(len(ready_cmds), 2)
+        self.assertEqual(len(ready_cmds), 1)
         self.assertIn("/run/booted-system", ready_cmds[0])
         self.assertIn(target, ready_cmds[0])
-        self.assertIn("tar xzf", ready_cmds[1])
 
     @patch("worker.subprocess.run", return_value=Mock(returncode=0))
     def test_direct_cachix_rejects_invalid_target_before_ssh(self, run):

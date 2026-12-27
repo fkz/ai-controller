@@ -619,6 +619,7 @@ class Lifecycle(unittest.TestCase):
         def pause(*args):
             ready.set()
             self.assertTrue(release.wait(10))
+            return io.BytesIO()
 
         proc = adapter("test", "done")
         proc.stdout = io.StringIO(proc.stdout.read() + '{"id":10,"result":{"stopReason":"end_turn"}}\n')
@@ -2172,10 +2173,11 @@ class Lifecycle(unittest.TestCase):
         )
 
     def test_integrity(self):
-        with tempfile.TemporaryDirectory() as work, patch.object(storage, "transfer"):
-            (Path(work) / "state.tgz").write_bytes(b"wrong")
+        with patch.object(storage, "session") as session:
+            src = session.return_value.__enter__.return_value.open.return_value.__enter__.return_value
+            src.read.side_effect = [b"wrong", b""]
             with self.assertRaises(ValueError):
-                storage.restore(Path(work), dict(path="x", state="invalid"))
+                storage.restore(dict(path="x", state="invalid"))(io.BytesIO())
 
     def test_unrelated_server(self):
         with patch.object(

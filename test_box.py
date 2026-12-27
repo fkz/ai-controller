@@ -15,8 +15,11 @@ def smoke():
             item.size = len(data)
             archive.addfile(item, io.BytesIO(data))
         project = dict(id="test-" + uuid.uuid4().hex, agent="test")
-        snap = storage.publish(folder, project, [])
-        storage.restore(folder, snap)
+        with (folder / "state.tgz").open("rb") as source:
+            snap = storage.publish(source, project, [])
+        restored = io.BytesIO()
+        storage.restore(snap)(restored)
+        check(restored.getvalue(), (folder / "state.tgz").read_bytes())
         storage.download(snap, "hello world.txt", lambda f, n: check(f.read(), data))
         dest = snap["path"]
         storage.transfer(
