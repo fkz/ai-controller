@@ -1,10 +1,11 @@
+import hashlib
 import io
 import os
 import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import storage
 
@@ -48,6 +49,45 @@ class Streaming(unittest.TestCase):
                 (folder / "state.tgz").write_bytes(b"corrupt")
                 with self.assertRaisesRegex(ValueError, "checksum"):
                     storage.restore(snap)(io.BytesIO())
+
+    def test_bounded_reads_and_cancel(self):
+        from paramiko import SFTPFile
+
+        popen = subprocess.Popen
+        with tempfile.TemporaryDirectory() as root:
+            def local(command, **kwargs):
+                return popen([os.environ["SFTP_SERVER"]], cwd=root, **kwargs)
+
+            data = os.urandom(3 * 1024 * 1024 + 50123)
+            (storage.Path(root) / "data").write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            windows = []
+            submit = SFTPFile._prefetch_thread
+
+            def observe(src, chunks, limit):
+                windows.append(len(chunks))
+                return submit(src, chunks, limit)
+
+            with patch.object(storage, "BOX", "test@localhost"), patch.object(
+                storage.subprocess, "Popen", side_effect=local
+            ), patch.object(SFTPFile, "_prefetch_thread", observe), patch.object(
+                SFTPFile, "_start_prefetch", side_effect=AssertionError("unexpected thread")
+            ):
+                with storage.session() as box:
+                    storage.verify(box, "data", digest)
+                    self.assertEqual(windows, [32, 32, 32, 2])
+                    with self.assertRaisesRegex(ValueError, "checksum"):
+                        storage.verify(box, "data", hashlib.sha256(data[:-1]).hexdigest(),
+                                       size=len(data) - 1)
+                with storage.session() as box:
+                    with self.assertRaisesRegex(ValueError, "checksum"):
+                        storage.verify(box, "data", digest, size=len(data) + 65536)
+                with self.assertRaises(BrokenPipeError), storage.session() as box:
+                    sink = Mock()
+                    sink.write.side_effect = BrokenPipeError()
+                    storage.verify(box, "data", digest, sink)
+                with storage.session() as box:
+                    storage.verify(box, "data", digest)
 
     def test_retention(self):
         popen = subprocess.Popen

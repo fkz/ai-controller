@@ -182,9 +182,34 @@ def index(box, dest, stream, checks):
     return files
 
 
-def verify(box, path, expected, output=None, progress=None):
+def read_ahead(src, reader, size, progress):
+    # Paramiko's background producer can outlive the file when its queue
+    # temporarily empties. Submit one bounded window in the calling thread
+    # instead. Only use this internal hook for compatible Paramiko versions.
+    block = getattr(src, "MAX_REQUEST_SIZE", None)
+    if not isinstance(block, int) or block <= 0 or not hasattr(src, "_prefetch_thread"):
+        return
+    while size - reader.size > block:
+        end = min(size, reader.size + 32 * block)
+        chunks = [(pos, min(block, end - pos)) for pos in range(reader.size, end, block)]
+        src._prefetching = True
+        src._prefetch_done = False
+        # The window itself is the limit. Waiting for replies inside this
+        # call would deadlock because the same thread consumes the responses.
+        src._prefetch_thread(chunks, None)
+        while reader.size < end:
+            if not reader.read(min(CHUNK, end - reader.size)):
+                raise ValueError("Storage Box checksum mismatch (truncated file)")
+            if progress:
+                progress(reader.size)
+
+
+def verify(box, path, expected, output=None, progress=None, size=None):
     with box.open(path, "rb") as src:
-        if CopyReader(src, output).finish(progress) != expected:
+        reader = CopyReader(src, output)
+        read_ahead(src, reader, src.stat().st_size if size is None else size, progress)
+        # Read through EOF even if the remote file grew after the size check.
+        if reader.finish(progress) != expected:
             raise ValueError("Storage Box checksum mismatch")
 
 
@@ -291,7 +316,7 @@ def _publish(source, project, history, base, dest, failure, report):
 
         progress(0)
         for name, sha in checks.items():
-            verify(box, f"{dest}/{name}", sha, progress=progress)
+            verify(box, f"{dest}/{name}", sha, progress=progress, size=sizes[name])
             completed += sizes[name]
         if report:
             report("verify", 100)
