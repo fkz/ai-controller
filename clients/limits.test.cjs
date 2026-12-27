@@ -133,7 +133,7 @@ test('start screen shows the higher usage and shares all cached windows with det
   assert.deepEqual(calls,['/limits'])
 })
 
-test('budget skips missing percentages and clears values after errors or a server change',async()=>{
+test('budget skips missing percentages and keeps values offline and clears on server change',async()=>{
   const {ctx,$}=loadHelpers({
     request:async()=>({
       chatgpt:{state:'disconnected'},
@@ -146,7 +146,7 @@ test('budget skips missing percentages and clears values after errors or a serve
   assert.equal($('budgetWindows').children[0].children[1].children[0].style.width,'75%')
   ctx.request=async()=>{throw new Error('offline')}
   await ctx.loadLimits(true)
-  assert.match($('budgetWindows').children[0].text,/nicht verfügbar/)
+  assert.equal($('budgetWindows').children[0].children[1].children[0].style.width,'75%')
   ctx.config={url:'https://b'}
   ctx.request=async()=>({chatgpt:{state:'disconnected'}})
   await ctx.loadLimits()
@@ -172,4 +172,27 @@ test('budget compares each quota independently and caps the overview at four gro
   data.chatgpt.groups.push({name:'Spark',windows:[{label:'5-Stunden-Fenster',usedPercent:96}]})
   assert.deepEqual(Array.from(ctx.budgetSummary(data),g=>g.name),['Spark','Gemini','Codex','Vibe'])
   assert.equal(ctx.budgetPeriod({label:'15-Stunden-Fenster'}),null)
+})
+
+test('budget restores saved bars with age and reset while refreshing',async()=>{
+  const store=new Map()
+  const localStorage={getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)}
+  const now=Date.now()/1000
+  const data={fetchedAt:now-720,chatgpt:{state:'connected',groups:[{windows:[
+    {windowMins:300,usedPercent:50,resetsAt:now+3600}
+  ]}]}}
+  await loadHelpers({localStorage,request:async()=>data}).ctx.loadLimits()
+  const {ctx,$}=loadHelpers({localStorage,request:async()=>({...data,fetchedAt:now})})
+  const pending=ctx.loadLimits()
+  assert.equal($('budgetAge').textContent,'12 Min. alt')
+  assert.equal($('budgetWindows').children[0].children[2].text,'Reset in 1 Std.')
+  await pending
+  assert.equal($('budgetAge').textContent,'')
+})
+
+test('budget reset shows remaining time across unit boundaries',()=>{
+  const {ctx}=loadHelpers()
+  for(const [seconds,label] of [[0,'Reset fällig'],[1,'Reset in 1 Min.'],[3599,'Reset in 1 Std.'],[5400,'Reset in 1 Std. 30 Min.'],[86400,'Reset in 1 Tag'],[183600,'Reset in 2 Tagen 3 Std.']]){
+    assert.equal(ctx.budgetReset(seconds,0),label)
+  }
 })

@@ -359,8 +359,8 @@ nav{min-height:110px}
 #limits:hover{background:#edf5f1}
 .budget-head,.budget-window .quota-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
 .budget-head strong{font-size:15px;letter-spacing:-.25px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.budget-head>span{display:flex;align-items:center;gap:6px;color:var(--accent);font-size:13px}
-.budget-head>span::after{content:'';width:6px;height:6px;border:solid currentColor;border-width:2px 2px 0 0;transform:rotate(45deg);margin-right:2px}
+.budget-head>span:last-child{display:flex;align-items:center;gap:6px;color:var(--accent);font-size:13px}
+.budget-head>span:last-child::after{content:'';width:6px;height:6px;border:solid currentColor;border-width:2px 2px 0 0;transform:rotate(45deg);margin-right:2px}
 #budgetWindows{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 20px;margin-top:5px}
 .budget-window{min-width:0;display:grid;grid-template-columns:minmax(0,1fr);gap:3px}
 .budget-window:only-child,.budget-note{grid-column:1/-1}
@@ -773,3 +773,6 @@ nav .children .project-row .info{width:auto;color:var(--accent)}
 #shutdownChat{margin:8px 16px 0}
 #shutdownList{max-height:30vh;overflow:auto;flex-shrink:0}
 #shutdownList .shutdown-card{background:var(--bg);border:1px solid var(--stroke);margin-bottom:5px}
+#budgetAge,.budget-reset{color:var(--mute);font-size:11px;font-weight:400}
+#budgetAge{margin-right:auto}
+.budget-reset{margin-top:1px}

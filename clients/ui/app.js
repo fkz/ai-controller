@@ -34,6 +34,7 @@ function tick(){
   $('elapsed').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
 }
 setInterval(tick,1000)
+setInterval(()=>{if(!document.hidden&&document.body.classList.contains("overview"))renderBudget()},30000)
 function progressLabel(progress){
   if(progress?.question)return progress.question.permission?'Freigabe offen':'Rückfrage offen'
   return steps[progress?.step]||steps.sending
@@ -2721,7 +2722,7 @@ function budgetSummary(data){
         const period=budgetPeriod(win)
         if(!period)continue
         const used=Number.isFinite(win.usedPercentExact)?win.usedPercentExact:win.usedPercent
-        if(!highest||used>highest.used)highest={name:group.name||name,period,used,pct}
+        if(!highest||used>highest.used)highest={name:group.name||name,period,used,pct,resetsAt:win.resetsAt}
       }
       if(highest)summary.push(highest)
     }
@@ -2730,7 +2731,16 @@ function budgetSummary(data){
   if(summary.length>4)summary.sort((a,b)=>b.used-a.used)
   return summary.slice(0,4)
 }
-function budgetWindow({name,period,pct}){
+function budgetReset(resetsAt,now=Date.now()){
+  const minutes=Math.ceil((resetsAt*1000-now)/60000)
+  if(minutes<=0)return 'Reset fällig'
+  if(minutes<60)return 'Reset in '+minutes+' Min.'
+  const hours=Math.floor(minutes/60)
+  if(hours<24)return 'Reset in '+hours+' Std.'+(minutes%60?' '+minutes%60+' Min.':'')
+  const days=Math.floor(hours/24)
+  return 'Reset in '+days+(days===1?' Tag':' Tagen')+(hours%24?' '+hours%24+' Std.':'')
+}
+function budgetWindow({name,period,pct,resetsAt}){
   const item=el('span','','budget-window')
   const row=el('span','','quota-row')
   const duration=el('span',period,'budget-period')
@@ -2741,13 +2751,31 @@ function budgetWindow({name,period,pct}){
   }
   row.append(el('b',pct+' %',quotaLevel(pct)))
   item.append(row,quotaBar(pct))
+  if(Number.isFinite(resetsAt)&&resetsAt>0){
+    item.append(el('span',budgetReset(resetsAt),'budget-reset'))
+  }
   return item
+}
+function budgetKey(){
+  return 'budget:'+config.url
 }
 function renderBudget(){
   const data=limitsOrigin===config?limitsData:null
-  const summary=budgetSummary(data)
+  let summary=budgetSummary(data), fetchedAt=data?.fetchedAt
+  if(config&&!data){
+    try{
+      const cached=JSON.parse(localStorage.getItem(budgetKey()))
+      if(Array.isArray(cached?.summary)&&cached.fetchedAt){
+        summary=cached.summary
+        fetchedAt=cached.fetchedAt
+      }
+    }catch{}
+  }
+  const age=Date.now()-fetchedAt*1000
+  $('budgetAge').textContent=summary.length&&age>300000?
+    (age<3600000?Math.floor(age/60000)+' Min.':age<86400000?Math.floor(age/3600000)+' Std.':Math.floor(age/86400000)+' Tg.')+' alt':''
   const box=$('budgetWindows')
-  if(summary.length&&!limitsError){
+  if(summary.length){
     box.replaceChildren(...summary.map(budgetWindow))
     return
   }
@@ -2771,7 +2799,8 @@ function renderLimitsDialog(){
   }
   if(dialog.open)$('limitsContent').replaceChildren(...limitsNodes(()=>loadLimits(true),false))
 }
-function resetLimitsCache(){
+function resetLimitsCache(clearSaved=true){
+  if(clearSaved)try{localStorage.removeItem(budgetKey())}catch{}
   limitsLoadedAt=0
   limitsData=null
   limitsError=''
@@ -2783,7 +2812,7 @@ async function loadLimits(force=false){
   if(!config)return
   if(limitsOrigin!==config){
     limitsOrigin=config
-    resetLimitsCache()
+    resetLimitsCache(false)
   }
   if(limitsRequest&&!force)return
   if(!force&&limitsData&&Date.now()-limitsLoadedAt<60000){
@@ -2802,7 +2831,16 @@ async function loadLimits(force=false){
     if(config!==origin||limitsRequest!==task)return
     const nextSig=JSON.stringify([data?.chatgpt,data?.antigravity,data?.vibe])
     changed=!prevSig||prevSig!==nextSig
+    if(!budgetSummary(data).length&&[data.chatgpt,data.antigravity,data.vibe].some(p=>p?.state==="error")){
+      limitsError="Verbrauch derzeit nicht verfügbar"
+      return
+    }
     limitsData=data
+    const summary=budgetSummary(data)
+    try{
+      if(summary.length)localStorage.setItem(budgetKey(),JSON.stringify({summary,fetchedAt:data.fetchedAt}))
+      else localStorage.removeItem(budgetKey())
+    }catch{}
     limitsLoadedAt=Date.now()
     limitsError=''
   }catch(e){
