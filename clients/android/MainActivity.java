@@ -88,6 +88,18 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static void applySystemInsets(android.view.Window window, android.view.View root) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars()
+                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(edges.left, edges.top, edges.right, edges.bottom);
+                return WindowInsets.CONSUMED;
+            });
+        }
+    }
+
     @Override public void onCreate(Bundle bundle) {
         super.onCreate(bundle);
         handleNotificationIntent(getIntent(), false);
@@ -99,15 +111,7 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xffffffff);
         root.addView(ui, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        if (Build.VERSION.SDK_INT >= 30) {
-            getWindow().setDecorFitsSystemWindows(false);
-            root.setOnApplyWindowInsetsListener((view, insets) -> {
-                android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars()
-                    | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
-                view.setPadding(edges.left, edges.top, edges.right, edges.bottom);
-                return WindowInsets.CONSUMED;
-            });
-        }
+        applySystemInsets(getWindow(), root);
         setContentView(root);
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             android.view.WindowInsetsController bars = getWindow().getInsetsController();
@@ -449,9 +453,11 @@ public class MainActivity extends Activity {
                         close.setOnClickListener(v -> dialog.dismiss());
                         layout.addView(close);
                         layout.addView(preview, new android.widget.LinearLayout.LayoutParams(-1, 0, 1));
+                        applySystemInsets(dialog.getWindow(), layout);
                         dialog.setContentView(layout);
                         dialog.setOnDismissListener(d -> { layout.removeView(preview); preview.destroy(); });
                         dialog.show();
+                        layout.requestApplyInsets();
                         preview.loadData(Base64.encodeToString(msg.getString("htmlPreview").getBytes("UTF-8"),
                             Base64.NO_WRAP), "text/html;charset=utf-8", "base64");
                         finishRequest(id, null, null);
