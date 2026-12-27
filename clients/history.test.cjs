@@ -112,7 +112,7 @@ test('accepted prompts are not restored into the composer after a failed chat re
   })
   const part=(from,to)=>source.slice(source.indexOf(from),source.indexOf(to,source.indexOf(from)))
   require('vm').runInContext(
-    part('function show(data,p)','const tabName=')+part('function draftTextFor','function setDraft(')+part('const sessionFailures=','$(\'toggle\').onclick'),
+    part('function show(data,p,','const tabName=')+part('function draftTextFor','function setDraft(')+part('const sessionFailures=','$(\'toggle\').onclick'),
     context)
 
   // Case 1: History confirms requestId before the HTTP call drops -> never restore.

@@ -733,13 +733,15 @@ function select(id,cid) {
   scriptsTab=false
   resetFileBrowser()
   resetView()
+  const chat=id&&selectedChat()
+  show._unread=!!chat&&!chat.progress&&!chat.savedForLater&&isUnread(chat)
   $('login').hidden=true
   if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(id,id?chatId():null,Boolean(id))
   render()
   if(id&&historyCache){
     const mem=historyCache.getMemory(id,chatId())
     if(mem&&mem.events.length){
-      show(mem.events,project())
+      show(mem.events,project(),mem.lastSeq<chat?.lastSeq)
       updateLoading()
     }
   }
@@ -2163,7 +2165,7 @@ function historyNodes(data,feed,opts=null){
   return nodes
 }
 
-function show(data,p) {
+function show(data,p,stale=false) {
   const started=performance.now()
   const key=draftKey(), task=actions.get(key)
   const isHistory=!files&&!usage&&!secretsTab&&!scriptsTab&&Array.isArray(data)
@@ -2294,13 +2296,20 @@ function show(data,p) {
     }
   }
   feed.replaceChildren(...nodes)
-  if(scroll)feed.scrollTop=usage?0:feed.scrollHeight
+  let target
+  if(isHistory&&show._unread&&!stale){
+    show._unread=false
+    target=nodes.findLast(node=>node.matches('article.agent'))
+  }
+  if(target)feed.scrollTop+=target.getBoundingClientRect().top-feed.getBoundingClientRect().top
+  else if(scroll)feed.scrollTop=usage?0:feed.scrollHeight
   recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
 }
 const tabName=()=>usage?'usage':files?'files':secretsTab?'secrets':scriptsTab?'scripts':'history'
 const filesScope=()=>fileBrowser.scope||chatId()
 const viewKey=()=>current?current+'/'+tabName()+(tabName()==='files'?'?live=1&scope='+encodeURIComponent(filesScope()):(tabName()==='secrets'||tabName()==='scripts')?'?chatId='+encodeURIComponent(chatId()):tabName()==='usage'&&usageScope==='chat'?'?chatId='+encodeURIComponent(chatId()):tabName()==='history'&&chatId()!=='main'?'?chatId='+encodeURIComponent(chatId()):''):''
 function resetView(){
+  show._unread=false
   lastView=''
   loadedView=''
   lastUsageData=null
@@ -2487,7 +2496,7 @@ async function refreshView(){
       const cached=await historyCache.load(pid,cid)
       if(config!==origin||viewRequests!==requests||viewKey()!==key)return
       if(cached.events.length&&!lastView){
-        show(cached.events,project()||p)
+        show(cached.events,project()||p,cached.lastSeq<selectedChat()?.lastSeq)
         updateLoading()
       }
       const latestChat=(project()||p)?.chats?.find(c=>c.id===cid)
