@@ -12,6 +12,7 @@
       packages.${system} = {
         default = desktop;
         ai-controller = desktop;
+        mistral-vibe = nixpkgs.legacyPackages.${system}.callPackage ./vibe {};
       };
       apps.${system}.default = {
         type = "app";

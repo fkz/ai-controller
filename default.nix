@@ -12,26 +12,7 @@ let
     installPhase = "install -Dm755 antigravity $out/bin/agy";
     meta.platforms = [ "x86_64-linux" ];
   };
-  mistral_vibe = pkgs.stdenv.mkDerivation {
-    pname = "mistral-vibe";
-    version = "3.2.9";
-    src = pkgs.fetchurl {
-      url = "https://github.com/mistralai/mistral-vibe/releases/download/v3.2.9/vibe-acp-linux-x86_64-3.2.9.tar.gz";
-      hash = "sha256-Q3S+UWELkefSius433iP7jgvMtQIHaMsUODbSoAT+tI=";
-    };
-    sourceRoot = ".";
-    dontFixup = true;
-    installPhase = ''
-      mkdir -p "$out/libexec" "$out/bin"
-      cp -a vibe-acp _internal "$out/libexec/"
-      makeWrapper "${pkgs.stdenv.cc.bintools.dynamicLinker}" "$out/bin/vibe-acp" \
-        --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ pkgs.zlib pkgs.stdenv.cc.cc.lib ]}" \
-        --add-flags "$out/libexec/vibe-acp"
-      HOME="$TMPDIR" "$out/bin/vibe-acp" --version
-    '';
-    nativeBuildInputs = [ pkgs.makeWrapper ];
-    meta.platforms = [ "x86_64-linux" ];
-  };
+  mistral_vibe = pkgs.callPackage ./vibe {};
   cfg = config.services.ai-controller;
   net = cfg.network;
   network = ./worker-network.nix;
@@ -74,6 +55,8 @@ let
     cp ${./VERSION} "$out/VERSION"
     cp ${./api.py} "$out/api.py"
     cp ${./worker.py} "$out/worker.py"
+    mkdir "$out/vibe"
+    cp ${./vibe/wheels.json} "$out/vibe/wheels.json"
     cp ${./storage.py} "$out/storage.py"
     cp ${./secrets_store.py} "$out/secrets_store.py"
     cp ${./scripts_store.py} "$out/scripts_store.py"

@@ -337,6 +337,12 @@ Vor der Aktivierung die benötigten Dateien auf dem Host bereitstellen. systemd 
 
 Der Dienst heißt `ai-controller.service`. Sein Arbeitsverzeichnis ist `/var/lib/ai-controller`. Der API-Token liegt dort in `.state/api-token`. Vom Laptop aus mit `ssh -N -L 8765:127.0.0.1:8765 user@hauptserver` verbinden.
 
+### Mistral Vibe aktualisieren
+
+Controller und NixOS-Worker verwenden dasselbe Paket für `vibe` und `vibe-acp`. Die Datei `vibe/wheels.json` enthält die Version und die SHA-256-Prüfsummen aller Python-Wheels. Auch die Erstinstallation auf Ubuntu-Workern verwendet diese Vibe-Version. Laufende VMs behalten ihre bisherige Installation.
+
+Für ein Update unter Linux x86_64 mit Python 3.14 und pip `python3.14 vibe/update.py <Version>` ausführen und die Änderungen an `vibe/wheels.json` prüfen. `nix build .#mistral-vibe` baut das Paket und prüft beide Befehle.
+
 ## Tests
 
 `python3 -m unittest -v` prüft die HTTP-API mit simulierten externen Diensten. `python3 test_box.py` schreibt echte Testdaten in ein zufälliges Testverzeichnis der konfigurierten Box, prüft die Rückübertragung und löscht die Testdateien nach Erfolg. `nix flake check` prüft den Modul-Export.

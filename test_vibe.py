@@ -371,7 +371,9 @@ class VibeWorkerTests(unittest.TestCase):
                 self.assertIn("/usr/local/bin/vibe-acp", cmd)
                 self.assertIn("rm -f --", cmd)
                 self.assertEqual(stdin_writes[-1], bundle + "\n")
-                self.assertTrue(any("vibe-install.lock" in c[0][0][0] for c in run_mock.call_args_list))
+                setup = next(c.args[0][0] for c in run_mock.call_args_list if "vibe-install.lock" in c.args[0][0])
+                lock = json.loads((Path(__file__).parent / "vibe" / "wheels.json").read_text())
+                self.assertIn("mistral-vibe==" + lock["version"], setup)
 
                 worker.connect({"id": "p1", "auth": "mistral-api-key", "chats": {}}, access=None, chat_id="main")
                 cmd2 = popen_mock.call_args[0][0][0]

@@ -53,13 +53,14 @@ ANTIGRAVITY_SETUP = """    apt-get install -y curl
     chmod 755 /usr/local/bin/agy
     rm /root/agy.tar.gz"""
 # Loaded under the installation lock before Vibe ACP starts on Ubuntu workers.
-VIBE_SETUP = """set -eu
+VIBE_VERSION = json.loads((Path(__file__).parent / "vibe" / "wheels.json").read_text())["version"]
+VIBE_SETUP = f"""set -eu
 if [ ! -x /usr/local/bin/vibe-acp ]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y python3-venv python3-pip
     python3 -m venv /opt/mistral-vibe
-    /opt/mistral-vibe/bin/pip install --no-cache-dir mistral-vibe
+    /opt/mistral-vibe/bin/pip install --no-cache-dir {shlex.quote("mistral-vibe==" + VIBE_VERSION)}
     ln -sf /opt/mistral-vibe/bin/vibe-acp /usr/local/bin/vibe-acp
     ln -sf /opt/mistral-vibe/bin/vibe /usr/local/bin/vibe
 fi
