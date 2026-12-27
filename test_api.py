@@ -597,24 +597,32 @@ class Lifecycle(unittest.TestCase):
             with api.admission:
                 api.active.pop((p["id"], cid), None)
 
+    def test_chat_during_manual_start(self):
+        self.check_chat_during_transition("start")
+
     def test_chat_during_shutdown(self):
+        self.check_chat_during_transition("stop")
+
+    def check_chat_during_transition(self, action):
         from concurrent.futures import ThreadPoolExecutor
         import time
 
         pid = self.call("", {"name": "demo"}, 201)["id"]
         path = "/" + pid
         p = api.projects()[pid]
-        p.update(vm=123, completedAt=42)
-        api.save(p, "running")
+        p.update(completedAt=42)
+        if action == "stop":
+            p["vm"] = 123
+        api.save(p, "running" if action == "stop" else "off")
         ready, release = threading.Event(), threading.Event()
 
-        def backup(*args):
+        def pause(*args):
             ready.set()
             self.assertTrue(release.wait(10))
 
         proc = adapter("test", "done")
         proc.stdout = io.StringIO(proc.stdout.read() + '{"id":10,"result":{"stopReason":"end_turn"}}\n')
-        self.enterContext(patch.object(worker, "backup", side_effect=backup))
+        self.enterContext(patch.object(worker, "backup", side_effect=pause if action == "stop" else None))
         self.enterContext(patch.object(storage, "publish", return_value={"files": {}}))
         self.enterContext(patch.object(storage, "restore", return_value=None))
         remove = self.enterContext(patch.object(worker, "remove"))
@@ -622,27 +630,30 @@ class Lifecycle(unittest.TestCase):
         self.enterContext(patch.object(worker, "secret", return_value="key"))
         create = self.enterContext(patch.object(worker, "create", return_value={
             "id": 2, "public_net": {"ipv4": {"ip": "localhost"}}}))
-        self.enterContext(patch.object(worker, "ready"))
+        self.enterContext(patch.object(worker, "ready", side_effect=pause if action == "start" else None))
         self.enterContext(patch.object(worker, "connect", return_value=proc))
         with ThreadPoolExecutor() as pool:
-            stop = pool.submit(self.call, path + "/stop", {})
+            transition = pool.submit(self.call, path + "/" + action, {})
             try:
                 self.assertTrue(ready.wait(5))
-                self.assertEqual(self.call()[0]["status"], "stopping")
+                project = self.call()[0]
+                self.assertEqual(project["status"], "stopping" if action == "stop" else "starting")
+                self.assertFalse(project["exclusive"])
                 self.call(path + "/read", {"completedAt": 42})
                 cid = self.call(path + "/chats", {"name": "New"}, 201)["id"]
                 turn = pool.submit(self.call, path + "/chat", {"prompt": "first"})
                 for _ in range(100):
-                    if (self.call()[0]["progress"] or {}).get("step") == "shutdown":
+                    if (self.call()[0]["progress"] or {}).get("step") == ("shutdown" if action == "stop" else "start"):
                         break
                     time.sleep(.01)
                 self.call(path + "/queue", {"prompt": "second"})
-                create.assert_not_called()
+                self.assertEqual(create.call_count, int(action == "start"))
+                self.assertEqual(proc.stdin.getvalue(), "")
             finally:
                 release.set()
-            stop.result()
+            transition.result()
             turn.result()
-        remove.assert_called_once()
+        self.assertEqual(remove.call_count, int(action == "stop"))
         create.assert_called_once()
         prompts = [r["params"]["prompt"][0]["text"] for r in
                    map(json.loads, proc.stdin.getvalue().splitlines()) if r.get("method") == "session/prompt"]
@@ -699,6 +710,7 @@ class Lifecycle(unittest.TestCase):
             future = pool.submit(self.call, path + "/chat", dict(prompt="first"))
             try:
                 self.assertTrue(ready.wait(5))
+                self.assertTrue(self.call()[0]["chats"][0]["progress"]["controllable"])
                 cid = self.call(path + "/chats", {"name": "Second", "auth": "google"}, 201)["id"]
                 boot.set()
                 self.assertTrue(entered.wait(5))

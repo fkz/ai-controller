@@ -27,7 +27,7 @@ const steps={
 }
 function tick(){
   const p=project()
-  const start=selectedChat()?.progress?.started||(p?.exclusive?p.progress?.started:null)||actions.get(draftKey())?.started
+  const start=selectedChat()?.progress?.started||((p?.exclusive||p?.status==='starting'&&!p.chats?.some(c=>c.progress))?p.progress?.started:null)||actions.get(draftKey())?.started
   if(!start)return
   const seconds=Math.max(0,Math.floor(Date.now()/1000-start))
   $('elapsed').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
@@ -1369,8 +1369,8 @@ function render(){
   const inChat=!files&&!usage&&!secretsTab&&!scriptsTab
   const readingView=inChat&&chat?current+'/'+chat.id:''
   if($('feed').dataset.readingView!==readingView)$('feed').dataset.readingView=readingView
-  const vmStatus=p&&actions.has('stop:'+p.id)?'stopping':p?.status
-  $('status').classList.toggle('stopping',vmStatus==='stopping')
+  const vmStatus=p&&actions.has('stop:'+p.id)?'stopping':p&&actions.has('start:'+p.id)?'starting':p?.status
+  $('status').classList.toggle('stopping',vmStatus==='stopping'||vmStatus==='starting')
   $('status').classList.toggle('active',vmStatus==='running')
   renderChatActions(chat,!inChat||!chat||!!progress||actions.has(draftKey()))
   $('editChat').hidden=!chat||!inChat
@@ -1438,23 +1438,24 @@ function render(){
   $('scriptsTab').classList.toggle('selected',scriptsTab)
   const task=actions.get(draftKey())||actions.get(current)
   const busy=!!(progress||task||(p.exclusive??p.busy))
-  $('toggle').textContent=vmStatus==='stopping'?'VM fährt herunter …':p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
+  $('toggle').textContent=vmStatus==='starting'?'VM startet …':vmStatus==='stopping'?'VM fährt herunter …':p.status==='off'?'VM starten':p.status==='running'?'Sichern & stoppen':'Stoppen'
   $('turnActions').hidden=!progress?.controllable||progress.interrupt==='stop'
   renderWaiting(progress)
   $('send').disabled=busy||p.status==='deleting'||(auth==='chatgpt'&&account.state==='checking')
   updateTurnActions()
   window.updateSpeechActions?.()
-  $('toggle').disabled=p.busy||actions.has('stop:'+current)||actions.has(current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
+  $('toggle').disabled=p.busy||actions.has('stop:'+current)||actions.has('start:'+current)||p.chats?.some(c=>actions.has(current+'/'+c.id))
   if(isDynamicCatalogAuth(auth))loadAntigravityModels(auth)
   renderChatAuth(p,chat,busy)
   renderModels({...p,...(chat||{})},busy)
   if(typeof renderContextUsage==='function')renderContextUsage(chat)
-  const viewProgress=progress||(p.exclusive?p.progress:null)
+  const viewProgress=progress||((p.exclusive||p.status==='starting'&&!p.chats?.some(c=>c.progress))?p.progress:null)
   $('progress').hidden=!(viewProgress||task?.prompt)
   renderProgressStep($('step'),viewProgress)
   if(typeof renderProgressSteps==='function'&&$('progressSteps'))renderProgressSteps($('progressSteps'),viewProgress,draftKey())
   tick()
   $('hint').textContent=busy?(task?.label||(viewProgress?'':'Auftrag läuft …')):
+    vmStatus==='starting'?'Nachrichten werden nach dem Start ausgeführt.':
     vmStatus==='stopping'?'Neue Nachrichten starten die VM nach dem Herunterfahren erneut.':
     p.status==='off'?'Senden startet eine kostenpflichtige VM.':
     'Automatischer Stopp nach '+(p.idle_minutes||30)+' Min. ohne Aktivität.'
@@ -5956,7 +5957,7 @@ async function action(method,body={},localImages=[],retry=false){
   const p=project()
   if(!p)return
   const isChat=method==='chat'
-  const actionKey=isChat?draftKey():method==='stop'?'stop:'+p.id:p.id
+  const actionKey=isChat?draftKey():method+':'+p.id
   if(actions.has(actionKey))return
   const task={started:Date.now()/1000,label:{stop:body.discardVm?'VM wird gelöscht …':'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
   const key=draftKey()

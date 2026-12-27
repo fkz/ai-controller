@@ -56,18 +56,18 @@ admission = threading.Lock()
 writers = {}
 boot_locks = {}
 leases = {}
-shutdowns = {}
+vm_transitions = {}
 
 
-def begin_shutdown(pid):
+def begin_vm_transition(pid):
     # Caller owns the exclusive VM lock and admission. Transfer the lock
-    # to the last remaining lease when shutdown completes.
-    shutdowns[pid] = threading.Event()
+    # to the last remaining lease when the transition completes.
+    vm_transitions[pid] = threading.Event()
     leases[pid] = 1
 
 
-def end_shutdown(pid, lock):
-    shutdowns.pop(pid).set()
+def end_vm_transition(pid, lock):
+    vm_transitions.pop(pid).set()
     leases[pid] -= 1
     if not leases[pid]:
         lock.release()
@@ -1022,8 +1022,8 @@ def operation(pid, action, cid):
             raise Conflict("Chat busy")
         if not (shared and leases.get(pid)) and not lock.acquire(False):
             raise Conflict("Project busy")
-        if action == "stop":
-            begin_shutdown(pid)
+        if action in ("start", "stop"):
+            begin_vm_transition(pid)
         if shared:
             leases[pid] = leases.get(pid, 0) + 1
         if action == "chat":
@@ -1042,8 +1042,8 @@ def operation(pid, action, cid):
                 project_progress.pop(pid, None)
             if shared:
                 leases[pid] -= 1
-            if action == "stop":
-                end_shutdown(pid, lock)
+            if action in ("start", "stop"):
+                end_vm_transition(pid, lock)
             elif not shared or not leases[pid]:
                 lock.release()
 
@@ -3927,7 +3927,8 @@ def run_cron_job(job_name, *, source="cron", wait=False):
                     if job["startVm"]:
                         with operation(p["id"], "start", "main"):
                             start(projects()[p["id"]])
-                            touch(p["id"])
+                            with writer(p["id"]):
+                                touch(p["id"])
                         p = projects()[p["id"]]
                     else:
                         rid = create_script_run(
@@ -6440,14 +6441,17 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
 
     pid = p["id"]
     with admission:
-        pending = shutdowns.get(pid)
-        if pending:
-            state = active[(pid, chat_id)]
-            state.update(step="shutdown", requestId=request_id)
+        pending = vm_transitions.get(pid)
+        state = active.get((pid, chat_id))
+        if state is not None and (pending or p["status"] in ("off", "starting")):
+            waiting_for_stop = pending and pid not in project_progress
+            if pending or p["status"] == "starting":
+                state["step"] = "shutdown" if waiting_for_stop else "start"
+            state["requestId"] = request_id
             state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
     if pending:
         pending.wait()
-        if state.get("interrupt") == "stop":
+        if state and state.get("interrupt") == "stop":
             return {"stopped": True}
         p = projects()[pid]
         phase(p, "auth")
@@ -6471,6 +6475,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     with boot_locks.setdefault(pid, threading.Lock()):
         p = projects()[pid]
         start(p)
+    if state and state.get("interrupt") == "stop":
+        return {"stopped": True}
     thread = p if chat_id == "main" else p["chats"][chat_id]
 
     def persist():
@@ -7285,7 +7291,7 @@ def check_idle(pid, lock, now):
                 save(p, p["status"])
                 return
         with admission:
-            begin_shutdown(pid)
+            begin_vm_transition(pid)
         stop(p)
     except Exception as exc:
         print("Idle stop failed", pid, type(exc).__name__, flush=True)
@@ -7295,8 +7301,8 @@ def check_idle(pid, lock, now):
             save(p, p["status"])
     finally:
         with admission:
-            if pid in shutdowns:
-                end_shutdown(pid, lock)
+            if pid in vm_transitions:
+                end_vm_transition(pid, lock)
             else:
                 lock.release()
 
@@ -7318,7 +7324,7 @@ def public(p, catalog_cache=None, all_projects=None):
             for (project, cid), state in active.items() if project == pid
         }
         proj_prog = dict(project_progress[pid]) if pid in project_progress else None
-        stopping = pid in shutdowns and p.get("status") != "off"
+        stopping = pid in vm_transitions and not proj_prog and p.get("status") != "off"
         busy = pid in locks and locks[pid].locked()
     chats = [{"id": "main", "name": p.get("main_name", "Hauptchat"), "progress": running.get("main"), "createdAt": p.get("createdAt")}]
     for cid, item in p.get("chats", {}).items():
@@ -7411,7 +7417,7 @@ def public(p, catalog_cache=None, all_projects=None):
         "scripts": sorted((p.get("scripts") or {}).keys()),
         "permissionGrants": list(p.get("permissionGrants") or []),
         **({"status": "stopping"} if stopping else {}),
-        "exclusive": busy and not running and not stopping,
+        "exclusive": busy and not running and not stopping and not proj_prog,
         "backed_up": bool(p.get("snapshot")),
         "agent": p.get("agent", "codex"),
         "auth": p.get("auth", "api-key"),
@@ -8437,7 +8443,8 @@ class Handler(BaseHTTPRequestHandler):
                             (start if action == "start" else stop)(p)
                     finally:
                         if action == "start":
-                            touch(pid)
+                            with writer(pid):
+                                touch(pid)
                     result = public(projects()[pid])
                 else:
                     return self.reply(404, {})
