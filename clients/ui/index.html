@@ -119,6 +119,10 @@
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
 <div id="loading" hidden role="status"><progress aria-label="Ansicht wird geladen"></progress><span id="loadingText"></span><time id="loadingElapsed"></time></div>
 <div id="feed"></div>
+<section id="quotaNotice" hidden aria-labelledby="quotaTitle">
+  <div aria-live="polite"><strong id="quotaTitle"></strong><div id="quotaForecast"></div></div>
+  <button type="button" id="quotaResume" aria-describedby="quotaForecast"></button>
+</section>
 <form id="questionForm" hidden aria-label="Rückfrage"></form>
 <section id="sessionRecovery" hidden aria-labelledby="recoveryTitle">
 <strong id="recoveryTitle">Codex konnte die Sitzung nicht laden</strong>

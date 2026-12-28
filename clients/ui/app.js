@@ -893,6 +893,14 @@ async function toggleArchive(id,chat,control){
   finally{control.disabled=false;refreshList()}
 }
 $('markRead').onclick=()=>setReplyStatus('read')
+$('quotaResume').onclick=async()=>{
+  const chat=selectedChat(), button=$('quotaResume')
+  button.disabled=true
+  try{
+    await request('/'+current+'/quota-resume',{chatId:chat.id,lastSeq:chat.lastSeq,enabled:!chat.quotaResume})
+  }catch(error){alert(error.message)}
+  finally{button.disabled=false;refreshList()}
+}
 $('saveLater').onclick=()=>setReplyStatus('later')
 async function setReplyStatus(action){
   const chat=selectedChat()
@@ -937,16 +945,24 @@ function hasDraft(p,c){
   const key=p.id+'/'+c.id
   return Boolean(draftTextFor(key).trim())||hasDraftImagesFor(key)
 }
+function quotaTime(seconds,now=new Date()){
+  if(!Number.isFinite(seconds)||seconds*1000<=now.getTime())return ''
+  const date=new Date(seconds*1000)
+  const day=date.toDateString()===now.toDateString()?'':date.toLocaleDateString('de-DE',{day:'2-digit',month:'2-digit'})+' '
+  return day+date.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})+' Uhr'
+}
 function chatRow(p,c){
   if(c.archived)return {p,c,rank:6,label:'Archiviert',draft:false,attention:false,active:false,draftAt:0}
   const key=p.id+'/'+c.id
   const progress=c.progress, active=Boolean(progress||actions.has(key))
-  const unread=!active&&!c.savedForLater&&isUnread(c)
+  const waiting=!active&&c.quotaResume
+  const unread=!active&&!waiting&&!c.savedForLater&&isUnread(c)
   const attention=Boolean(progress?.question||unread)
   const draft=hasDraft(p,c)
-  const fresh=!active&&!attention&&!c.savedForLater&&isNewChat(c)
-  const statusLabel=progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:c.savedForLater?'Für später':''
-  const rank=draft?0:fresh?1:attention?2:active?3:c.savedForLater?4:5
+  const fresh=!active&&!waiting&&!attention&&!c.savedForLater&&isNewChat(c)
+  const estimate=waiting&&quotaTime(c.quotaResetAt)
+  const statusLabel=waiting?'Wartet auf Kontingent'+(estimate?' · ca. '+estimate:''):progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:c.savedForLater?'Für später':''
+  const rank=draft?0:fresh?1:attention?2:active?3:waiting?3.5:c.savedForLater?4:5
   const label=draft?(statusLabel?'Entwurf · '+statusLabel:'Entwurf'):fresh?'Neu':statusLabel
   const draftAt=draft&&typeof draftUpdatedAt!=='undefined'?(draftUpdatedAt.get(key)||0):0
   return {p,c,rank,label,draft,attention,active:active&&!progress?.question,draftAt}
@@ -1292,6 +1308,7 @@ function renderTree(){
     {rank:1,title:'Neu'},
     {rank:2,title:'Aufmerksamkeit',cls:'waiting'},
     {rank:3,title:'Aktiv'},
+    {rank:3.5,title:'Wartet auf Kontingent'},
     {rank:4,title:'Für später'},
     {rank:5,title:'Gelesene Chats'}
   ]
@@ -1460,6 +1477,19 @@ $('prompt').oninput=()=>{
 
 function renderChatActions(chat,hidden){
   const bar=$('replyStatus'), buttons=$('chatActions')
+  const notice=$('quotaNotice')
+  notice.hidden=hidden||!chat?.lastSeq||chat.archived||!chat.canQuotaResume
+  if(!notice.hidden){
+    const waiting=!!chat.quotaResume, estimate=quotaTime(chat.quotaResetAt)
+    $('quotaTitle').textContent=waiting?'Wartet auf Kontingent':'Nutzungslimit erreicht'
+    $('quotaForecast').textContent=estimate
+      ?(waiting?'Fortsetzung':'Reset')+' voraussichtlich '+estimate
+      :'Kontingentprüfung alle 15 Minuten'
+    const button=$('quotaResume')
+    button.className=waiting?'':'primary'
+    button.textContent=waiting?'Abbrechen':'Automatisch fortsetzen'
+    button.setAttribute('aria-label',waiting?'Automatische Fortsetzung abbrechen':'Bei freiem Kontingent automatisch fortsetzen')
+  }
   const below=!hidden&&(isUnread(chat)||chat.savedForLater)
   bar.hidden=!below
   buttons.hidden=hidden

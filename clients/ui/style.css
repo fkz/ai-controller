@@ -896,3 +896,13 @@ article .html-link{background:none;border:0;padding:0;font:inherit;color:inherit
 .qh-row .quota-bar{margin-left:auto;flex:0 0 29%;background:#e1e9e7}
 .qh-row b{text-align:right;min-width:52px;font-variant-numeric:tabular-nums}
 #sectionQuotaHistory{margin-top:10px}
+
+#quotaNotice{display:flex;align-items:center;justify-content:space-between;gap:12px;width:min(90%,820px);margin:8px auto;padding:12px 14px;background:#eaf6f2;border:1px solid #c5e4d9;border-radius:14px;color:#114b40;font-size:14px}
+#quotaForecast{font-size:13px;color:#3e615b}
+#quotaResume{flex:none;min-height:44px}
+nav .children button[data-rank="3.5"]::before{background-color:#eaf6f2;--chat-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230d6e56' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 6v6l4 2'/%3E%3C/svg%3E")}
+nav .children button[data-rank="3.5"]>time{grid-column:2/-1;grid-row:auto;text-align:left;max-width:none;color:var(--accent)}
+@media(max-width:740px){
+  #quotaNotice{width:calc(100% - 20px);gap:8px;flex-wrap:wrap;padding:10px 12px;margin:4px auto}
+  #quotaResume.primary{width:100%}
+}

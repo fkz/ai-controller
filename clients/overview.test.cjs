@@ -17,6 +17,10 @@ test('drafts lead new chats, questions and unread results, active and idle chats
   assert.equal(chatRow(p,{...c,progress:{question:{}}}).rank,2)
   assert.equal(chatRow(p,c).rank,2)
   assert.equal(chatRow(p,c).label,'Ungelesen')
+  const waiting=chatRow(p,{...c,quotaResume:true,quotaResetAt:Date.now()/1000+3600})
+  assert.ok(waiting.rank>3&&waiting.rank<4)
+  assert.match(waiting.label,/Wartet auf Kontingent · ca. .* Uhr/)
+  assert.equal(waiting.attention,false)
   const later={...c,savedForLater:true}
   assert.equal(chatRow(p,later).rank,4)
   assert.equal(chatRow(p,later).label,'Für später')
@@ -268,7 +272,7 @@ test('chat actions follow the read button or move next to edit',()=>{
   const bar={append(node){node.parentNode=this}}
   const buttons={parentNode:bar}
   const control=()=>({setAttribute(){},querySelector(){return {}}})
-  const nodes={replyStatus:bar,chatActions:buttons,saveLater:control(),archiveChat:control(),
+  const nodes={replyStatus:bar,chatActions:buttons,quotaNotice:control(),quotaTitle:control(),quotaForecast:control(),quotaResume:control(),saveLater:control(),archiveChat:control(),
     archiveArrow:control(),editChat:{after(node){node.parentNode=header}}}
   const render=vm.runInNewContext(
     source.slice(source.indexOf('function isUnread'),source.indexOf('function chatRow'))+
@@ -286,6 +290,13 @@ test('chat actions follow the read button or move next to edit',()=>{
   render({archived:true},false)
   assert.equal(buttons.parentNode,header)
   assert.equal(nodes.archiveChat.title,'Wiederherstellen')
+  assert.equal(nodes.quotaNotice.hidden,true)
+  render({lastSeq:3,canQuotaResume:true},false)
+  assert.equal(nodes.quotaNotice.hidden,false)
+  assert.equal(nodes.quotaResume.textContent,'Automatisch fortsetzen')
+  render({lastSeq:3,canQuotaResume:true,quotaResume:true},false)
+  assert.equal(nodes.quotaResume.textContent,'Abbrechen')
+  assert.match(nodes.quotaForecast.textContent,/15 Minuten/)
   assert.equal(nodes.saveLater.hidden,true)
   render(null,true)
   assert.ok(buttons.hidden&&bar.hidden)
@@ -633,7 +644,7 @@ test('regenerate title icon sits next to editChat, calls /title and updates chat
   const buttons={parentNode:bar}
   const control=()=>({setAttribute(){},querySelector(){return {}}})
   let afterTarget=null
-  const nodes={replyStatus:bar,chatActions:buttons,saveLater:control(),archiveChat:control(),
+  const nodes={replyStatus:bar,chatActions:buttons,quotaNotice:control(),quotaTitle:control(),quotaForecast:control(),quotaResume:control(),saveLater:control(),archiveChat:control(),
     archiveArrow:control(),
     editChat:{after(node){afterTarget='editChat';node.parentNode=header}},
     regenTitle:{after(node){afterTarget='regenTitle';node.parentNode=header}}}

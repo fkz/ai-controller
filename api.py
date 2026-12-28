@@ -75,6 +75,7 @@ def end_vm_transition(pid, lock):
 
 turn = threading.local()
 LIMITS_INTERVAL = 15 * 60
+QUOTA_RESUME_PERCENT = 50
 LIMIT_PROVIDERS = ("chatgpt", "antigravity", "vibe")
 limits_lock = threading.Lock()
 limits_cache = None
@@ -1045,6 +1046,211 @@ def limits_monitor():
         time.sleep(LIMITS_INTERVAL)
 
 
+def _quota_log(event, auth, pid=None, cid=None, *, windows=None, blocked=(), **details):
+    """One bounded journal entry. Callers pass only local labels and numeric diagnostics."""
+    row = dict(event=event, provider=auth if auth in usage.SUBSCRIPTION_PROVIDERS else "unknown", **details)
+    if pid is not None:
+        row["chat"] = hashlib.sha256(f"{pid}/{cid}".encode("utf-8", "replace")).hexdigest()[:12]
+    if windows is not None:
+        # Group IDs, model names and labels are provider-controlled.
+        row["windows"] = [
+            dict(minutes=w.get("windowMins") if type(w.get("windowMins")) is int else None,
+                 used=usage._window_used_exact(w), blocked=key in blocked,
+                 reset=w.get("resetsAt") if type(w.get("resetsAt")) is int else None)
+            for key, w in list(windows.items())[:12]
+        ]
+    with contextlib.suppress(OSError):
+        print("quota_resume " + json.dumps(row, separators=(",", ":")), flush=True)
+
+
+def _quota_window_key(group, win):
+    group_id = group.get("id") or group.get("name")
+    duration = win.get("bucketId") or win.get("windowMins") or win.get("label")
+    return f"{group_id}/{duration}"
+
+
+def _log_exhausted_windows(payload, previous):
+    def full(info):
+        return {
+            _quota_window_key(group, win): win
+            for group in info.get("groups") or [] for win in group.get("windows") or []
+            if not win.get("disabled") and usage._window_used_exact(win) == 100
+        }
+
+    for auth, (key, _) in usage.SUBSCRIPTION_PROVIDERS.items():
+        info = payload.get(key) or {}
+        if info.get("state") == "connected":
+            current = full(info)
+            new = current.keys() - full((previous or {}).get(key) or {}).keys()
+            if new:
+                _quota_log("exhausted", auth, windows={k: current[k] for k in new}, blocked=new)
+
+
+def _cancel_quota_resume(thread, pid, cid, reason):
+    ticket = thread.pop("quotaResume", None)
+    if ticket:
+        _quota_log("cancelled", ticket["auth"], pid, cid, reason=reason)
+
+
+def quota_windows(payload, auth, model):
+    """Match windows across resets using provider IDs and durations, never reset times."""
+    if auth not in usage.SUBSCRIPTION_PROVIDERS:
+        return {}
+    key, _ = usage.SUBSCRIPTION_PROVIDERS[auth]
+    info = (payload or {}).get(key) or {}
+    if info.get("state") != "connected":
+        return {}
+    groups = info.get("groups") or []
+    pools = {}
+    for group in groups:
+        for win in group.get("windows") or []:
+            pool = usage._classify_group_pool(auth, group, win, len(groups))
+            if pool is None:
+                continue
+            windows = pools.setdefault(pool, {})
+            identity = _quota_window_key(group, win)
+            if identity in windows:
+                # Missing duration/label, keep every window in the safety check.
+                identity += f"/{len(windows)}"
+            windows[identity] = win
+    target = usage.model_quota_pool(auth, model, available_pools=pools)
+    return pools.get(target, {})
+
+
+def quota_blockers(windows, failure=None):
+    blocked = {key for key, win in windows.items() if usage._window_used_exact(win) == 100}
+    if failure:
+        # A prompt can fail before the next provider sample reports 100%.
+        minutes = failure.get("minutes")
+        if minutes:
+            blocked.update(key for key, win in windows.items() if win.get("windowMins") == minutes)
+        elif len(windows) == 1:
+            blocked.update(windows)
+    return blocked
+
+
+def quota_pending(windows, blocked):
+    pending = set()
+    for key in blocked:
+        win = windows.get(key, {})
+        used = usage._window_used_exact(win)
+        if win.get("disabled") or used is None or used > QUOTA_RESUME_PERCENT:
+            pending.add(key)
+    return pending
+
+
+def quota_reset_time(windows, blocked):
+    resets = [windows.get(key, {}).get("resetsAt") for key in quota_pending(windows, blocked)]
+    return max(resets) if resets and all(resets) else None
+
+
+def quota_ready(ticket, windows):
+    # A reset time is only a forecast. A fresh measurement can release a chat early.
+    used = {key: usage._window_used_exact(win) for key, win in windows.items()}
+    if not used or any(win.get("disabled") or used[key] is None for key, win in windows.items()):
+        return False
+    if not set(ticket.get("observed", {})).issubset(used):
+        return False
+    if max(used.values()) >= 100:
+        return False
+    blocked = ticket.get("blocked", [])
+    if blocked:
+        return not quota_pending(windows, blocked)
+    # Unspecific agent error between samples. Don't mistake a low, unchanged
+    # value in an unrelated window for a reset.
+    return max(used.values()) <= QUOTA_RESUME_PERCENT or any(
+        old is not None and old > QUOTA_RESUME_PERCENT >= used[key]
+        for key, old in ticket.get("observed", {}).items()
+    )
+
+
+def quota_offer(thread, auth):
+    windows = quota_windows(last_known_limits, auth, thread.get("model"))
+    failure = thread.get("quotaFailure")
+    blocked = quota_blockers(windows, failure)
+    return windows, blocked, bool(failure or blocked)
+
+
+def resume_after_reset(pid, cid, ticket):
+    try:
+        with operation(pid, "chat", cid):
+            with writer(pid):
+                p = projects()[pid]
+                thread = p if cid == "main" else p["chats"][cid]
+                if thread.get("quotaResume") != ticket:
+                    return
+                del thread["quotaResume"]
+                save(p, p["status"])
+                # VM shutdown during a long quota wait also writes to the main chat.
+                with db_lock:
+                    changed = db.execute(
+                        "SELECT 1 FROM events WHERE project=? AND chat=? AND seq>? "
+                        "AND json_extract(body, '$.vmEvent') IS NULL LIMIT 1",
+                        (pid, cid, ticket["seq"]),
+                    ).fetchone()
+                if (thread.get("archived") or changed
+                        or ticket["auth"] != chat_auth(p, cid)
+                        or ticket["model"] != thread.get("model")):
+                    _quota_log("cancelled", ticket["auth"], pid, cid, reason="chat_changed")
+                    return
+            _quota_log("starting", ticket["auth"], pid, cid)
+            try:
+                chat(p, "Setze die zuletzt unterbrochene Aufgabe am letzten Stand fort.",
+                     ticket["model"], uuid.uuid4().hex, cid, False, thread.get("effort"),
+                     thread.get("permissionMode", "auto"))
+            except Exception:
+                _quota_log("failed", ticket["auth"], pid, cid)
+                event(p, {"error": "Automatisches Fortsetzen fehlgeschlagen."}, cid)
+            finally:
+                invalidate_weekly_spend_cache()
+                with writer(pid):
+                    notify = touch(pid, cid)
+        if notify:
+            notify_push("completed")
+    except Conflict:
+        _quota_log("deferred", ticket["auth"], pid, cid, reason="busy")
+    except KeyError:
+        _quota_log("cancelled", ticket["auth"], pid, cid, reason="missing_chat")
+
+
+def check_quota_resumes(payload):
+    for pid, p in projects().items():
+        for cid, thread in [("main", p), *p.get("chats", {}).items()]:
+            ticket = thread.get("quotaResume")
+            if not ticket or ticket["created"] >= payload["fetchedAt"]:
+                continue
+            windows = quota_windows(payload, ticket["auth"], ticket["model"])
+            if not windows:
+                _quota_log("deferred", ticket["auth"], pid, cid, reason="no_measurement")
+                continue
+            # Remember any additional window that fills while waiting, including
+            # the first confirmation of an agent-reported limit.
+            failure = thread.get("quotaFailure") if not ticket.get("blocked") else None
+            if failure and failure.get("minutes") and not any(
+                win.get("windowMins") == failure["minutes"] for win in windows.values()
+            ):
+                _quota_log("deferred", ticket["auth"], pid, cid, reason="missing_window",
+                           minutes=failure["minutes"], windows=windows)
+                continue
+            blockers = set(ticket.get("blocked", [])) | quota_blockers(windows, failure)
+            # Once one of several windows resets, it can be used again by other
+            # chats while we wait for the remaining window(s).
+            blocked = sorted(quota_pending(windows, blockers) or blockers)
+            if blocked != ticket.get("blocked"):
+                with writer(pid):
+                    latest = projects().get(pid, {})
+                    target = latest if cid == "main" else latest.get("chats", {}).get(cid, {})
+                    if target.get("quotaResume") != ticket:
+                        continue
+                    ticket = target["quotaResume"] = dict(ticket, blocked=blocked)
+                    save(latest, latest["status"])
+            ready = quota_ready(ticket, windows)
+            _quota_log("check", ticket["auth"], pid, cid, ready=ready, windows=windows, blocked=blocked,
+                       threshold=QUOTA_RESUME_PERCENT)
+            if ready:
+                threading.Thread(target=resume_after_reset, args=(pid, cid, ticket), daemon=True).start()
+
+
 def read_limits(refresh=False):
     global limits_cache
     # Snapshots are replaced atomically. Readers never wait on a warm cache.
@@ -1068,7 +1274,9 @@ def read_limits(refresh=False):
                 antigravity=ag_res,
                 vibe=vb_res,
             )
+        _log_exhausted_windows(payload, last_known_limits)
         _persist_limits(payload, sampled_at=sampled_at)
+        check_quota_resumes(payload)
         snapshot = dict(payload)
         for key in LIMIT_PROVIDERS:
             previous = last_known_limits.get(key, {})
@@ -1114,7 +1322,7 @@ MARKDOWN_EXTS = {".md", ".markdown", ".mdx"}
 def operation(pid, action, cid):
     # The first chat acquires the VM lock, the last one releases it.
     lock = locks.setdefault(pid, threading.Lock())
-    shared = action in ("chat", "chats", "fork", "move", "read", "later", "archive")
+    shared = action in ("chat", "chats", "fork", "move", "read", "later", "quota-resume", "archive")
     key = (pid, cid)
     with admission:
         if action == "chat" and key in active:
@@ -2298,6 +2506,62 @@ class AgentError(Exception):
 
 def _session_fingerprint(sid):
     return hashlib.sha256(sid.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+_QUOTA_RULES = {
+    "usage_limit": r"usage limit|usage cap",
+    "rate_limit": r"rate limit",
+    "quota_exhausted": r"quota (?:has been )?(?:exceeded|exhausted|reached)"
+                       r"|exceeded (?:your )?(?:current )?quota|insufficient quota",
+    "resource_exhausted": r"resource exhausted",
+    "usage_limit_de": r"nutzungslimit|kontingent (?:ist )?(?:erschöpft|aufgebraucht)",
+}
+
+
+def _quota_failure(error, diagnostics=None):
+    """Inspect only known paths. Never copy raw keys or string values to diagnostics."""
+    fields = {}
+    codes = {}
+
+    def visit(value, path, depth):
+        if len(fields) + len(codes) >= 24:
+            return
+        if isinstance(value, dict) and depth < 4:
+            for key in ("code", "type", "message", "details", "error", "cause", "data", "reason",
+                        "status", "statusCode", "httpStatus"):
+                if key in value:
+                    visit(value[key], f"{path}.{key}" if path else key, depth + 1)
+        elif isinstance(value, str):
+            text = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", value[:4096])
+            normalized = re.sub(r"[_-]+", " ", text.lower())
+            fields[path or "value"] = normalized
+            if normalized in ("usage limit reached", "rate limit exceeded", "resource exhausted",
+                              "quota exceeded", "insufficient quota", "too many requests", "429"):
+                codes[path or "value"] = normalized.replace(" ", "_")
+        elif type(value) is int and path.split(".")[-1] in ("code", "status", "statusCode", "httpStatus"):
+            if -32768 <= value <= -32000 or 100 <= value < 600:
+                codes[path] = value
+
+    visit(error, "", 0)
+    if diagnostics is not None:
+        diagnostics.update(fields=list(fields), codes=codes)
+    matches = {}
+    for path, text in fields.items():
+        for name, pattern in _QUOTA_RULES.items():
+            if re.search(pattern, text):
+                matches[path] = name
+                break
+    if not matches:
+        return None
+    if diagnostics is not None:
+        diagnostics["matches"] = matches
+    detail = " ".join(fields.values())
+    minutes = None
+    if re.search(r"\b(?:weekly|week|7 days?|wochenlimit)\b", detail):
+        minutes = 10080
+    elif re.search(r"\b5\s*(?:h|hours?|stunden)\b", detail):
+        minutes = 300
+    return dict(minutes=minutes)
 
 
 def _acp_error_hint(error, method, params):
@@ -6129,6 +6393,8 @@ def apply_chat_auth(p, cid, new_auth):
     ):
         thread["lastAgent"] = old_agent
         thread["lastAuth"] = old_auth
+    thread.pop("quotaFailure", None)
+    _cancel_quota_resume(thread, p["id"], cid, "auth_changed")
     thread["auth"] = new_auth
     if cid == "main":
         p["agent"] = new_agent
@@ -6797,6 +7063,14 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         event(p, body, chat_id)
 
     pid = p["id"]
+    thread = p if chat_id == "main" else p["chats"][chat_id]
+    if thread.get("quotaResume") or thread.get("quotaFailure"):
+        with writer(pid):
+            p = projects()[pid]
+            thread = p if chat_id == "main" else p["chats"][chat_id]
+            _cancel_quota_resume(thread, pid, chat_id, "new_prompt")
+            thread.pop("quotaFailure", None)
+            save(p, p["status"])
     with admission:
         pending = vm_transitions.get(pid)
         state = active.get((pid, chat_id))
@@ -6993,6 +7267,25 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             phase(p, "thinking", progress_ctx["plan_detail"])
         elif cur_step == "tool" and not current_tool_detail():
             phase(p, "tool", progress_ctx["plan_detail"])
+
+    def inspect_quota_error(source, error):
+        diagnostics = {}
+        failure = _quota_failure(error, diagnostics)
+        windows = quota_windows(last_known_limits, auth, thread.get("model"))
+        key, _ = usage.SUBSCRIPTION_PROVIDERS[auth]
+        sampled = (last_known_limits or {}).get("sampleTimes", {}).get(key)
+        _quota_log("diagnosis", auth, pid, chat_id, source=source, matched=bool(failure),
+                   sampledAt=sampled if type(sampled) is int else None,
+                   minutes=failure and failure["minutes"], windows=windows,
+                   blocked=quota_blockers(windows, failure), **diagnostics)
+        if not failure:
+            return False
+        with writer(pid):
+            latest = projects()[pid]
+            target = latest if chat_id == "main" else latest["chats"][chat_id]
+            target["quotaFailure"] = failure
+            save(latest, latest["status"])
+        return True
 
     def rpc(i, method, params):
         setting_model = method == "session/set_config_option" and params.get("configId") == "model"
@@ -7194,6 +7487,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 if "error" in msg:
                     error = msg["error"] if isinstance(msg["error"], dict) else {}
                     code = error.get("code")
+                    if subscription and method == "session/prompt" and inspect_quota_error("rpc.error", msg["error"]):
+                        raise AgentError("Nutzungslimit erreicht. Du kannst die Fortsetzung vormerken.")
                     if code == -32000 and auth == "google":
                         raise account.LoginRequired(
                             "Antigravity verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
@@ -7462,6 +7757,20 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             result = rpc(turn_id, "session/prompt", dict(
                 sessionId=thread["session"], prompt=blocks))
             record(result)
+            if subscription:
+                reason = result.get("stopReason")
+                if result.get("error") and inspect_quota_error("result.error", result["error"]):
+                    return result
+                if reason and reason not in ("end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal"):
+                    if inspect_quota_error("result.stopReason", reason):
+                        return result
+                # Some adapters return an ordinary response instead of a structured
+                # error. Only flag likely notices for review, never schedule from prose.
+                if turn_answer and sum(map(len, turn_answer)) <= 1024:
+                    notice = "".join(turn_answer).strip()
+                    if re.match(r"^(?:you['’]ve hit your usage limit|usage limit reached|"
+                                r"nutzungslimit erreicht|quota exceeded|rate limit exceeded)\b", notice, re.I):
+                        _quota_log("reply_hint", auth, pid, chat_id, matched=False)
             if recover_session is not None:
                 record({"sessionRecovered": {"agent": "codex"}})
                 recover_session = None
@@ -7774,6 +8083,13 @@ def public(p, catalog_cache=None, all_projects=None):
                          canMoveProject=chat_info["id"] != "main" and not bool(chat_info.get("progress")))
         chat_info["completedAt"] = thread.get("completedAt")
         chat_info["archived"] = thread.get("archived", False)
+        ticket = thread.get("quotaResume")
+        windows, blocked, offer = quota_offer(thread, auth)
+        chat_info["quotaResume"] = bool(ticket)
+        chat_info["canQuotaResume"] = bool(ticket or offer)
+        if ticket:
+            blocked = set(ticket.get("blocked", [])) | quota_blockers(windows)
+        chat_info["quotaResetAt"] = quota_reset_time(windows, blocked)
         chat_info["savedForLater"] = thread.get("savedForLater", False)
         chat_info["readThrough"] = thread.get("readThrough")
         chat_info["suggestion"] = thread.get("suggestion")
@@ -7794,7 +8110,7 @@ def public(p, catalog_cache=None, all_projects=None):
         ):
             preview = latest_reply_preview(p, chat_info["id"])
         chat_info["lastReplyPreview"] = preview or None
-    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "secretExpiries", "chatSecrets", "chatScripts", "session", "sessions", "previousCodexSessions", "lastAgent", "lastAuth", "completedAt", "readThrough", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
+    return {k: v for k, v in p.items() if k not in ("snapshot", "chats", "secretExpiries", "chatSecrets", "chatScripts", "session", "sessions", "previousCodexSessions", "lastAgent", "lastAuth", "completedAt", "readThrough", "quotaFailure", "quotaResume", "savedForLater", "archived", "suggestion", "lastReplyPreview", "agyAllowRules", "contextUsage")} | {
         "description": p.get("description") or "",
         "chats": chats,
         "models": chats[0]["models"],
@@ -7834,7 +8150,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if action not in {
                     "projects", "account", "google", "mistral", "limits", "models", "history", "usage", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
-                    "download", "chat", "start", "stop", "model-options", "chats", "fork", "move", "route", "settings", "answer", "read", "later", "archive", "push", "search", "title",
+                    "download", "chat", "start", "stop", "model-options", "chats", "fork", "move", "route", "settings", "answer", "read", "later", "quota-resume", "archive", "push", "search", "title",
                 }:
                     action = "unknown"
                 print(
@@ -8714,7 +9030,7 @@ class Handler(BaseHTTPRequestHandler):
             notify_completed = False
             with operation(pid, action, cid):
                 p = projects()[pid]
-                if action in ("read", "later", "archive"):
+                if action in ("read", "later", "quota-resume", "archive"):
                     with writer(pid):
                         p = projects()[pid]
                         thread = p if cid == "main" else p.get("chats", {}).get(cid)
@@ -8725,6 +9041,25 @@ class Handler(BaseHTTPRequestHandler):
                             if not isinstance(body.get("archived"), bool):
                                 return self.reply(400, {"error": "Invalid archived"})
                             thread["archived"] = body["archived"]
+                            _cancel_quota_resume(thread, pid, cid, "archive")
+                        elif action == "quota-resume":
+                            auth = chat_auth(p, cid)
+                            seq = _chat_max_seq(pid, cid)
+                            if (not seq or seq != body.get("lastSeq") or (pid, cid) in active
+                                    or thread.get("archived") or auth not in usage.SUBSCRIPTION_PROVIDERS
+                                    or type(body.get("enabled")) is not bool):
+                                return self.reply(409, {"error": "Chat nicht verfügbar oder geändert"})
+                            if body["enabled"]:
+                                windows, blocked, offer = quota_offer(thread, auth)
+                                if not offer:
+                                    return self.reply(409, {"error": "Kein Nutzungslimit erkannt"})
+                                thread["quotaResume"] = dict(
+                                    seq=seq, auth=auth, model=thread.get("model"), created=time.time(),
+                                    blocked=sorted(blocked),
+                                    observed={k: usage._window_used_exact(w) for k, w in windows.items()},
+                                )
+                            else:
+                                _cancel_quota_resume(thread, pid, cid, "user")
                         elif not stamp or body.get("completedAt") != stamp:
                             return self.reply(409, {"error": "Chat wurde aktualisiert"})
                         elif action == "read":
@@ -8735,6 +9070,9 @@ class Handler(BaseHTTPRequestHandler):
                         else:
                             return self.reply(400, {"error": "Invalid savedForLater"})
                         save(p, p["status"])
+                        if action == "quota-resume" and body["enabled"]:
+                            _quota_log("queued", auth, pid, cid, windows=windows, blocked=blocked,
+                                       source="agent" if thread.get("quotaFailure") else "measurement")
                     return self.reply(200, {"ok": True})
                 if action == "fork":
                     try:

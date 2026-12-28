@@ -17,6 +17,11 @@ import storage
 import worker
 
 
+def quota_logs(log):
+    return [json.loads(call.args[0].removeprefix("quota_resume "))
+            for call in log.call_args_list if str(call.args[0]).startswith("quota_resume ")]
+
+
 def adapter(session, text):
     proc = Mock()
     proc.stdin = io.StringIO()
@@ -751,6 +756,164 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual([c["id"] for c in chats if c["archived"]], [chat])
             self.call(path + "/archive", dict(chatId=chat, archived=False))
             self.assertFalse(any(c["archived"] for c in self.call()[0]["chats"]))
+
+    def test_quota_resume(self):
+        self.enterContext(patch.object(api, "last_known_limits", self.quota_sample(100, 85)))
+        pid = self.call("", {"name": "demo"}, 201)["id"]
+        p = api.projects()[pid]
+        p["auth"] = "chatgpt"
+        api.save(p, p["status"])
+        api.event(p, {"error": "Usage limit"})
+        path = "/" + pid + "/quota-resume"
+        body = dict(lastSeq=api._chat_max_seq(pid, "main"), enabled=True)
+        self.call(path, body)
+        ticket = api.projects()[pid]["quotaResume"]
+        self.assertTrue(self.call()[0]["chats"][0]["quotaResume"])
+        self.call(path, dict(body, enabled=False))
+        with patch.object(api, "chat") as run:
+            api.resume_after_reset(pid, "main", ticket)
+            run.assert_not_called()
+            self.call(path, body)
+            ticket = api.projects()[pid]["quotaResume"]
+            api.event(p, {"vmEvent": "end", "vm": 123})
+            api.resume_after_reset(pid, "main", ticket)
+            api.resume_after_reset(pid, "main", ticket)
+            run.assert_called_once()
+        self.assertFalse(self.call()[0]["chats"][0]["quotaResume"])
+
+    @staticmethod
+    def quota_sample(short, weekly, state="connected"):
+        return dict(fetchedAt=4000000000, chatgpt=dict(state=state, groups=[
+            dict(name="Codex", windows=[
+                dict(windowMins=300, usedPercent=short, resetsAt=4000000500),
+                dict(windowMins=10080, usedPercent=weekly, resetsAt=4000100000),
+            ]),
+            dict(name="Codex Spark", windows=[dict(windowMins=300, usedPercent=100)]),
+        ]))
+
+    def test_quota_windows(self):
+        ticket = dict(blocked=["Codex/300"], observed={"Codex/300": 100, "Codex/10080": 86})
+        for short, weekly, ready in [(100, 0, False), (51, 10, False), (None, 20, False),
+                                     (50, 86, True), (0, 99, True), (0, 100, False)]:
+            data = self.quota_sample(short, weekly)
+            windows = api.quota_windows(data, "chatgpt", "gpt-5.4")
+            self.assertEqual(api.quota_ready(ticket, windows), ready)
+        self.assertFalse(api.quota_ready(ticket, api.quota_windows(
+            self.quota_sample(0, 18, "error"), "chatgpt", None)))
+        self.assertFalse(api.quota_ready(ticket, {"Codex/10080": dict(usedPercent=0)}))
+        windows = api.quota_windows(self.quota_sample(100, 2), "chatgpt", None)
+        self.assertEqual(api.quota_reset_time(windows, set(windows)), 4000000500)
+        self.assertIsNone(api._quota_failure({"message": "connection timed out"}))
+        self.assertIsNotNone(api._quota_failure({"code": "usageLimitReached"}))
+        ticket["blocked"] = ["Codex/10080"]
+        self.assertTrue(api.quota_ready(ticket, api.quota_windows(
+            self.quota_sample(92, 0), "chatgpt", None)))
+
+    def test_quota_log_unknown_error_and_reply_hint(self):
+        self.enterContext(patch.object(api, "last_known_limits", self.quota_sample(18, 30)))
+        log = self.enterContext(patch("builtins.print"))
+        for response, text, status in [
+            (dict(error={"code": -32603, "message": "private",
+                         "data": {"httpStatus": 429, "private-key": "private"}}), "Partial", 502),
+            (dict(result={"stopReason": "end_turn"}), "You've hit your usage limit. private", 200),
+            (dict(result={"stopReason": "end_turn"}), "Here is an example of a usage limit.", 200),
+            (dict(result={"stopReason": "rateLimitExceeded"}), "partial", 200),
+            (dict(result={"stopReason": "error", "error": {"status": "RESOURCE_EXHAUSTED"}}), "partial", 200),
+        ]:
+            pid = self.call("", {"name": "private", "auth": "chatgpt"}, 201)["id"]
+            proc = adapter("private", text)
+            rows = proc.stdout.getvalue().splitlines()
+            rows[-2] = json.dumps(dict(method="session/update", params=dict(update=dict(
+                sessionUpdate="agent_message_chunk", content=dict(type="text", text=text)))))
+            rows[-1] = json.dumps(dict(id=3, **response))
+            proc.stdout = io.StringIO("\n".join(rows) + "\n")
+            with patch.object(api, "start"), patch.object(account, "access", return_value="private"), \
+                    patch.object(worker, "connect", return_value=proc):
+                self.call("/"+pid+"/chat", {"prompt": "private"}, status)
+            expected = response.get("result", {}).get("stopReason") in ("error", "rateLimitExceeded")
+            self.assertEqual(api.public(api.projects()[pid])["chats"][0]["canQuotaResume"], expected)
+        entries = quota_logs(log)
+        self.assertEqual([row["event"] for row in entries], ["diagnosis", "reply_hint", "diagnosis", "diagnosis"])
+        self.assertFalse(entries[0]["matched"])
+        self.assertEqual(entries[0]["codes"], {"code": -32603, "data.httpStatus": 429})
+        self.assertEqual(entries[2]["source"], "result.stopReason")
+        self.assertEqual(entries[2]["matches"]["value"], "rate_limit")
+        self.assertEqual(entries[3]["source"], "result.error")
+        self.assertNotIn("private", json.dumps(entries))
+        self.assertNotIn(pid, json.dumps(entries))
+
+    def test_quota_log_only_new_exhaustion(self):
+        sample = self.quota_sample(100, 79)
+        group = sample["chatgpt"]["groups"][0]
+        group["name"] = "private"
+        group["windows"][0]["label"] = "private"
+        with patch("builtins.print") as log:
+            api._log_exhausted_windows(sample, self.quota_sample(97, 79))
+            api._log_exhausted_windows(sample, sample)
+            api._log_exhausted_windows(self.quota_sample(100, 100, "error"), sample)
+        entries = quota_logs(log)
+        self.assertEqual(len(entries), 1)
+        self.assertNotIn("private", json.dumps(entries))
+        self.assertEqual(entries[0]["event"], "exhausted")
+        self.assertEqual(entries[0]["windows"][0]["minutes"], 300)
+
+    def test_quota_prompt_error(self):
+        log = self.enterContext(patch("builtins.print"))
+        pid = self.call("", {"name": "demo", "auth": "chatgpt"}, 201)["id"]
+        proc = adapter("test", "partial")
+        proc.stdout = io.StringIO(proc.stdout.getvalue().replace(
+            '"result": {"stopReason": "end_turn"}',
+            '"error": {"code": -32603, "data": {"error": {"code": "usage_limit_reached", '
+            '"message": "5 hour usage limit, private"}}}'))
+        self.enterContext(patch.object(api, "last_known_limits", self.quota_sample(87, 94)))
+        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "connect", return_value=proc):
+            error = self.call("/"+pid+"/chat", {"prompt": "Hi"}, 502)["error"]
+        self.assertIn("Nutzungslimit", error)
+        self.assertNotIn("private", error)
+        chat = self.call()[0]["chats"][0]
+        self.assertTrue(chat["canQuotaResume"])
+        self.assertEqual(chat["quotaResetAt"], 4000000500)
+        self.call("/"+pid+"/quota-resume", dict(lastSeq=chat["lastSeq"], enabled=True))
+        with patch.object(api.threading, "Thread") as launch:
+            api.check_quota_resumes(self.quota_sample(81, 94))
+            launch.assert_not_called()
+            api.check_quota_resumes(self.quota_sample(12, 94))
+            launch.return_value.start.assert_called_once()
+
+        diagnosis, queued, waiting, ready = quota_logs(log)
+        self.assertNotIn("private", str(diagnosis))
+        self.assertEqual(diagnosis["source"], "rpc.error")
+        self.assertEqual(diagnosis["codes"]["data.error.code"], "usage_limit_reached")
+        self.assertEqual(diagnosis["minutes"], 300)
+        self.assertTrue(diagnosis["matched"])
+        self.assertEqual(queued["source"], "agent")
+        self.assertEqual(diagnosis["chat"], ready["chat"])
+        self.assertFalse(waiting["ready"])
+        self.assertTrue(ready["ready"])
+        self.assertEqual(ready["windows"][1]["used"], 94)
+
+    def test_quota_multiple_windows_and_early_reset(self):
+        pid = self.call("", {"name": "demo", "auth": "chatgpt"}, 201)["id"]
+        api.event(api.projects()[pid], {"role": "user", "text": "Hi"})
+        self.enterContext(patch.object(api, "last_known_limits", self.quota_sample(20, 92)))
+        chat = self.call()[0]["chats"][0]
+        self.assertFalse(chat["canQuotaResume"])
+        path = "/"+pid+"/quota-resume"
+        body = dict(lastSeq=chat["lastSeq"], enabled=True)
+        self.call(path, body, 409)
+        api.last_known_limits = self.quota_sample(100, 92)
+        self.call(path, body)
+        self.assertEqual(self.call()[0]["chats"][0]["quotaResetAt"], 4000000500)
+        with patch.object(api.threading, "Thread") as launch:
+            api.check_quota_resumes(self.quota_sample(100, 100))
+            api.check_quota_resumes(self.quota_sample(0, 94))
+            launch.assert_not_called()
+            api.last_known_limits = self.quota_sample(0, 94)
+            self.assertEqual(api.public(api.projects()[pid])["chats"][0]["quotaResetAt"], 4000100000)
+            # The short window has reset and is now being used by another chat.
+            api.check_quota_resumes(self.quota_sample(72, 25))
+            launch.return_value.start.assert_called_once()
 
     def test_read_status(self):
         pid = self.call("", {"name": "demo"}, 201)["id"]
