@@ -109,6 +109,7 @@
     </div>
     <details id="sectionLimits">
       <summary>Abo-Kontingente</summary>
+      <button id="sectionQuotaHistory" type="button" aria-haspopup="dialog">Verlauf anzeigen</button>
       <div id="sectionLimitsContent"></div>
     </details>
     <div id="sectionDetails"></div>
@@ -332,10 +333,37 @@
 <footer><button id="cancelChat" type="button">Abbrechen</button><button id="addChat" class="primary">Speichern</button></footer>
 </form></dialog>
 <dialog id="limitsDialog" aria-labelledby="limitsTitle">
-<h1 id="limitsTitle">Kontingente</h1>
-<p>Alle Zeitfenster und Reset-Zeiten deiner verbundenen Abos.</p>
+<div class="qh-head"><h1 id="limitsTitle">Abo-Verbrauch</h1><button id="closeLimits" aria-label="Schließen">×</button></div>
+<div class="qh-tabs"><button id="quotaOverview" aria-pressed="true">Übersicht</button><button id="quotaHistory" aria-pressed="false">Verlauf</button></div>
+<div id="quotaSummary">
 <div id="limitsContent" role="status"></div>
-<footer><button id="refreshLimits" type="button">Aktualisieren</button><button id="closeLimits" class="primary" type="button">Schließen</button></footer>
+<footer><button id="refreshLimits" class="primary" type="button">Aktualisieren</button></footer>
+</div>
+<div id="quotaTimeline" hidden>
+  <div class="qh-windows" role="group" aria-label="Kontingent">
+    <button data-window="10080" aria-pressed="true">Wochenlimit</button>
+    <button data-window="300" aria-pressed="false">5-Stunden-Limit</button>
+  </div>
+  <div class="qh-days" role="group" aria-label="Zeitraum">
+    <button data-days="1">24 Std.</button><button data-days="7" aria-pressed="true">7 Tage</button>
+    <button data-days="30">30 T.</button><button data-days="90">90 T.</button><button data-days="180">180 T.</button>
+  </div>
+  <div id="qhStatus" role="status"></div>
+  <div id="qhResult" hidden>
+    <div class="qh-head"><strong id="qhDates"></strong><span class="qh-reset">Reset</span></div>
+    <div id="qhPlot" tabindex="0" role="slider" aria-label="Messzeitpunkt" aria-valuemin="1">
+      <canvas id="qhGraph"></canvas><canvas id="qhMarker"></canvas>
+    </div>
+    <div class="qh-card">
+      <div class="qh-head"><strong id="qhTime"></strong>
+        <button id="qhPrev" aria-label="Vorheriger Messpunkt">‹</button>
+        <button id="qhNext" aria-label="Nächster Messpunkt">›</button>
+      </div>
+      <div id="qhValues"></div>
+    </div>
+    <div class="qh-hint">Messpunkt antippen oder im Diagramm ziehen</div>
+  </div>
+</div>
 </dialog>
 <dialog id="imagePicker" aria-labelledby="imagePickerTitle">
 <h1 id="imagePickerTitle">Bilder im App-Bereich</h1>
@@ -369,5 +397,6 @@
 <script src="notifications.js"></script>
 <script src="chat_overview.js"></script>
 <script src="app.js"></script>
+<script src="quota_history.js"></script>
 <script src="images.js"></script>
 </body></html>

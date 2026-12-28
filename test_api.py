@@ -2820,6 +2820,48 @@ class LimitsTests(unittest.TestCase):
         self.assertEqual(windows[2]["usedPercent"], 0)
         self.assertIsNone(windows[2]["resetsAt"])
 
+    def test_quota_history_imports_recent_weekly_changes_once(self):
+        stamp = int(api.time.time()) - 3600
+        with api.db_lock, api.db:
+            api.db.execute("DELETE FROM controller_meta WHERE key='quota_history_v1'")
+            api.db.executemany(
+                "INSERT INTO usage_limit_samples(provider,pool,group_name,sampled_at,used_percent) "
+                "VALUES('chatgpt','default','Codex',?,55)", [(stamp,), (stamp-181*86400,)]
+            )
+            api._migrate_quota_history_locked()
+            self.assertEqual(api.db.execute("SELECT COUNT(*) FROM quota_history").fetchone()[0], 1)
+            api.db.execute("DELETE FROM quota_history")
+            api._migrate_quota_history_locked()
+            self.assertEqual(api.db.execute("SELECT COUNT(*) FROM quota_history").fetchone()[0], 0)
+
+    def test_quota_history(self):
+        path = "/limits/history"
+        self.call(path, token="wrong", code=401)
+        self.call(path + "?days=2", code=400)
+        self.call(path + "?window=60", code=400)
+        now = int(api.time.time())
+        payload = {"antigravity": {"state": "connected", "groups": [{
+            "name": "Gemini", "windows": [
+                {"label": "Wochenfenster", "usedPercentExact": 23.75, "resetsAt": now+86400},
+                {"label": "5-Stunden-Fenster", "usedPercent": 33, "resetsAt": now+3600},
+                {"windowMins": 300, "usedPercent": 98, "disabled": True},
+            ]
+        }]}}
+        for t in (now-181*86400, now-2*86400, now-900, now-30):
+            api._persist_limits(dict(payload, fetchedAt=t), sampled_at=t)
+        api._persist_limits({"antigravity": {"state": "error"}, "fetchedAt": now})
+        weekly = self.call(path)["series"][0]
+        self.assertEqual(weekly["provider"], "google")
+        self.assertEqual(weekly["name"], "Gemini")
+        self.assertEqual(len(weekly["points"]), 3)
+        self.assertEqual(weekly["points"][-1], [now-30, 23.75, now+86400])
+        short = self.call(path + "?window=300&days=1")["series"][0]
+        self.assertEqual(short["points"], [[now-900, 33, now+3600], [now-30, 33, now+3600]])
+        self.assertEqual(len(self.call(path + "?days=180")["series"][0]["points"]), 3)
+        api.invalidate_limits(provider="google")
+        self.assertEqual(self.call(path)["series"], [])
+        self.assertEqual(self.call(path+"?window=300")["series"], [])
+
     def test_limits_monitor_and_stale_reads(self):
         with patch.object(api, "read_limits") as read, patch.object(
             api.time, "sleep", side_effect=StopIteration

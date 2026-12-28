@@ -120,6 +120,7 @@ def invalidate_limits(clear_persisted=True, provider=None):
                         )
                     else:
                         db.execute("DELETE FROM controller_meta WHERE key='limits'")
+                    db.execute("DELETE FROM quota_history WHERE provider=?", (provider,))
                     db.execute("DELETE FROM usage_limit_samples WHERE provider=?", (provider,))
         return
     last_known_limits = None
@@ -127,6 +128,7 @@ def invalidate_limits(clear_persisted=True, provider=None):
         with contextlib.suppress(sqlite3.Error):
             with db_lock, db:
                 db.execute("DELETE FROM controller_meta WHERE key='limits'")
+                db.execute("DELETE FROM quota_history")
                 db.execute("DELETE FROM usage_limit_samples")
 
 
@@ -298,6 +300,67 @@ def read_vibe_models(auth, refresh=False):
 LIMIT_SAMPLES_RETENTION_DAYS = 180
 
 
+def _migrate_quota_history_locked():
+    if not db.execute("SELECT 1 FROM controller_meta WHERE key='quota_history_v1'").fetchone():
+        db.execute(
+            "INSERT OR IGNORE INTO quota_history "
+            "SELECT 10080, CAST(sampled_at AS INTEGER), provider, COALESCE(group_name,''), "
+            "used_percent, resets_at FROM usage_limit_samples WHERE sampled_at >= ?",
+            (time.time() - LIMIT_SAMPLES_RETENTION_DAYS * 86400,),
+        )
+        db.execute("INSERT INTO controller_meta VALUES('quota_history_v1','1')")
+
+
+def _record_quota_history_locked(payload, sampled_at):
+    # Only live responses count. A stale fallback must not become a new reading.
+    stamp = int(sampled_at if sampled_at is not None else payload["fetchedAt"])
+    db.execute("DELETE FROM quota_history WHERE sampled_at < ?",
+               (time.time() - LIMIT_SAMPLES_RETENTION_DAYS * 86400,))
+    for provider, (key, _) in usage.SUBSCRIPTION_PROVIDERS.items():
+        info = payload.get(key) or {}
+        if info.get("state") != "connected":
+            continue
+        for group in info.get("groups") or []:
+            name = group.get("name") or ""
+            for win in group.get("windows") or []:
+                percent = usage._window_used_exact(win)
+                if percent is None or win.get("disabled"):
+                    continue
+                label = win.get("label") or ""
+                if usage._is_weekly_window(win):
+                    minutes = 10080
+                elif win.get("windowMins") == 300 or label.endswith("5-Stunden-Fenster"):
+                    minutes = 300
+                else:
+                    continue
+                reset = win.get("resetsAt")
+                if not isinstance(reset, (int, float)) or reset <= 0:
+                    reset = None
+                elif reset <= stamp:
+                    continue
+                series = name
+                if " · " in label:
+                    series = " · ".join(filter(None, (name, label.rsplit(" · ", 1)[0])))
+                db.execute("INSERT OR REPLACE INTO quota_history VALUES(?,?,?,?,?,?)",
+                           (minutes, stamp, provider, series, percent, reset))
+
+
+def quota_history(minutes, days):
+    end = int(time.time())
+    start = end - days * 86400
+    with db_lock:
+        rows = db.execute(
+            "SELECT sampled_at, provider, name, percent, resets_at FROM quota_history "
+            "WHERE minutes=? AND sampled_at BETWEEN ? AND ? ORDER BY sampled_at, provider, name",
+            (minutes, start, end),
+        ).fetchall()
+    series = {}
+    for stamp, provider, name, percent, reset in rows:
+        entry = series.setdefault((provider, name), dict(provider=provider, name=name, points=[]))
+        entry["points"].append((stamp, percent, reset))
+    return dict(start=start, end=end, series=list(series.values()))
+
+
 def _record_limit_samples_locked(payload, sampled_at=None):
     """Persist new weekly quota observations into usage_limit_samples (caller holds db_lock + tx)."""
     global weekly_spend_cache
@@ -375,6 +438,7 @@ def _persist_limits(payload, sampled_at=None):
                     (json.dumps(merged),),
                 )
                 _record_limit_samples_locked(payload, sampled_at=sampled_at)
+                _record_quota_history_locked(payload, sampled_at)
 
 
 def _load_persisted_limits():
@@ -1530,6 +1594,13 @@ def init():
             PRIMARY KEY(project, chat)
         );
         CREATE TABLE IF NOT EXISTS usage_meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS quota_history(
+            minutes INTEGER NOT NULL, sampled_at INTEGER NOT NULL,
+            provider TEXT NOT NULL, name TEXT NOT NULL,
+            percent REAL NOT NULL, resets_at INTEGER,
+            PRIMARY KEY(minutes, sampled_at, provider, name)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS quota_history_age ON quota_history(sampled_at);
         CREATE TABLE IF NOT EXISTS usage_limit_samples(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             provider TEXT NOT NULL,
@@ -1547,6 +1618,7 @@ def init():
     )
 
     with db:
+        _migrate_quota_history_locked()
         db.execute(
             "UPDATE script_runs SET status='interrupted', finished_at=COALESCE(finished_at, ?) WHERE status='running'",
             (time.time(),),
@@ -7796,6 +7868,13 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     return self.reply(400, {"error": "Ungültige Audiodaten"})
                 return self.reply(200, result)
+            if not post and parts == ["projects", "limits", "history"]:
+                qs = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                window = qs.get("window", ["10080"])[0]
+                days = qs.get("days", ["7"])[0]
+                if window not in ("300", "10080") or days not in ("1", "7", "30", "90", "180"):
+                    return self.reply(400, {"error": "Ungültiger Zeitraum"})
+                return self.reply(200, quota_history(int(window), int(days)))
             if not post and parts == ["projects", "limits"]:
                 refresh = urllib.parse.parse_qs(url.query).get("refresh", [""])[0] in ("1", "true")
                 return self.reply(200, read_limits(refresh=refresh))
