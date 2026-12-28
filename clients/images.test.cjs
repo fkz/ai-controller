@@ -69,7 +69,7 @@ test('desktop image store import, list, upload, binaryDataUrl and delete',async 
   assert.equal((await mod.manageImages(null,{images:'list'})).length,0)
 })
 
-test('UI image picker (+) and shared image chat selection flow',async()=>{
+async function imageUI(){
   const nodes={}
   function makeNode(tag,text='',cls=''){
     return {
@@ -80,7 +80,7 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
       setAttribute(k,v){this.attrs[k]=v},
       addEventListener(type,fn){this.listeners[type]=fn},
       showModal(){this.open=true},
-      close(){this.open=false},
+      close(){this.open=false;this.onclose?.()},
       focus(){this.focused=true}
     }
   }
@@ -113,6 +113,11 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
     compareChats:()=>0,
     transport:async input=>{
       if(input.images==='pendingShared'){const out=pendingShared;pendingShared=[];return out}
+      if(input.images==='preview')return {src:stored.find(i=>i.id===input.id).thumb}
+      if(input.images==='import'){
+        assert.equal(input.data,'AA==')
+        return {id:'copy',name:input.name}
+      }
       if(input.images==='list')return [...stored]
       if(input.images==='delete'){const idx=stored.findIndex(i=>i.id===input.id);if(idx>=0)stored.splice(idx,1);return {ok:true}}
       return []
@@ -123,6 +128,33 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
   vm.runInContext(fs.readFileSync(__dirname+'/ui/images.js','utf8'),ctx)
   await new Promise(r=>setImmediate(r))
 
+  // Draft editing uses full image coordinates and replaces only the attachment.
+  ctx.Image=class {naturalWidth=400; naturalHeight=200; async decode(){} removeAttribute(){}}
+  ctx.ResizeObserver=class {observe(){} disconnect(){}}
+  const canvas=$('editCanvas')
+  let strokes=0
+  const paint=new Proxy({stroke(){strokes++}},{get:(t,k)=>t[k]||(()=>{})})
+  Object.assign(canvas,{
+    getContext:()=>paint,style:{},clientWidth:200,setPointerCapture(){},
+    getBoundingClientRect:()=>({left:0,top:0,width:200,height:100}),
+    toDataURL:()=>'data:image/png;base64,AA=='
+  })
+  function drag(){
+    canvas.onpointerdown({button:0,pointerId:1,clientX:150,clientY:75})
+    canvas.onpointerup({pointerId:1,clientX:50,clientY:25})
+  }
+  const stage=$('editStage')
+  stage.getBoundingClientRect=canvas.getBoundingClientRect
+  function swipe(dx,dy=0){
+    stage.ontouchstart({touches:[{clientX:100,clientY:50}]})
+    return stage.ontouchend({touches:[],changedTouches:[{clientX:100+dx,clientY:50+dy}]})
+  }
+  return {ctx,$,stored,selectedCalls,canvas,drag,swipe,strokes:()=>strokes,
+    share:item=>{pendingShared=[item]},updates:()=>turnUpdates}
+}
+
+test('UI image picker (+) and shared image chat selection flow',async()=>{
+  const {ctx,$,stored,selectedCalls,share,updates,canvas,drag,strokes}=await imageUI()
   // Shared image arrived before connect -> waits until config is set
   assert.equal($('shareTarget').open,false)
   ctx.config={url:'https://example.org',token:'t'}
@@ -152,37 +184,16 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
   await $('attach').onclick()
   await $('imageGrid').children[0].children[1].onclick({stopPropagation(){}})
   assert.deepEqual(Array.from(ctx.currentDraftImages(),i=>i.id),['2'.repeat(32)])
-  assert.ok(turnUpdates>0)
-  pendingShared=[stored[0]]
+  assert.ok(updates()>0)
+  share(stored[0])
   await ctx.window.checkSharedImages()
   $('shareNew').onclick()
   assert.equal($('shareTarget').open,false)
   assert.equal(ctx.draftKey(),'__new__')
   assert.equal(ctx.currentDraftImages()[0].id,stored[0].id)
 
-  // Draft editing uses full image coordinates and replaces only the attachment.
-  ctx.Image=class {naturalWidth=400; naturalHeight=200; async decode(){}}
-  ctx.ResizeObserver=class {observe(){}}
-  const canvas=$('editCanvas')
-  let strokes=0
-  const paint=new Proxy({stroke(){strokes++}},{get:(t,k)=>t[k]||(()=>{})})
-  Object.assign(canvas,{
-    getContext:()=>paint,style:{},clientWidth:200,setPointerCapture(){},
-    getBoundingClientRect:()=>({left:0,top:0,width:200,height:100}),
-    toDataURL:()=>'data:image/png;base64,AA=='
-  })
-  ctx.transport=async input=>{
-    if(input.images==='preview')return {src:stored[0].thumb}
-    assert.equal(input.images,'import')
-    assert.equal(input.data,'AA==')
-    return {id:'copy',name:input.name}
-  }
   ctx.renderAttachments()
   await $('attachments').children[0].children[0].onclick()
-  function drag(){
-    canvas.onpointerdown({button:0,pointerId:1,clientX:150,clientY:75})
-    canvas.onpointerup({pointerId:1,clientX:50,clientY:25})
-  }
   $('editCrop').onclick()
   drag()
   assert.deepEqual([canvas.width,canvas.height],[200,100])
@@ -197,8 +208,94 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
   assert.equal($('editHint').hidden,false)
   assert.equal($('editPalette').children[4].attrs['aria-pressed'],'true')
   drag()
-  assert.ok(strokes>0)
+  assert.ok(strokes()>0)
   await $('editSave').onclick()
   assert.equal(ctx.currentDraftImages()[0].id,'copy')
   assert.equal(stored[0].id,'2'.repeat(32))
+})
+
+test('Full-screen selection adds the viewed original and keeps previously selected images',async()=>{
+  const {ctx,$,stored,swipe}=await imageUI()
+  await $('attach').onclick()
+  $('imageGrid').children[0].children[0].onclick()
+  await $('imageGrid').children[0].children[2].onclick()
+  assert.equal($('editPrev').disabled,true)
+  assert.equal($('editSave').disabled,false)
+  assert.equal($('editSaveText').textContent,'Übernehmen')
+  await swipe(-20)
+  await swipe(-80,90)
+  $('editZoom').onclick()
+  await swipe(-80)
+  assert.equal($('editName').textContent,stored[0].name)
+  $('editZoom').onclick()
+  await swipe(-80)
+  assert.equal($('editNext').disabled,true)
+  assert.equal($('editPosition').textContent,'2 von 2')
+  await swipe(80)
+  assert.equal($('editName').textContent,stored[0].name)
+  await $('editNext').onclick()
+  assert.equal($('editSaveText').textContent,'Übernehmen (2)')
+  await $('editSave').onclick()
+  assert.equal($('localEditor').open,false)
+  assert.equal($('imagePicker').open,false)
+  assert.deepEqual(Array.from(ctx.currentDraftImages()),stored)
+
+  await $('attachments').children[1].children[0].onclick()
+  await $('localEditor').onkeydown({key:'ArrowLeft',preventDefault(){}})
+  assert.equal($('editName').textContent,stored[0].name)
+  assert.equal($('editSaveText').textContent,'Fertig')
+  await $('editSave').onclick()
+  assert.deepEqual(Array.from(ctx.currentDraftImages()),stored)
+})
+
+test('Navigating preserves edits on cancel and applying a copy closes both dialogs',async()=>{
+  const {ctx,$,stored,drag,swipe}=await imageUI()
+  ctx.setDraftImages(ctx.draftKey(),stored)
+  await $('attach').onclick()
+  await $('imageGrid').children[0].children[2].onclick()
+  $('editPen').onclick()
+  drag()
+  await swipe(-80)
+  let prompted=false
+  ctx.confirm=()=>{prompted=true;return false}
+  await $('editNext').onclick()
+  assert.equal(prompted,true)
+  assert.equal($('editName').textContent,stored[0].name)
+  assert.equal($('editSaveText').textContent,'Kopie übernehmen')
+  await $('editSave').onclick()
+  assert.equal($('imagePicker').open,false)
+  assert.equal($('localEditor').open,false)
+  assert.deepEqual(Array.from(ctx.currentDraftImages(),i=>i.id),['copy',stored[1].id])
+})
+
+test('Direct apply respects the attachment limit without duplicating selected originals',async()=>{
+  const {ctx,$,stored}=await imageUI()
+  for(let i=2;i<=10;i++)stored.push({...stored[0],id:String(i)})
+  ctx.setDraftImages(ctx.draftKey(),stored.slice(0,10))
+  await $('attach').onclick()
+  await $('imageGrid').children[10].children[2].onclick()
+  await $('editSave').onclick()
+  assert.equal($('localEditor').open,true)
+  assert.match($('editHint').textContent,/Auswahl voll/)
+  await $('editPrev').onclick()
+  await $('editSave').onclick()
+  assert.equal($('localEditor').open,false)
+  assert.deepEqual(Array.from(ctx.currentDraftImages()),stored.slice(0,10))
+})
+
+test('A failed gallery preview cannot apply a stale image and navigation still works',async()=>{
+  const {ctx,$,stored}=await imageUI()
+  await $('attach').onclick()
+  await $('imageGrid').children[0].children[2].onclick()
+  const transport=ctx.transport
+  ctx.transport=async()=>{throw Error('Fehlendes Bild')}
+  await $('editNext').onclick()
+  assert.equal($('editCanvas').hidden,true)
+  assert.equal($('editSave').disabled,true)
+  assert.equal($('editPrev').disabled,false)
+  assert.match($('editHint').textContent,/Fehlendes Bild/)
+  ctx.transport=transport
+  await $('editPrev').onclick()
+  await $('editSave').onclick()
+  assert.deepEqual(Array.from(ctx.currentDraftImages()),[stored[0]])
 })

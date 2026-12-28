@@ -127,6 +127,10 @@ Beide Apps verwalten Bilder zunächst lokal im privaten App-Bereich, ohne breite
 
 Im Chat öffnet **＋** neben dem Eingabefeld die Bilder im App-Bereich zur Mehrfachauswahl (sowie zum Löschen oder Hinzufügen weiterer Bilder über die System-Dateiauswahl; am Desktop zusätzlich per Einfügen oder Drag-and-Drop). Beim Senden überträgt der Client angehängte Bilder per `POST /projects/{id}/images` an den Controller (PNG, JPEG, WebP oder GIF bis 10 MB) und referenziert sie im Feld `images` von `POST /projects/{id}/chat` (sowie `steer` und `queue`). Der Controller übergibt sie als ACP-Bildinhalt an Codex und Antigravity und liefert gespeicherte Bilder über `GET /projects/{id}/images/{imageId}` für den Chatverlauf aus.
 
+Ein Tipp auf ein Bild im App-Bereich oder im Entwurf öffnet die Großansicht. Mit den Pfeilen oder den Pfeiltasten wechselst du zwischen den Bildern. In der Ansicht bei einfacher Vergrößerung kannst du auch seitlich wischen. Mit zwei Fingern zoomst du, anschließend verschiebst du das Bild mit einem Finger.
+
+**Übernehmen** fügt das angezeigte Bild zusammen mit der bisherigen Auswahl direkt in den Entwurf ein. Nach dem Zuschneiden oder Zeichnen speichert **Kopie übernehmen** die bearbeitete Fassung und verwendet sie im Entwurf. Das Original bleibt im App-Bereich erhalten.
+
 ### Chatübersicht
 
 Ein Klick auf den Chattitel öffnet die Übersicht mit dem Kontextfenster und den Bereichen **Dateien**, **Secrets** und **Skripte**. Die Dateizahl bezieht sich auf den Arbeitsbereich des Chats. Die Secret-Zahl enthält projektweite und zusätzliche Chat-Freigaben.

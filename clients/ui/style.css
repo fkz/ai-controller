@@ -918,7 +918,9 @@ nav .children button[data-rank="3.5"]>time{grid-column:2/-1;grid-row:auto;text-a
 #localEditor svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
 #localEditor button{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 .edit-head{display:flex;align-items:center;gap:12px;padding:6px 10px 6px 18px}
-#editName{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;font-size:15px;font-weight:600}
+.edit-title{min-width:0;flex:1}
+#editName{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;font-weight:600}
+#editPosition{font-size:12px;color:#c5d0da;font-variant-numeric:tabular-nums}
 #editScale{font-size:13px;font-variant-numeric:tabular-nums;color:#d4dce4;padding:3px 10px;background:#ffffff14;border-radius:20px}
 #editClose{background:none;border:none;display:grid;place-items:center;width:44px;height:44px;padding:0}
 #editClose:hover{background:#ffffff14}
@@ -943,7 +945,10 @@ nav .children button[data-rank="3.5"]>time{grid-column:2/-1;grid-row:auto;text-a
 #editCustom::after{content:"";position:absolute;width:14px;height:14px;background:white;border-radius:50%;pointer-events:none}
 #editColor{margin:0;padding:0;position:absolute;inset:0;width:100%;height:100%;cursor:pointer;opacity:0}
 #editCustom:focus-within{outline:2px solid var(--accent);border-radius:8px}
-#editSave{display:flex;align-items:center;justify-content:center;gap:8px;min-height:48px;white-space:nowrap;border-radius:15px;font-weight:600}
+.edit-navigation{display:flex;gap:8px;flex:none}
+.edit-navigation button{border-radius:15px;height:48px}
+#editPrev,#editNext{width:48px;display:grid;place-items:center;padding:0}
+#editSave{display:flex;align-items:center;justify-content:center;gap:6px;flex:1;min-width:184px;padding:0 10px;white-space:nowrap;font-weight:600}
 #editSave:disabled{background:#e6eeeb;color:#516c63;opacity:1}
 #editSave:enabled:hover{background:#095842}
 @media(max-width:740px),(max-height:520px){
@@ -951,13 +956,19 @@ nav .children button[data-rank="3.5"]>time{grid-column:2/-1;grid-row:auto;text-a
 }
 @media(max-width:620px){
   .edit-actions{flex-direction:column;gap:10px}
-  #editSave{width:100%;max-width:380px}
+  .edit-navigation{width:100%;max-width:380px}
+  #editSave{min-width:0}
+}
+@media(max-width:350px){
+  #editSave{font-size:14px}
+  #editSave svg{display:none}
 }
 @media(max-height:520px) and (min-width:540px){
   .edit-head{padding-block:0}
   .edit-panel{padding-block:0 max(6px,env(safe-area-inset-bottom))}
   .edit-options{min-height:44px}
   .edit-actions{flex-direction:row}
-  #editSave{width:auto}
+  .edit-navigation{width:auto;gap:4px}
+  #editSave{min-width:168px;font-size:14px}
   .edit-tools{padding:2px}
 }

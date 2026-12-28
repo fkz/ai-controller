@@ -395,7 +395,8 @@
 </dialog>
 <dialog id="localEditor" aria-label="Bild bearbeiten">
 <div class="edit-head">
-<span id="editName"></span><span id="editScale" aria-label="Zoomfaktor">1×</span>
+<div class="edit-title" aria-live="polite" aria-atomic="true"><div id="editName"></div><div id="editPosition"></div></div>
+<span id="editScale" aria-label="Zoomfaktor">1×</span>
 <button id="editClose" aria-label="Schließen"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
 </div>
 <div id="editStage"><canvas id="editCanvas"></canvas></div>
@@ -414,7 +415,11 @@
 <button id="editPen" aria-controls="editPalette" aria-expanded="false" title="Stift und Farbe" aria-label="Stift und Farbe"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 21l1-5L17 3q1-1 2 0l2 2q1 1 0 2L8 20zM14 6l4 4"/></svg></button>
 <button id="editUndo" title="Rückgängig" aria-label="Rückgängig"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5l-6 6 6 6M3 11h11q7 0 7 8"/></svg></button>
 </div>
-<button id="editSave" class="primary"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg>Kopie übernehmen</button>
+<div class="edit-navigation">
+<button id="editPrev" aria-label="Vorheriges Bild" title="Vorheriges Bild"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+<button id="editSave" class="primary"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg><span id="editSaveText">Übernehmen</span></button>
+<button id="editNext" aria-label="Nächstes Bild" title="Nächstes Bild"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
+</div>
 </div>
 </div>
 </dialog>

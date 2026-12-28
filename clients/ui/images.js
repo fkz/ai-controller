@@ -321,18 +321,20 @@ async function importBrowserFiles(fileList){
   }
 }
 
+function applyImageSelection(key){
+  const byId=new Map(appImages.map(i=>[i.id,i]))
+  const chosen=[...pickerSelected].map(id=>byId.get(id)).filter(Boolean)
+  setDraftImages(key,chosen)
+  $('imagePicker').close()
+  renderAttachments()
+  updateTurnActions()
+}
+
 if(window.Android||window.desktop){
   $('attach').hidden=false
   $('attach').onclick=openImagePicker
   $('closeImagePicker').onclick=()=>$('imagePicker').close()
-  $('applyImagePicker').onclick=()=>{
-    const byId=new Map(appImages.map(i=>[i.id,i]))
-    const chosen=[...pickerSelected].map(id=>byId.get(id)).filter(Boolean)
-    setDraftImages(draftKey(),chosen)
-    $('imagePicker').close()
-    renderAttachments()
-    updateTurnActions()
-  }
+  $('applyImagePicker').onclick=()=>applyImageSelection(draftKey())
   $('pickDeviceImages').onclick=async()=>{
     const btn=$('pickDeviceImages')
     btn.disabled=true
@@ -385,12 +387,40 @@ if(window.Android||window.desktop){
 
 async function editLocalImage(item,picker){
   const key=draftKey()
+  const gallery=picker?appImages:currentDraftImages()
+  let index=gallery.findIndex(i=>i.id===item.id)
   const dialog=$('localEditor'),canvas=$('editCanvas'),stage=$('editStage')
   const ctx=canvas.getContext('2d'),source=new Image()
   const save=$('editSave'),undo=$('editUndo'),hint=$('editHint')
+  const prev=$('editPrev'),next=$('editNext')
+  prev.hidden=next.hidden=gallery.length<2
   const palette=$('editPalette'),color=$('editColor'),custom=$('editCustom')
   const history=[]
-  let mode='View',zoom=1,drag,frame,pan,busy=false,closed=false
+  let mode='View',zoom=1,drag,frame,pan,gesture,busy=false,closed=false,loading=false
+  function selectionFull(){
+    return picker&&!pickerSelected.has(item.id)&&pickerSelected.size>=MAX_CHAT_IMAGES
+  }
+  function updateActions(){
+    const disabled=busy||loading||!!drag
+    prev.disabled=disabled||index<=0
+    next.disabled=disabled||index>=gallery.length-1
+    save.disabled=disabled||canvas.hidden
+    undo.disabled=disabled||!history.length
+    for(const name of ['View','Zoom','Crop','Pen'])$('edit'+name).disabled=busy||canvas.hidden
+    const selected=picker&&pickerSelected.has(item.id)
+    const count=pickerSelected.size+(selected?0:1)
+    let label=picker?'Übernehmen':'Fertig'
+    if(picker&&count>1)label+=' ('+count+')'
+    if(history.length)label='Kopie übernehmen'
+    $('editSaveText').textContent=selectionFull()?'Auswahl voll':label
+    const position=gallery.length>1?(index+1)+' von '+gallery.length:''
+    $('editPosition').textContent=[position,selected?'Ausgewählt':''].filter(Boolean).join(' · ')
+  }
+  function viewHint(){
+    if(zoom>1)return 'Zum Verschieben ziehen · Mit der Lupe einpassen'
+    if(gallery.length>1)return 'Wischen zum Blättern · Zwei Finger zum Zoomen'
+    return 'Zum Zoomen zwei Finger oder die Lupe nutzen'
+  }
   function updateZoom(){
     const button=$('editZoom')
     button.title=zoom===1?'Vergrößern':'Einpassen'
@@ -411,18 +441,14 @@ async function editLocalImage(item,picker){
     stage.ontouchstart=stage.ontouchmove=stage.ontouchend=stage.ontouchcancel=null
     color.onchange=null
     palette.replaceChildren(custom)
-    for(const name of ["View","Crop","Pen","Undo","Save","Zoom","Close"])$("edit"+name).onclick=null
-    dialog.onclose=dialog.oncancel=null
+    for(const name of ['View','Crop','Pen','Undo','Save','Zoom','Close','Prev','Next'])$('edit'+name).onclick=null
+    dialog.onclose=dialog.oncancel=dialog.onkeydown=null
     canvas.width=canvas.height=1
     canvas.onpointerdown=canvas.onpointermove=canvas.onpointerup=canvas.onpointercancel=canvas.onlostpointercapture=null
     source.removeAttribute('src')
   }
   dialog.oncancel=e=>{if(busy)e.preventDefault()}
   $('editClose').onclick=()=>{if(!busy)dialog.close()}
-  $('editName').textContent=item.name||'Bild'
-  hint.textContent='Bild wird geladen …'
-  canvas.hidden=true
-  save.disabled=undo.disabled=true
   function showPalette(open){
     palette.hidden=!open
     hint.hidden=open
@@ -445,8 +471,6 @@ async function editLocalImage(item,picker){
   }
   selectColor(color.value)
   color.onchange=()=>selectColor(color.value)
-  updateZoom()
-  dialog.showModal()
 
   function line(a,b,color,width){
     ctx.strokeStyle=color
@@ -464,7 +488,7 @@ async function editLocalImage(item,picker){
     ctx.translate(-frame.x,-frame.y)
     paint()
     fit()
-    save.disabled=undo.disabled=busy||!history.length
+    updateActions()
   }
   function paint(){
     ctx.clearRect(frame.x,frame.y,frame.w,frame.h)
@@ -474,26 +498,57 @@ async function editLocalImage(item,picker){
     }
   }
   function tool(next){
-    if(drag||busy)return
+    if(drag||busy||canvas.hidden)return
     mode=next
     for(const name of ['View','Crop','Pen'])$('edit'+name).setAttribute('aria-pressed',String(mode===name))
     showPalette(next==='Pen'&&palette.hidden)
     updateZoom()
-    hint.textContent={View:'Zum Zoomen zwei Finger oder die Lupe nutzen',Crop:'Ausschnitt aufziehen und loslassen',Pen:'Zeichnen · Für die Farbe auf den Stift tippen'}[mode]
+    hint.textContent={View:viewHint(),Crop:'Ausschnitt aufziehen und loslassen',Pen:'Zeichnen · Für die Farbe auf den Stift tippen'}[mode]
   }
-  try{
-    const {src}=await transport({images:'preview',id:item.id})
-    if(closed)return
-    source.src=src
-    await source.decode()
-    if(closed)return
-    canvas.hidden=false
-    redraw()
-    observer.observe(stage)
-    tool('View')
-  }catch(err){
-    if(!closed)hint.textContent='Bild konnte nicht geladen werden. '+err.message
-    return
+  async function loadImage(){
+    loading=true
+    gesture=null
+    history.length=0
+    mode='View'
+    zoom=1
+    canvas.hidden=true
+    showPalette(false)
+    $('editName').textContent=item.name||'Bild'
+    hint.textContent='Bild wird geladen …'
+    updateZoom()
+    updateActions()
+    try{
+      const {src}=await transport({images:'preview',id:item.id})
+      if(closed)return
+      source.src=src
+      await source.decode()
+      if(closed)return
+      canvas.hidden=false
+      redraw()
+      tool('View')
+    }catch(err){
+      if(closed)return
+      canvas.hidden=true
+      hint.textContent='Bild konnte nicht geladen werden. '+err.message
+    }finally{
+      loading=false
+      if(!closed)updateActions()
+    }
+  }
+  function navigate(step){
+    if(loading||busy||drag||pan||!gallery[index+step])return
+    if(history.length&&!confirm('Bild wechseln und ungespeicherte Änderungen verwerfen?'))return
+    index+=step
+    item=gallery[index]
+    return loadImage()
+  }
+  prev.onclick=()=>navigate(-1)
+  next.onclick=()=>navigate(1)
+  dialog.onkeydown=e=>{
+    if(e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||e.target===color)return
+    if(e.key!=='ArrowLeft'&&e.key!=='ArrowRight')return
+    e.preventDefault()
+    return navigate(e.key==='ArrowLeft'?-1:1)
   }
   for(const name of ['View','Crop','Pen'])$('edit'+name).onclick=()=>tool(name)
   // Keep the image point under the fingers fixed while scaling.
@@ -502,32 +557,42 @@ async function editLocalImage(item,picker){
     return {u:(x-r.left)/r.width,v:(y-r.top)/r.height}
   }
   function transform(origin,x,y,scale){
+    const wasZoomed=zoom>1
     zoom=Math.max(1,Math.min(8,scale))
+    if(mode==='View'&&wasZoomed!==(zoom>1))hint.textContent=viewHint()
     fit()
     const r=canvas.getBoundingClientRect()
     stage.scrollLeft+=r.left+r.width*origin.u-x
     stage.scrollTop+=r.top+r.height*origin.v-y
     updateZoom()
   }
-  let gesture
   function measure(touches){
     const [a,b=a]=touches
     return {x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2,
       distance:Math.max(1,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY))}
   }
   stage.ontouchstart=e=>{
-    if(busy||e.touches.length>2)return
+    if(busy||canvas.hidden||e.touches.length>2)return
     if(e.touches.length===1&&mode!=='View')return
     if(drag){drag=null;redraw()}
     const {x,y,distance}=measure(e.touches)
-    gesture={origin:anchor(x,y),distance,zoom,count:e.touches.length}
+    gesture={origin:anchor(x,y),x,y,distance,zoom,count:e.touches.length}
   }
   stage.ontouchmove=e=>{
     if(!gesture||gesture.count!==e.touches.length)return
+    if(gesture.count===1&&gesture.zoom===1)return
     const {x,y,distance}=measure(e.touches)
     transform(gesture.origin,x,y,gesture.zoom*distance/gesture.distance)
   }
-  stage.ontouchend=stage.ontouchcancel=()=>{gesture=null}
+  stage.ontouchcancel=()=>{gesture=null}
+  stage.ontouchend=e=>{
+    const start=gesture
+    gesture=null
+    if(start?.count!==1||start.zoom!==1||mode!=='View'||e.touches.length)return
+    const end=e.changedTouches[0]
+    const dx=end.clientX-start.x,dy=end.clientY-start.y
+    if(Math.abs(dx)>=48&&Math.abs(dx)>Math.abs(dy)*1.5)return navigate(dx<0?1:-1)
+  }
   $('editZoom').onclick=()=>{
     if(drag||busy)return
     const r=stage.getBoundingClientRect()
@@ -558,7 +623,7 @@ async function editLocalImage(item,picker){
     showPalette(false)
     canvas.setPointerCapture(e.pointerId)
     drag={id:e.pointerId,points:[point(e)],color:$('editColor').value,width:Math.max(1,4*canvas.width/canvas.clientWidth)}
-    save.disabled=undo.disabled=true
+    updateActions()
   }
   canvas.onlostpointercapture=()=>{
     if(pan){pan=null;updateZoom()}
@@ -608,33 +673,46 @@ async function editLocalImage(item,picker){
     if(drag?.id===e.pointerId){drag=null;redraw()}
   }
   save.onclick=async()=>{
-    if(busy||drag||!history.length)return
+    if(busy||drag||canvas.hidden)return
     showPalette(false)
-    if(picker&&!pickerSelected.has(item.id)&&pickerSelected.size>=MAX_CHAT_IMAGES){
+    if(selectionFull()){
       hint.textContent='Auswahl voll. Bitte zuerst ein Bild abwählen.'
       return
     }
-    busy=save.disabled=undo.disabled=true
+    if(!history.length){
+      dialog.close()
+      if(picker){
+        pickerSelected.add(item.id)
+        applyImageSelection(key)
+      }
+      return
+    }
+    busy=true
+    updateActions()
     hint.textContent='Kopie wird gespeichert …'
     try{
       const data=canvas.toDataURL('image/png').split(',')[1]
       if(!data)throw Error('Bild zu groß')
       const name=(item.name||'Bild').replace(/\.[^.]*$/,'')+'-bearbeitet.png'
       const copy=await transport({images:'import',name,data})
+      dialog.close()
       if(picker){
         appImages.unshift(copy)
         pickerSelected=new Set([...pickerSelected].map(id=>id===item.id?copy.id:id))
         pickerSelected.add(copy.id)
-        renderImageGrid()
+        applyImageSelection(key)
       }else{
         setDraftImages(key,(draftImages.get(key)||[]).map(i=>i.id===item.id?copy:i))
         renderAttachments()
         updateTurnActions()
       }
-      dialog.close()
     }catch(err){
       hint.textContent=err.message
-      busy=save.disabled=undo.disabled=false
+      busy=false
+      updateActions()
     }
   }
+  dialog.showModal()
+  observer.observe(stage)
+  await loadImage()
 }
