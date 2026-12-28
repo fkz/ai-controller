@@ -28,7 +28,7 @@ let
 
   entry = pkgs.makeDesktopItem {
     name = "ai-controller";
-    desktopName = "AI Controller";
+    desktopName = "Controller";
     exec = "${launcher}/bin/ai-controller";
     icon = "ai-controller";
     startupWMClass = "ai-controller";

@@ -211,7 +211,7 @@ final class Push {
         intent.setPackage(distributor);
         intent.putExtra("token", token);
         intent.putExtra("application", app.getPackageName());
-        intent.putExtra("message", "AI Controller");
+        intent.putExtra("message", "Controller");
         PendingIntent pi = PendingIntent.getBroadcast(app, 0,
             new Intent(app, PushReceiver.class), PendingIntent.FLAG_IMMUTABLE);
         intent.putExtra("pi", pi);
@@ -407,7 +407,7 @@ final class Push {
         } catch (Exception ignored) {}
 
         if ("test".equals(event)) {
-            postNotification(app, TEST_ID, CHANNEL_COMPLETED, "AI Controller",
+            postNotification(app, TEST_ID, CHANNEL_COMPLETED, "Controller",
                 "UnifiedPush-Benachrichtigungen funktionieren.", null, null, null, null);
             return;
         }
@@ -442,7 +442,7 @@ final class Push {
         synchronized (Push.class) {
             if (!p.getBoolean("enabled", false) || !token.equals(p.getString("token", ""))) return;
             p.edit().putBoolean("fallbackActive", true).apply();
-            postNotification(app, FALLBACK_ID, channel, "AI Controller", body, null, null, null, null);
+            postNotification(app, FALLBACK_ID, channel, "Controller", body, null, null, null, null);
         }
     }
 
@@ -782,7 +782,7 @@ final class Push {
                 ensureChannels(app);
                 postNotification(app, notifId != 0 ? notifId : notificationId(key),
                     "read".equals(type) ? CHANNEL_COMPLETED : CHANNEL_QUESTIONS,
-                    title != null ? title : "AI Controller",
+                    title != null ? title : "Controller",
                     "Aktion fehlgeschlagen (" + httpEx.getMessage() + ") – tippen zum Öffnen",
                     projectId, chatId, null, null);
             }
@@ -790,7 +790,7 @@ final class Push {
             ensureChannels(app);
             postNotification(app, notifId != 0 ? notifId : notificationId(key),
                 "read".equals(type) ? CHANNEL_COMPLETED : CHANNEL_QUESTIONS,
-                title != null ? title : "AI Controller",
+                title != null ? title : "Controller",
                 "Aktion konnte nicht gesendet werden – tippen zum Öffnen",
                 projectId, chatId, null, null);
         }
@@ -895,7 +895,7 @@ final class Push {
             if (effectiveAlert && !attentionKey.equals(previous) && !viewing && hasNotificationPermission(app)) {
                 alerted.add(key);
                 postNotification(app, notificationId(key), item.optString("channel", CHANNEL_COMPLETED),
-                    item.optString("title", "AI Controller"), item.optString("body", ""),
+                    item.optString("title", "Controller"), item.optString("body", ""),
                     item.optString("projectId"), item.optString("chatId"),
                     attentionKey, currentActions.get(key));
             }

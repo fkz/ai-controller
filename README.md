@@ -1,4 +1,4 @@
-# AI Controller
+# Controller
 
 Ein kleiner Dienst für einen einzelnen vertrauenswürdigen Nutzer. Die Steuerung läuft auf einem dauerhaften Rechner. Jedes Projekt unterstützt mehrere Chats mit Codex, Antigravity und Mistral Vibe und höchstens eine aktive Hetzner-VM. Der erste Prompt startet die VM. In der Seitenleiste ein Projekt aufklappen und einen Chat auswählen oder über **＋ Neuer Chat** anlegen. Chats eines Projekts laufen parallel auf derselben VM. Jeder Chat hat seine eigene ACP-Session, Modellauswahl, Rückfragen, Fortschrittsanzeige und Historie. Nach einem erfolgreichen Stop liegen die Dateien auf einer Hetzner Storage Box, während SQLite den Chat auf dem Controller verfügbar hält.
 
@@ -125,7 +125,7 @@ Alle ChatGPT-Chats verwenden dieselbe Anmeldung. Codex verwaltet sie im privaten
 
 ### Bilder im Chat und Teilen (Android & Desktop)
 
-Beide Apps verwalten Bilder zunächst lokal im privaten App-Bereich, ohne breite Galerie-Berechtigungen anzufordern. Unter Android können ein oder mehrere Bilder aus anderen Apps über das Teilen-Menü direkt an **AI Controller** gesendet werden. Die App speichert die Bilder im App-Bereich und öffnet eine Chat-Auswahl (inklusive **＋ Neuer Chat**), um die Bilder sofort anzuhängen.
+Beide Apps verwalten Bilder zunächst lokal im privaten App-Bereich, ohne breite Galerie-Berechtigungen anzufordern. Unter Android können ein oder mehrere Bilder aus anderen Apps über das Teilen-Menü direkt an **Controller** gesendet werden. Die App speichert die Bilder im App-Bereich und öffnet eine Chat-Auswahl (inklusive **＋ Neuer Chat**), um die Bilder sofort anzuhängen.
 
 Im Chat öffnet **＋** neben dem Eingabefeld die Bilder im App-Bereich zur Mehrfachauswahl (sowie zum Löschen oder Hinzufügen weiterer Bilder über die System-Dateiauswahl; am Desktop zusätzlich per Einfügen oder Drag-and-Drop). Beim Senden überträgt der Client angehängte Bilder per `POST /projects/{id}/images` an den Controller (PNG, JPEG, WebP oder GIF bis 10 MB) und referenziert sie im Feld `images` von `POST /projects/{id}/chat` (sowie `steer` und `queue`). Der Controller übergibt sie als ACP-Bildinhalt an Codex und Antigravity und liefert gespeicherte Bilder über `GET /projects/{id}/images/{imageId}` für den Chatverlauf aus.
 

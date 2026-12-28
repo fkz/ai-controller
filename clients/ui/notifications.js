@@ -474,7 +474,7 @@ function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, 
           const res = await transport({
             notify: {
               key: 'test',
-              title: 'AI Controller',
+              title: 'Controller',
               body: 'Desktop-Benachrichtigungen funktionieren.',
               force: true
             }

@@ -83,7 +83,7 @@ def server(timeout_seconds=45):
             {
                 "clientInfo": {
                     "name": "ai_controller",
-                    "title": "AI Controller",
+                    "title": "Controller",
                     "version": "1",
                 }
             },

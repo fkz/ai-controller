@@ -147,7 +147,7 @@ function renderImageGrid(){
   const grid=$('imageGrid')
   const apply=$('applyImagePicker')
   if(!appImages.length){
-    grid.replaceChildren(el('p','Noch keine Bilder im App-Bereich. Teile Bilder aus anderen Apps mit AI Controller oder tippe auf „Bild hinzufügen“.','image-empty'))
+    grid.replaceChildren(el('p','Noch keine Bilder im App-Bereich. Teile Bilder aus anderen Apps mit Controller oder tippe auf „Bild hinzufügen“.','image-empty'))
   }else{
     grid.replaceChildren(...appImages.map(item=>{
       const selected=pickerSelected.has(item.id)

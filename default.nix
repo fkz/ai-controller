@@ -456,14 +456,14 @@ in {
       isSystemUser = true;
       group = "ai-controller-journal";
       extraGroups = [ "systemd-journal" ];
-      description = "AI Controller journalctl file-IPC helper";
+      description = "Controller journalctl file-IPC helper";
     };
   };
   config.systemd.tmpfiles.rules = lib.mkIf journalEnabled [
     "d ${journalSpoolDir} 0770 root ai-controller-journal -"
   ];
   config.systemd.paths.ai-controller-journal = lib.mkIf journalEnabled {
-    description = "Watch for AI Controller journalctl requests";
+    description = "Watch for Controller journalctl requests";
     wantedBy = [ "multi-user.target" ];
     after = [ "systemd-tmpfiles-setup.service" ];
     pathConfig = {
@@ -474,7 +474,7 @@ in {
     };
   };
   config.systemd.services.ai-controller-journal = lib.mkIf journalEnabled {
-    description = "AI Controller journalctl file-IPC helper";
+    description = "Controller journalctl file-IPC helper";
     after = [ "systemd-tmpfiles-setup.service" ];
     unitConfig = {
       StartLimitIntervalSec = 10;

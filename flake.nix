@@ -1,5 +1,5 @@
 {
-  description = "AI Controller desktop client and Hetzner controller service";
+  description = "Controller desktop client and Hetzner controller service";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
@@ -17,7 +17,7 @@
       apps.${system}.default = {
         type = "app";
         program = "${desktop}/bin/ai-controller";
-        meta.description = "Start AI Controller";
+        meta.description = "Start Controller";
       };
     };
 }

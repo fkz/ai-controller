@@ -346,7 +346,7 @@ def manage(action):
                         },
                         "clientInfo": {
                             "name": "ai_controller",
-                            "title": "AI Controller",
+                            "title": "Controller",
                             "version": "1",
                         },
                     },
@@ -454,7 +454,7 @@ def _local_acp(auth, bundle, api_key, timeout_seconds=30):
                     "clientCapabilities": {},
                     "clientInfo": {
                         "name": "ai_controller",
-                        "title": "AI Controller",
+                        "title": "Controller",
                         "version": "1",
                     },
                 },
