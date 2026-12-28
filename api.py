@@ -1319,7 +1319,7 @@ MARKDOWN_EXTS = {".md", ".markdown", ".mdx"}
 
 
 @contextlib.contextmanager
-def operation(pid, action, cid):
+def operation(pid, action, cid, *, request_id=None):
     # The first chat acquires the VM lock, the last one releases it.
     lock = locks.setdefault(pid, threading.Lock())
     shared = action in ("chat", "chats", "fork", "move", "read", "later", "quota-resume", "archive")
@@ -1334,7 +1334,7 @@ def operation(pid, action, cid):
         if shared:
             leases[pid] = leases.get(pid, 0) + 1
         if action == "chat":
-            active[key] = dict(step="auth", started=time.time())
+            active[key] = dict(step="auth", started=time.time(), _request_id=request_id)
             turn.cid = cid
         elif action == "start":
             project_progress[pid] = dict(step="start", started=time.time())
@@ -1343,7 +1343,9 @@ def operation(pid, action, cid):
     finally:
         with admission:
             if action == "chat":
-                active.pop(key)
+                done = active.pop(key).get("_move_done")
+                if done:
+                    done.set()
                 del turn.cid
             elif action == "start":
                 project_progress.pop(pid, None)
@@ -6905,7 +6907,29 @@ def _migrate_chat_images(source_pid, target_pid, rows):
             )
 
 
-def move_chat(source_pid, cid, target_pid):
+def _stop_for_move(pid, cid, request_id):
+    with admission:
+        state = active.get((pid, cid))
+        if state is None:
+            return None
+        if not request_id or state.get("_request_id") != request_id:
+            raise Conflict("Chat kann während eines laufenden Auftrags nicht verschoben werden.")
+        if state.get("_queued_items") or state.get("_steering_items"):
+            raise Conflict("Bitte zuerst die Warteschlange des Chats leeren.")
+        state["interrupt"] = "stop"
+        done = state.setdefault("_move_done", threading.Event())
+        # VM startup only writes project state. The chat checks for cancellation
+        # under admission before it can connect or write any chat state.
+        if state.get("_booting"):
+            return state
+    # A worker may still be writing history or cleaning up chat secrets.
+    # It needs the project writer to finish.
+    if not done.wait(timeout=45):
+        raise Conflict("Der Auftrag wird noch beendet. Bitte erneut verschieben.")
+    return None
+
+
+def move_chat(source_pid, cid, target_pid, *, interrupt_request_id=None):
     if not isinstance(cid, str) or not cid:
         raise ValueError("Ungültiger Chat.")
     if cid == "main":
@@ -6914,6 +6938,10 @@ def move_chat(source_pid, cid, target_pid):
         raise ValueError("Zielprojekt fehlt.")
     if source_pid == target_pid:
         raise ValueError("Zielprojekt entspricht dem aktuellen Projekt.")
+    if interrupt_request_id is not None and (
+        not isinstance(interrupt_request_id, str) or not 0 < len(interrupt_request_id) <= 128
+    ):
+        raise ValueError("Ungültige Auftrags-ID.")
     all_projs = projects()
     if source_pid not in all_projs or not visible(all_projs[source_pid]):
         raise KeyError(source_pid)
@@ -6922,10 +6950,13 @@ def move_chat(source_pid, cid, target_pid):
 
     first_pid, second_pid = sorted((source_pid, target_pid))
     with operation(first_pid, "move", cid), operation(second_pid, "move", cid):
+        booting = _stop_for_move(source_pid, cid, interrupt_request_id)
         with writer(first_pid), writer(second_pid):
             with admission:
-                if (source_pid, cid) in active:
+                running = active.get((source_pid, cid))
+                if running is not None and running is not booting:
                     raise Conflict("Chat kann während eines laufenden Auftrags nicht verschoben werden.")
+                target_busy = (target_pid, cid) in active
             latest = projects()
             src = latest.get(source_pid)
             dst = latest.get(target_pid)
@@ -6937,7 +6968,7 @@ def move_chat(source_pid, cid, target_pid):
             if cid not in src_chats:
                 raise KeyError(cid)
             dst_chats = dst.setdefault("chats", {})
-            new_cid = cid if cid not in dst_chats else uuid.uuid4().hex
+            new_cid = cid if cid not in dst_chats and not target_busy else uuid.uuid4().hex
             thread = dict(src_chats.pop(cid))
             src_chat_secrets = src.get("chatSecrets")
             if isinstance(src_chat_secrets, dict) and cid in src_chat_secrets:
@@ -7074,6 +7105,10 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     with admission:
         pending = vm_transitions.get(pid)
         state = active.get((pid, chat_id))
+        if state is not None:
+            if state.get("interrupt") == "stop":
+                return {"stopped": True}
+            state["_booting"] = True
         if state is not None and (pending or p["status"] in ("off", "starting")):
             waiting_for_stop = pending and pid not in project_progress
             if pending or p["status"] == "starting":
@@ -7084,7 +7119,6 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         pending.wait()
         if state and state.get("interrupt") == "stop":
             return {"stopped": True}
-        p = projects()[pid]
         phase(p, "auth")
 
     auth = chat_auth(p, chat_id)
@@ -7104,10 +7138,15 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         )
     pid = p["id"]
     with boot_locks.setdefault(pid, threading.Lock()):
+        if state and state.get("interrupt") == "stop":
+            return {"stopped": True}
         p = projects()[pid]
         start(p)
-    if state and state.get("interrupt") == "stop":
-        return {"stopped": True}
+    with admission:
+        if state is not None:
+            state.pop("_booting", None)
+            if state.get("interrupt") == "stop":
+                return {"stopped": True}
     thread = p if chat_id == "main" else p["chats"][chat_id]
 
     def persist():
@@ -7512,6 +7551,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         raise AgentError(f"{AGENTS[auth]} · Verbindung bei {method} unterbrochen")
 
     try:
+        if state.get("interrupt") == "stop":
+            return {"stopped": True}
         capabilities = {"elicitation": {"form": {}}} if forms else {}
         init_result = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
         if auth in ("api-key", "gemini-api-key"):
@@ -7703,6 +7744,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             else None
         )
         with admission:
+            if state.get("interrupt") == "stop":
+                return {"stopped": True}
             if "_queued_items" not in state:
                 state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
         while True:
@@ -7830,6 +7873,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 else:
                     state["controllable"] = False
                     break
+                # The original request no longer identifies the current prompt.
+                state.pop("_request_id", None)
         if not stopped and turn_answer and result.get("stopReason") == "end_turn":
             want_name = chat_id != "main" and bool(thread.get("auto_name"))
 
@@ -8920,7 +8965,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "Invalid chat"})
             if action == "move":
                 try:
-                    moved = move_chat(pid, cid, body.get("targetProjectId"))
+                    moved = move_chat(pid, cid, body.get("targetProjectId"),
+                                      interrupt_request_id=body.get("interruptRequestId"))
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
                 except KeyError:
@@ -9028,8 +9074,14 @@ class Handler(BaseHTTPRequestHandler):
                         }
                 return self.reply(200, resp)
             notify_completed = False
-            with operation(pid, action, cid):
-                p = projects()[pid]
+            with operation(pid, action, cid, request_id=body.get("requestId")):
+                # A move that already checked admission must finish before this
+                # turn looks up its chat in the source project.
+                if action == "chat":
+                    with writer(pid):
+                        p = projects()[pid]
+                else:
+                    p = projects()[pid]
                 if action in ("read", "later", "quota-resume", "archive"):
                     with writer(pid):
                         p = projects()[pid]
@@ -9204,7 +9256,8 @@ class Handler(BaseHTTPRequestHandler):
                     completed = None
                     try:
                         result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode, turn_images, recover_session=body.get("recoverSession"))
-                        completed = cid
+                        if not active[pid, cid].get("_move_done"):
+                            completed = cid
                     finally:
                         invalidate_weekly_spend_cache()
                         with writer(pid):

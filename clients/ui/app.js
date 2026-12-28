@@ -1546,7 +1546,9 @@ function render(){
   const moveBtn=$('moveChat')
   if(moveBtn){
     const canShowMove=Boolean(p&&chat&&inChat&&chat.id!=='main'&&projects.length>1)
-    const moveBusy=Boolean(progress||actions.has(draftKey())||actions.has(current)||(p?.exclusive??p?.busy)||chat?.canMoveProject===false)
+    const task=actions.get(draftKey())
+    const moveBusy=Boolean(actions.has(current)||(p?.exclusive??p?.busy)||
+      (!task?.quickStart&&(progress||task||chat?.canMoveProject===false)))
     moveBtn.hidden=!canShowMove
     moveBtn.disabled=moveBusy
   }
@@ -6048,7 +6050,7 @@ async function submitQuickNewChat(prompt,attached){
     quickNewChat.routing=false
     composingNewChat=false
     select(targetPid,created.id)
-    await action('chat',{prompt,auth:chosenAuth,permissionMode:permMode,model:chosenModel,effort:chosenEffort},attached)
+    await action('chat',{prompt,auth:chosenAuth,permissionMode:permMode,model:chosenModel,effort:chosenEffort},attached,{quickStart:true})
   }catch(err){
     if(config!==origin)return
     quickNewChat.routing=false
@@ -6056,6 +6058,7 @@ async function submitQuickNewChat(prompt,attached){
     render()
   }
 }
+let moveSource=null
 function openMoveChatDialog(){
   const p=project(), chat=selectedChat()
   if(!p||!chat||chat.id==='main'||projects.length<2)return
@@ -6067,31 +6070,57 @@ function openMoveChatDialog(){
     const label=desc?item.name+' – '+(desc.length>60?desc.slice(0,59)+'…':desc):item.name
     return new Option(label,item.id)
   }))
+  const key=p.id+'/'+chat.id, task=actions.get(key)
+  const restart=task?.quickStart?task:null
+  moveSource={key,restart}
   const hasHistory=(chat.lastSeq||0)>0
-  $('moveChatHint').textContent=hasHistory
-    ?'Verlauf und Bilder von „'+chat.name+'“ werden von „'+p.name+'“ in das Zielprojekt verschoben. Beim nächsten Auftrag arbeitet der Agent dort mit Kontext-Übergabe weiter.'
-    :'Der leere Chat „'+chat.name+'“ wird direkt von „'+p.name+'“ in das Zielprojekt verschoben.'
-  $('moveRerunWrap').hidden=!hasHistory
+  const queued=chat.progress?.queued?.length||chat.progress?.steering?.length
+  const busy=Boolean(queued||(!restart&&(task||chat.progress)))
+  const hint=$('moveChatHint')
+  if(queued)hint.textContent='Bitte leere zuerst die Warteschlange oder warte, bis alle Nachrichten bearbeitet sind.'
+  else if(busy)hint.textContent='Bitte warte, bis der laufende Auftrag beendet ist.'
+  else if(restart)hint.textContent='Der erste Auftrag in „'+p.name+'“ wird gestoppt. Deine Nachricht und alle Bilder werden im Zielprojekt erneut gesendet. Bisherige Änderungen bleiben in „'+p.name+'“.'
+  else if(hasHistory)hint.textContent='Verlauf und Bilder von „'+chat.name+'“ werden von „'+p.name+'“ in das Zielprojekt verschoben. Beim nächsten Auftrag arbeitet der Agent dort mit Kontext-Übergabe weiter.'
+  else hint.textContent='Der leere Chat „'+chat.name+'“ wird direkt von „'+p.name+'“ in das Zielprojekt verschoben.'
+  $('moveRerunWrap').hidden=!!restart||busy||!hasHistory
   $('moveRerunPrompt').checked=false
   $('moveChatError').hidden=true
   $('moveChatError').textContent=''
-  $('confirmMoveChat').disabled=false
+  $('confirmMoveChat').textContent=restart?'Verschieben und neu starten':'Verschieben'
+  $('confirmMoveChat').disabled=busy
   $('moveChatDialog').showModal()
 }
 if($('moveChat'))$('moveChat').onclick=openMoveChatDialog
+if($('moveChatDialog')){
+  $('moveChatDialog').oncancel=e=>{if($('cancelMoveChat').disabled)e.preventDefault()}
+  $('moveChatDialog').onclose=()=>{moveSource=null}
+}
 if($('cancelMoveChat'))$('cancelMoveChat').onclick=()=>$('moveChatDialog').close()
 if($('moveChatForm'))$('moveChatForm').onsubmit=async e=>{
   e.preventDefault()
   const p=project(), chat=selectedChat(), targetPid=$('moveTargetProject').value
   if(!p||!chat||!targetPid||$('confirmMoveChat').disabled)return
   const srcPid=p.id, srcCid=chat.id, oldKey=srcPid+'/'+srcCid
+  if(moveSource?.key!==oldKey)return
+  const {restart}=moveSource
   const rerun=!$('moveRerunWrap').hidden&&$('moveRerunPrompt').checked
   const origin=config
   $('confirmMoveChat').disabled=true
+  $('cancelMoveChat').disabled=true
+  $('moveTargetProject').disabled=true
   $('moveChatError').hidden=true
+  let finishMove, moved=false
+  if(restart){
+    restart.moving=new Promise(resolve=>{finishMove=resolve})
+    $('confirmMoveChat').textContent='Wird verschoben …'
+  }
   try{
-    const res=await request('/'+srcPid+'/move',{chatId:srcCid,targetProjectId:targetPid})
+    const body={chatId:srcCid,targetProjectId:targetPid}
+    if(restart)body.interruptRequestId=restart.requestId
+    const res=await request('/'+srcPid+'/move',body)
+    moved=true
     if(config!==origin)return
+    listRequest=null
     const newCid=res.chatId||srcCid
     const newKey=targetPid+'/'+newCid
     const srcProj=projects.find(item=>item.id===srcPid)
@@ -6111,8 +6140,12 @@ if($('moveChatForm'))$('moveChatForm').onsubmit=async e=>{
     recentRouteNotices.delete(oldKey)
     if(historyCache)historyCache.reset()
     $('moveChatDialog').close()
+    if(draftKey()===oldKey)$('prompt').value=''
     select(targetPid,newCid)
-    if(rerun&&res.lastUserPrompt){
+    if(restart){
+      const {prompt,auth,model,effort,permissionMode,previewImages}=restart
+      action('chat',{prompt,auth,model,effort,permissionMode},previewImages,{quickStart:true,keepDraft:true})
+    }else if(rerun&&res.lastUserPrompt){
       const movedChat=res.chat||selectedChat()
       const auth=movedChat?.auth||dstProj?.auth||'chatgpt'
       action('chat',{
@@ -6129,7 +6162,13 @@ if($('moveChatForm'))$('moveChatForm').onsubmit=async e=>{
       $('moveChatError').textContent=err.message
       $('moveChatError').hidden=false
     }
-  }finally{$('confirmMoveChat').disabled=false}
+  }finally{
+    finishMove?.(moved)
+    $('confirmMoveChat').disabled=false
+    $('cancelMoveChat').disabled=false
+    $('moveTargetProject').disabled=false
+    if(restart)$('confirmMoveChat').textContent='Verschieben und neu starten'
+  }
 }
 function settingsModelsFor(auth){
   if(!auth||auth==='auto')return {list:[],efforts:{},loading:false}
@@ -6360,14 +6399,14 @@ function renderSessionRecovery(key){
     }
     const body={...failure.body}
     if(choice==='recover')body.recoverSession=failure.fingerprint
-    return action('chat',body,failure.localImages,true)
+    return action('chat',body,failure.localImages,{retry:true})
   }
   $('retrySession').onclick=()=>resolve('retry')
   $('recoverSession').onclick=()=>resolve('recover')
   $('editRecoveryDraft').onclick=()=>resolve('edit')
   return true
 }
-async function action(method,body={},localImages=[],retry=false){
+async function action(method,body={},localImages=[],{retry=false,quickStart=false,keepDraft=false}={}){
   const p=project()
   if(!p)return
   const isChat=method==='chat'
@@ -6378,13 +6417,15 @@ async function action(method,body={},localImages=[],retry=false){
   if(isChat){
     body.supportsQuestions=true
     body.chatId=chatId()
-    if(typeof setDraft==='function')setDraft(key,'')
-    else drafts.delete(key)
+    if(!keepDraft){
+      if(typeof setDraft==='function')setDraft(key,'')
+      else drafts.delete(key)
+      if(typeof setDraftImages==='function')setDraftImages(key,[])
+      $('prompt').value=''
+    }
     restored.delete(key)
-    if(typeof setDraftImages==='function')setDraftImages(key,[])
     if(!retry)body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
-    Object.assign(task,body,{previewImages:localImages})
-    $('prompt').value=''
+    Object.assign(task,body,{previewImages:localImages,quickStart})
     const feed=$('feed')
     feed.querySelector('.empty')?.remove()
     const pending=el('article',body.prompt||'','you pending')
@@ -6411,11 +6452,14 @@ async function action(method,body={},localImages=[],retry=false){
   try{
     if(isChat&&localImages.length&&!retry){
       body.images=await uploadDraftImages(p.id,localImages)
+      // The move may have overtaken the upload, before /chat even started.
+      if(task.moving&&await task.moving)return
     }
     await request('/'+p.id+'/'+method,body)
     if(isChat){choices.delete(key);modeChoices.delete(key)}
   }
   catch(error){
+    if(task.moving&&await task.moving)return
     if(isChat&&!task.accepted){
       const match=/codex · session\/load · ACP-Fehler .+? · Sitzung \(SHA-256\) ([a-f0-9]{12})(?: · ([^\n]+))?/i.exec(error.message)
       if(match&&!draftTextFor(key)&&!hasDraftImagesFor(key)){

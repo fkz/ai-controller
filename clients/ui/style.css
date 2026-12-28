@@ -735,6 +735,7 @@ article.you .message-images:first-child{margin-top:0}
 .route-notice span{flex:1 1 200px;min-width:0}
 .route-notice button{padding:5px 10px;font-size:12px;background:var(--bg);border-color:#8ccbb7;color:var(--accent)}
 .route-notice button:hover{background:#e4f4ee}
+#moveChatForm footer{flex-wrap:wrap}
 .prefix-choices{flex-wrap:wrap}
 .prefix-choices button{flex:0 1 auto;white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
 

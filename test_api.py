@@ -671,6 +671,81 @@ class Lifecycle(unittest.TestCase):
         self.assertIn(cid, api.projects()[pid]["chats"])
         self.assertEqual(api.projects()[pid]["readThrough"], 42)
 
+    def test_move_first_prompt_before_boot_finishes(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        pid, target = [self.call("", {"name": name}, 201)["id"] for name in ("from", "to")]
+        cid = self.call(f"/{pid}/chats", {}, 201)["id"]
+        ready, release = threading.Event(), threading.Event()
+
+        def boot(p):
+            ready.set()
+            self.assertTrue(release.wait(10))
+            api.save_vm(p, "running")
+
+        body = {"chatId": cid, "prompt": "first", "requestId": "first-id"}
+        move = {"chatId": cid, "targetProjectId": target}
+        with patch.object(account, "access", return_value="token"), patch.object(api, "start", boot), \
+                patch.object(worker, "connect") as connect, ThreadPoolExecutor() as pool:
+            turn = pool.submit(self.call, f"/{pid}/chat", body)
+            try:
+                self.assertTrue(ready.wait(3))
+                self.call(f"/{pid}/move", move, 409)
+                self.call(f"/{pid}/move", dict(move, interruptRequestId="stale"), 409)
+                self.call(f"/{pid}/queue", {"chatId": cid, "prompt": "second"})
+                move["interruptRequestId"] = "first-id"
+                self.call(f"/{pid}/move", move, 409)
+                item, = api.public(api.projects()[pid])["chats"][1]["progress"]["queuedItems"]
+                self.call(f"/{pid}/queue", {"chatId": cid, "action": "delete", "id": item["id"]})
+                moved = self.call(f"/{pid}/move", move)
+                self.assertEqual(moved["projectId"], target)
+                self.assertFalse(turn.done())
+            finally:
+                release.set()
+            self.assertTrue(turn.result()["stopped"])
+            connect.assert_not_called()
+        self.assertNotIn(cid, api.projects()[pid]["chats"])
+        self.assertIn(cid, api.projects()[target]["chats"])
+        self.assertNotIn((pid, cid), api.active)
+
+    def test_move_cancels_running_prompt_before_transferring_history(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        pid, target = [self.call("", {"name": name}, 201)["id"] for name in ("from", "to")]
+        cid = self.call(f"/{pid}/chats", {}, 201)["id"]
+        ready, cancelled = threading.Event(), threading.Event()
+        proc = adapter("first", "partial")
+
+        def replies():
+            yield json.dumps({"id": 1, "result": {}})
+            yield json.dumps({"id": 2, "result": {"sessionId": "first"}})
+            cancelled.wait(4)
+            yield json.dumps({"id": 3, "result": {"stopReason": "cancelled"}})
+
+        def send(line):
+            method = json.loads(line).get("method")
+            if method == "session/prompt":
+                ready.set()
+            if method == "session/cancel":
+                cancelled.set()
+
+        proc.stdout = Mock()
+        proc.stdout.__iter__ = lambda _: replies()
+        proc.stdin.write = send
+        with patch.object(account, "access", return_value="token"), patch.object(api, "start"), \
+                patch.object(worker, "connect", return_value=proc), ThreadPoolExecutor() as pool:
+            turn = pool.submit(self.call, f"/{pid}/chat", {"chatId": cid, "prompt": "first", "requestId": "id"})
+            self.assertTrue(ready.wait(3))
+            moved = self.call(f"/{pid}/move", {"chatId": cid, "targetProjectId": target, "interruptRequestId": "id"})
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual(turn.result()["stopReason"], "cancelled")
+        self.assertEqual(moved["lastUserPrompt"], "first")
+        self.assertIsNone(moved["chat"]["completedAt"])
+        self.assertFalse(api.history(api.projects()[pid], cid))
+        events = api.history(api.projects()[target], cid)
+        self.assertEqual(events[-2]["event"]["stopReason"], "cancelled")
+        self.assertIn("projectMove", events[-1]["event"])
+
     def test_move_during_idle_shutdown(self):
         pid, target = [self.call("", {"name": name}, 201)["id"] for name in ("from", "to")]
         cid = self.call(f"/{pid}/chats", {"name": "Move"}, 201)["id"]

@@ -117,7 +117,7 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
     },
     innerWidth:1024,
     config:{url:'https://srv'},
-    projects,
+    projects,actions:new Map(),listRequest:null,
     current:'p1',
     composingNewChat:false,
     managedProjects:true,
@@ -171,7 +171,7 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
     alert(){},
     select(pid,cid){context.composingNewChat=false;context.current=pid;selected.push([pid,cid])},
     render(){if(context.composingNewChat)context.renderQuickNewChat()},
-    action:async(method,body,attached)=>{sentActions.push({method,body,attached})},
+    action:async(method,body,attached,options)=>{sentActions.push({method,body,attached,options})},
     request:async(path,body)=>{
       reqs.push({path,body})
       if(path==='/route')return {projectId:'p2',projectName:'Infra',auth:'chatgpt',model:'gpt-5.4',effort:'high',reason:'NixOS passt'}
@@ -208,6 +208,7 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
   assert.deepEqual(structuredClone(selected),[['p2','c-new']])
   assert.equal(sentActions.length,1)
   assert.equal(sentActions[0].body.prompt,'Deploy aktualisieren')
+  assert.equal(sentActions[0].options.quickStart,true)
   assert.equal(context.recentRouteNotices.get('p2/c-new').reason,'NixOS passt')
 
   // Moving chat to p1 with rerun checked calls /p2/move and re-runs lastUserPrompt.
@@ -253,3 +254,80 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
   assert.equal(savedReq.body.newChat.defaultAuth,'auto')
   assert.equal(savedReq.body.newChat.routerModel,'gemini-4-hydrogen')
 })
+
+for(const phase of ['upload','boot','working','failed move during upload']){
+  test('redirect first prompt and images during '+phase,async()=>{
+    const uploading=phase.endsWith('upload'), failMove=phase.startsWith('failed')
+    const nodes={}, requests=[], uploads=[]
+    const $=id=>nodes[id]??=makeNode(id==='moveTargetProject'?'select':'div')
+    const projects=[
+      {id:'wrong',name:'Signal',chats:[{id:'c',name:'Neuer Chat',lastSeq:phase==='working'?2:0}]},
+      {id:'right',name:'Controller',chats:[]}
+    ]
+    let pid='wrong',cid='c',seq=0,release
+    const blocked=new Promise(resolve=>{release=resolve})
+    const context=vm.createContext({
+      $,projects,config:{},actions:new Map(),drafts:new Map(),draftImages:new Map(),restored:new Map(),
+      choices:new Map(),modeChoices:new Map(),recentRouteNotices:new Map(),listRequest:{},historyCache:null,
+      Option:function(text,value){return {text,value}},
+      el:makeNode,render(){},renderMessage(){},stamp(){},refresh(){},setTimeout(){},
+      crypto:{getRandomValues:a=>a.fill(++seq)},
+      project:()=>projects.find(p=>p.id===pid),
+      selectedChat:()=>context.project().chats.find(c=>c.id===cid),
+      chatId:()=>cid,draftKey:()=>pid+'/'+cid,
+      select(p,c){pid=p;cid=c;$('prompt').value=context.drafts.get(context.draftKey())||''},
+      setDraft(k,v){if(v)context.drafts.set(k,v);else context.drafts.delete(k)},
+      setDraftImages(k,v){if(v.length)context.draftImages.set(k,v);else context.draftImages.delete(k)},
+      async uploadDraftImages(p,images){
+        uploads.push([p,images[0].id])
+        if(p==='wrong'&&uploading)await blocked
+        return [p+'-image']
+      },
+      async request(path,body){
+        requests.push({path,body})
+        if(path==='/wrong/chat')await blocked
+        if(path==='/wrong/move'){
+          if(failMove)throw Error('Zielprojekt nicht verfügbar')
+          return {chatId:'new',chat:{id:'new'},lastUserPrompt:null}
+        }
+        return {}
+      }
+    })
+    vm.runInContext(source.slice(source.indexOf('let moveSource='),source.indexOf('function settingsModelsFor'))+
+      source.slice(source.indexOf('async function action('),source.indexOf("$('toggle').onclick=")),context)
+    const prompt=phase==='upload'?'':'Fix'
+    const first=context.action('chat',{prompt,model:'model',auth:'google',permissionMode:'auto',effort:'low'},
+      [{id:'local'}],{quickStart:true})
+    await new Promise(setImmediate)
+    const original=context.actions.get('wrong/c')
+    if(!uploading)context.selectedChat().progress={step:phase}
+    context.setDraft('wrong/c','Entwurf')
+    context.openMoveChatDialog()
+    assert.match($('moveChatHint').textContent,/gestoppt/)
+    assert.equal($('moveRerunWrap').hidden,true)
+    await $('moveChatForm').onsubmit({preventDefault(){}})
+    release()
+    await first
+    if(failMove){
+      assert.equal($('moveChatDialog').open,true)
+      assert.equal($('confirmMoveChat').disabled,false)
+      assert.equal($('moveChatError').textContent,'Zielprojekt nicht verfügbar')
+      assert.equal(context.draftKey(),'wrong/c')
+      assert.deepEqual(requests.map(r=>r.path),['/wrong/move','/wrong/chat'])
+      assert.equal(requests[1].body.prompt,prompt)
+      assert.equal(requests[1].body.images[0],'wrong-image')
+      return
+    }
+    assert.equal($('moveChatDialog').open,false)
+    assert.equal(context.draftKey(),'right/new')
+    assert.equal($('prompt').value,'Entwurf')
+    assert.equal(requests.find(r=>r.path==='/wrong/move').body.interruptRequestId,original.requestId)
+    assert.equal(requests.filter(r=>r.path==='/wrong/chat').length,phase==='upload'?0:1)
+    assert.deepEqual(uploads,[['wrong','local'],['right','local']])
+    const sent=requests.filter(r=>r.path==='/right/chat')
+    assert.equal(sent.length,1)
+    assert.notEqual(sent[0].body.requestId,original.requestId)
+    assert.deepEqual(structuredClone(sent[0].body),{chatId:'new',prompt,auth:'google',effort:'low',
+      permissionMode:'auto',model:'model',supportsQuestions:true,images:['right-image'],requestId:sent[0].body.requestId})
+  })
+}
