@@ -549,6 +549,19 @@ body:not(.overview) #limits{padding:9px 10px}
 .secret-pill.chat-scope{background:#e8eefc;color:#1d4ed8}
 .secret-desc{font-size:13px;color:var(--mute);overflow-wrap:anywhere}
 .secret-meta{font-size:12px;color:var(--mute);display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center}
+.secret-bindings{display:flex;flex-wrap:wrap;align-items:center;gap:7px 12px;font-size:15px;min-width:0;margin:5px 0}
+.secret-row>.secret-bindings,.secret-access{flex:1 0 100%;min-width:0}
+.secret-binding{display:inline-flex;flex-wrap:wrap;align-items:center;gap:3px 8px;padding:5px 9px;border-radius:7px;background:#e4f4ee;color:#326755;font-size:13px;max-width:100%}
+.secret-binding code{background:transparent;font-size:15px;font-weight:600;overflow-wrap:anywhere;padding:0}
+.secret-access{border-top:1px solid var(--stroke);padding-top:10px;font-size:15px}
+.secret-access summary{cursor:pointer;color:var(--accent);font-weight:600}
+.secret-access summary span{display:block;color:var(--mute);font-size:14px;font-weight:400;margin:4px 0 0 18px;overflow-wrap:anywhere}
+.secret-access-picker{margin:12px 0;min-width:0}
+.secret-access-picker select{display:block;width:100%;max-width:26rem;margin-top:6px}
+.secret-projects{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:4px 10px;margin-top:8px}
+.secret-projects label,#questionForm .secret-form-fields .secret-projects label{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:14px;min-height:34px;margin:0;overflow-wrap:anywhere}
+.secret-projects input[type=checkbox]{flex:none;width:18px;height:18px;margin:0;accent-color:var(--accent)}
+.secret-access-hint{margin-top:6px;font-size:14px;line-height:1.45;color:var(--mute)}
 .secret-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .secret-actions button{padding:7px 11px;font-size:13px;background:var(--bg)}
 .secret-actions button:hover{background:#e7ecf0}

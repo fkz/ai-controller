@@ -3747,6 +3747,73 @@ function grantDuration(parent,caption='Freigabedauer '){
   return ()=>({durationMinutes:Number(select.value)})
 }
 
+function appendSecretBindings(parent,item,showEmpty=false){
+  const scripts=item?.scripts||[]
+  if(!scripts.length&&!showEmpty)return
+  const block=el('div','','secret-bindings')
+  block.append(el('b','Gebundene Skripte'))
+  if(!scripts.length)block.append(el('span','Keine','secret-desc'))
+  for(const script of scripts){
+    const tag=el('span','','secret-binding')
+    tag.append(el('code',typeof script==='string'?script:script.name))
+    if(script.target)tag.append(el('span',script.target==='worker'?'Worker-VM':'Controller'))
+    block.append(tag)
+  }
+  parent.append(block)
+}
+
+const secretAccessModes={selected:'Ausgewählte Projekte',all:'Alle Projekte',scripts:'Nur Skripte'}
+
+function secretAccessPicker(parent,initial=null,currentProject=null){
+  const picker=el('div','','secret-access-picker')
+  const label=el('label','Wer darf dieses Secret anfragen?')
+  const select=el('select','')
+  const placeholder=el('option','Bitte auswählen …')
+  placeholder.value=''
+  select.append(placeholder)
+  for(const [mode,title] of Object.entries(secretAccessModes)){
+    if(currentProject&&mode==='scripts')continue
+    const option=el('option',title)
+    option.value=mode
+    select.append(option)
+  }
+  select.value=initial?.mode||''
+  label.append(select)
+  const choices=el('div','','secret-projects')
+  const checks=[]
+  const available=new Map(projects.map(p=>[p.id,p.name]))
+  if(currentProject)available.set(currentProject.id,currentProject.name)
+  for(const [id,name] of available){
+    const check=el('input','')
+    check.type='checkbox'
+    check.value=id
+    check.disabled=id===currentProject?.id
+    check.checked=check.disabled||!!initial?.projectIds?.includes(id)
+    const projectLabel=el('label','')
+    projectLabel.append(check,el('span',name+(check.disabled?' (dieses Projekt)':'')))
+    choices.append(projectLabel)
+    checks.push(check)
+  }
+  const hint=el('div','','secret-access-hint')
+  select.onchange=()=>{
+    choices.hidden=select.value!=='selected'
+    hint.textContent=select.value==='scripts'
+      ?'Kein Projekt kann das Secret direkt anfragen. Nur gebundene Skripte können es verwenden.'
+      :'Die Auswahl bestimmt, wer Name und Beschreibung sieht. Für den Wert ist eine separate Freigabe nötig.'
+  }
+  select.onchange()
+  picker.append(label,choices,hint)
+  parent.append(picker)
+  return ()=>{
+    const mode=select.value
+    if(!mode)throw Error('Bitte auswählen, wer das Secret anfragen darf.')
+    if(mode!=='selected')return {mode}
+    const projectIds=checks.filter(check=>check.checked).map(check=>check.value)
+    if(!projectIds.length)throw Error('Bitte mindestens ein Projekt auswählen.')
+    return {mode,projectIds}
+  }
+}
+
 function updateGrantTime(node){
   const until=node.grantExpiresAt
   const minutes=Math.ceil((until*1000-Date.now())/60000)
@@ -3834,10 +3901,9 @@ function renderProjectSecretsView(data,p,feed){
       meta.append(el('code',chatDir+'/'+name))
       if(item){
         meta.append(el('span',formatBytes(item.size)))
-        const usedScripts=secretScriptNames(item)
-        if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
       }else meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
       col.append(meta)
+      appendSecretBindings(col,item)
       editDuration(col,name,activeChatId)
       const acts=el('div','','secret-actions')
       if(navigator.clipboard?.writeText){
@@ -3900,10 +3966,9 @@ function renderProjectSecretsView(data,p,feed){
       meta.append(el('code',dir+'/'+name))
       if(item){
         meta.append(el('span',formatBytes(item.size)))
-        const usedScripts=secretScriptNames(item)
-        if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
       }else meta.append(el('span','Auf dem Server nicht mehr vorhanden'))
       col.append(meta)
+      appendSecretBindings(col,item)
       editDuration(col,name)
       const acts=el('div','','secret-actions')
       if(navigator.clipboard?.writeText){
@@ -3951,6 +4016,7 @@ function renderProjectSecretsView(data,p,feed){
       title.append(el('strong',entry.name),el('span','Chat: '+entry.cname,'secret-pill chat-scope'))
       col.append(title)
       if(item?.description)col.append(el('div',item.description,'secret-desc'))
+      appendSecretBindings(col,item)
       editDuration(col,entry.name,entry.cid)
       const acts=el('div','','secret-actions')
       const revoke=el('button','Entziehen','danger-btn')
@@ -3987,9 +4053,8 @@ function renderProjectSecretsView(data,p,feed){
       if(item.description)col.append(el('div',item.description,'secret-desc'))
       const meta=el('div','','secret-meta')
       meta.append(el('span',formatBytes(item.size)))
-      const usedScripts=secretScriptNames(item)
-      if(usedScripts.length)meta.append(el('span','Skripte: '+usedScripts.join(', ')))
       col.append(meta)
+      appendSecretBindings(col,item)
       const grantControls=el('div','','secret-actions')
       const duration=grantDuration(grantControls)
       const grantChat=el('button','Für diesen Chat','primary')
@@ -4042,7 +4107,7 @@ function renderProjectSecretsView(data,p,feed){
   const nameInput=el('input','')
   nameInput.required=true
   nameInput.maxLength=128
-  nameInput.pattern='[A-Za-z0-9][A-Za-z0-9._-]*'
+  nameInput.pattern='[A-Za-z0-9][A-Za-z0-9._\\-]*'
   nameInput.placeholder='github-token oder deploy.env'
   nameInput.autocomplete='off'
   nameLabel.append(nameInput)
@@ -4116,7 +4181,9 @@ function renderProjectSecretsView(data,p,feed){
     submit.textContent='Speichern & für Projekt freigeben'
   }
 
-  form.append(errBox,scopeSwitch,nameLabel,descLabel,switcher,textWrap,fileWrap)
+  form.append(errBox,nameLabel,descLabel)
+  const readAccess=secretAccessPicker(form,null,p)
+  form.append(switcher,textWrap,fileWrap,scopeSwitch)
   const duration=grantDuration(form)
   form.append(actionsDiv)
   form.onsubmit=async e=>{
@@ -4134,7 +4201,8 @@ function renderProjectSecretsView(data,p,feed){
         content=valArea.value
         if(!content)throw Error('Bitte einen Wert eingeben.')
       }
-      const payload={action:'create_and_grant',...duration(),scope:createScope,name,description,content,encoding}
+      if(!data.supportsSecretAccess)throw Error('Bitte zuerst den Controller aktualisieren.')
+      const payload={action:'create_and_grant',access:readAccess(),...duration(),scope:createScope,name,description,content,encoding}
       if(createScope==='chat')payload.chatId=activeChatId
       await request('/'+p.id+'/secrets',payload)
       valArea.value=''
@@ -4196,7 +4264,7 @@ function renderSecretQuestion(form,p,q,agent){
 
   const fieldsWrap=el('div','','secret-form-fields')
   let mode=req.exists?'grant_existing':'create_and_grant'
-  let existingSelect=null, nameInput=null, descInput=null, valArea=null, fInput=null, fileMode=false
+  let readAccess, existingSelect=null, nameInput=null, descInput=null, valArea=null, fInput=null, fileMode=false
 
   const cancel=el('button','Ablehnen')
   cancel.type='button'
@@ -4254,7 +4322,7 @@ function renderSecretQuestion(form,p,q,agent){
     nameInput.type='text'
     nameInput.value=req.name
     nameInput.maxLength=128
-    nameInput.pattern='[A-Za-z0-9][A-Za-z0-9._-]*'
+    nameInput.pattern='[A-Za-z0-9][A-Za-z0-9._\\-]*'
     nameInput.oninput=syncScopeUI
     nLabel.append(nameInput)
 
@@ -4302,7 +4370,9 @@ function renderSecretQuestion(form,p,q,agent){
     txtBtn.onclick=()=>{fileMode=false;txtBtn.setAttribute('aria-pressed','true');flBtn.setAttribute('aria-pressed','false');txtWrap.hidden=false;flWrap.hidden=true}
     flBtn.onclick=()=>{fileMode=true;txtBtn.setAttribute('aria-pressed','false');flBtn.setAttribute('aria-pressed','true');txtWrap.hidden=true;flWrap.hidden=false}
 
-    createWrap.append(nLabel,dLabel,srcSwitch,txtWrap,flWrap)
+    createWrap.append(nLabel,dLabel)
+    readAccess=secretAccessPicker(createWrap,null,p)
+    createWrap.append(srcSwitch,txtWrap,flWrap)
     fieldsWrap.append(createWrap,existingWrap)
     form.append(fieldsWrap)
   }
@@ -4334,7 +4404,8 @@ function renderSecretQuestion(form,p,q,agent){
             value=valArea.value
             if(!value)throw Error('Bitte einen Secret-Wert eingeben.')
           }
-          content={...duration(),mode:'create_and_grant',name,description,content:value,encoding,scope}
+          if(!req.supportsSecretAccess)throw Error('Bitte zuerst den Controller aktualisieren.')
+          content={...duration(),mode:'create_and_grant',access:readAccess(),name,description,content:value,encoding,scope}
         }
       }catch(e){
         warning.textContent=e.message
@@ -5136,8 +5207,17 @@ function renderScriptQuestion(form,p,q,agent){
 }
 
 let serverSecrets=[], editingServerSecret=null, serverSecretFileMode=false
+let readServerSecretAccess
+function resetServerSecretAccess(){
+  const container=$('serverSecretAccess')
+  container.hidden=false
+  container.replaceChildren()
+  readServerSecretAccess=secretAccessPicker(container)
+}
 function resetServerSecretForm(){
+  resetServerSecretAccess()
   editingServerSecret=null
+  $('serverSecretFormError').hidden=true
   $('serverSecretHeading').textContent='Neues Secret anlegen'
   $('serverSecretName').value=''
   $('serverSecretName').readOnly=false
@@ -5161,7 +5241,6 @@ function formatServerSecretMeta(item){
     if(usedProjects.length)parts.push('Projekte: '+usedProjects.join(', '))
     if(usedChats.length)parts.push('Chats: '+usedChats.join(', '))
   }
-  if(usedScripts.length)parts.push('Skripte: '+usedScripts.join(', '))
   if(!item.grants&&!usedProjects.length&&!usedChats.length&&!usedScripts.length)parts.push('Noch keinem Projekt, Chat oder Skript zugeordnet')
   return parts.join(' · ')
 }
@@ -5213,6 +5292,47 @@ function appendServerGrants(row,item,type){
   }
 }
 
+function appendSecretAccess(row,item){
+  if(!item.access)return
+  const {mode,projectIds}=item.access
+  const details=el('details','','secret-access')
+  const summary=el('summary','Anfragen · '+secretAccessModes[mode])
+  if(mode==='selected'){
+    const names=projectIds.map(id=>projects.find(p=>p.id===id)?.name||'Entferntes Projekt')
+    summary.append(el('span',names.join(', ')))
+  }
+  details.append(summary)
+  details.ontoggle=()=>{
+    if(!details.open||details.children.length>1)return
+    const readAccess=secretAccessPicker(details,item.access)
+    const save=el('button','Auswahl speichern','primary')
+    save.type='button'
+    const error=el('div','','inline-error')
+    error.setAttribute('role','alert')
+    error.hidden=true
+    save.onclick=async()=>{
+      error.hidden=true
+      try{
+        const access=readAccess()
+        const removed=(item.grants||[]).filter(g=>access.mode==='scripts'||
+          (access.mode==='selected'&&!access.projectIds.includes(g.projectId)))
+        if(removed.length){
+          const names=[...new Set(removed.map(g=>g.projectName))].join(', ')
+          if(!confirm('Alle Chat- und Projektfreigaben für „'+item.name+'“ in folgenden Projekten entziehen? '+names+'. Gebundene Skripte behalten Zugriff.'))return
+        }
+        save.disabled=true
+        await request('/secrets',{action:'set_access',name:item.name,access})
+        await loadServerSecrets()
+        lastView=''
+        refresh()
+      }catch(e){error.textContent=e.message;error.hidden=false}
+      finally{save.disabled=false}
+    }
+    details.append(error,save)
+  }
+  row.append(details)
+}
+
 function renderServerSecrets(){
   const list=$('serverSecretsList')
   if(!serverSecrets.length){
@@ -5235,6 +5355,8 @@ function renderServerSecrets(){
       edit.type='button'
       edit.onclick=()=>{
         editingServerSecret=item.name
+        $('serverSecretFormError').hidden=true
+        $('serverSecretAccess').hidden=true
         $('serverSecretHeading').textContent='Secret „'+item.name+'“ aktualisieren'
         $('serverSecretName').value=item.name
         $('serverSecretName').readOnly=true
@@ -5272,12 +5394,15 @@ function renderServerSecrets(){
       acts.append(edit,del)
     }
     row.append(col,acts)
+    appendSecretBindings(row,item,true)
+    appendSecretAccess(row,item)
     appendServerGrants(row,item,'secrets')
     return row
   }))
 }
 async function loadServerSecrets(){
   const origin=config
+  if(!editingServerSecret)resetServerSecretAccess()
   $('secretsSettingsError').hidden=true
   try{
     const list=await request('/secrets')
@@ -6451,12 +6576,13 @@ $('serverSecretFile').onchange=()=>{
 $('serverSecretCancel').onclick=resetServerSecretForm
 $('serverSecretForm').onsubmit=async e=>{
   e.preventDefault()
-  $('secretsSettingsError').hidden=true
+  $('serverSecretFormError').hidden=true
   $('serverSecretSubmit').disabled=true
   try{
     const name=$('serverSecretName').value.trim()
     const description=$('serverSecretDesc').value.trim()
-    const body={action:'set',name,description}
+    const body={name,description,action:editingServerSecret?'set':'create'}
+    if(!editingServerSecret)body.access=readServerSecretAccess()
     if(serverSecretFileMode){
       const file=$('serverSecretFile').files?.[0]
       if(file){
@@ -6480,8 +6606,8 @@ $('serverSecretForm').onsubmit=async e=>{
     lastView=''
     refresh()
   }catch(err){
-    $('secretsSettingsError').textContent=err.message
-    $('secretsSettingsError').hidden=false
+    $('serverSecretFormError').textContent=err.message
+    $('serverSecretFormError').hidden=false
   }finally{$('serverSecretSubmit').disabled=false}
 }
 

@@ -170,6 +170,24 @@ Der Bereich **Dateien** zeigt eine durchsuchbare Ordneransicht mit integrierter 
 
 Secrets müssen nicht in den Chat geschrieben werden. Unter **Einstellungen → Secrets** sowie im Bereich **Secrets** lassen sich Secrets als Text oder Datei (bis 512 KB) direkt auf dem Controller unter `.state/secrets/` (Dateirechte `0600`) speichern und gezielt **nur für einzelne Chats** oder **für ganze Projekte** freigeben. Optional bietet `PROJECT_SECRETS_DIRECTORY` (NixOS: `services.ai-controller.projectSecretsDir`) schreibgeschützte Server-Secrets zur Freigabe an.
 
+#### Wer darf ein Secret anfragen?
+
+Unter **Einstellungen → Secrets → Anfragen** änderst du die Sichtbarkeit eines Secrets, auch bei schreibgeschützten Server-Secrets. Diese Einstellung bestimmt, welche Agenten das Secret in `list_secrets` sehen und mit `request_secret` anfragen können. Der Wert braucht weiterhin eine eigene Chat- oder Projektfreigabe.
+
+| Auswahl | Sichtbarkeit und direkte Anfrage |
+| --- | --- |
+| **Alle Projekte** | Alle gegenwärtigen und zukünftigen Projekte |
+| **Ausgewählte Projekte** | Nur die markierten Projekte |
+| **Nur Skripte** | Kein Projekt. Nur explizit gebundene Skripte können das Secret verwenden. |
+
+Bestehende Secrets ohne Auswahl bleiben für alle Projekte anfragbar. Beim Anlegen in der App wählst du die Sichtbarkeit ausdrücklich. Wenn du das Secret direkt im Chat oder Projekt anlegst und freigibst, gehört das aktuelle Projekt immer zur Auswahl. **Nur Skripte** wählst du in den globalen Einstellungen.
+
+Schließt du ein Projekt aus, beendet der Controller offene Anfragen für dieses Secret, entzieht die zugehörigen Chat- und Projektfreigaben und entfernt die synchronisierten Dateien von laufenden VMs. Bereits gelesene Werte lassen sich nicht zurückholen. Das Secret bleibt gespeichert. Nimmst du das Projekt wieder auf, musst du den Zugriff erneut freigeben.
+
+**Gebundene Skripte** zeigt Skriptname und Ausführungsort unabhängig von aktiven Freigaben. Die Bindungen gelten bei allen drei Optionen und werden in Nix verwaltet. Ob ein Projekt ein Skript ausführen darf, regelst du separat.
+
+#### Freigabe und Laufzeit
+
 - **Freigabedauer** Wähle die Dauer direkt am Secret oder in der Chat-Anfrage. Für Chat und Projekt stehen 15 Minuten, 1 Stunde (Vorauswahl), 4 Stunden, 24 Stunden oder „Unbefristet“ zur Wahl. Die Schnellaktion „Chat · 1 Std.“ erlaubt eine Stunde Zugriff im anfragenden Chat. Unter **Dauer ändern** setzt du die Frist für diese einzelne Freigabe ab dem Klick auf **Übernehmen** neu. Die Frist läuft ab Freigabe und bleibt über Neustarts erhalten. Der Controller prüft alle zwei Sekunden auf abgelaufene Freigaben und wiederholt fehlgeschlagene VM-Bereinigungen. Bereits gelesene Werte bleiben verwendbar. Das Secret selbst bleibt auf dem Server gespeichert.
 - **Chat-Secrets (Standard bei Agent-Anfragen)**: Nur für einen bestimmten Chat freigegebene Secrets werden erst unmittelbar beim Start eines Auftrags dieses Chats (bzw. direkt bei Freigabe im laufenden Auftrag) über SSH-Standardeingabe nach `/home/runner/.chat-secrets/<chatId>/<name>` (`0600`) übertragen und **nach Abschluss des Auftrags sofort wieder von der VM entfernt**. Andere Chats desselben Projekts sehen diese Secrets in `list_secrets` nicht als freigegeben; beim Forken oder Verschieben eines Chats werden Chat-Secrets nicht übernommen. *Hinweis*: Laufen zwei Chats desselben Projekts zeitgleich parallel, teilen sie sich weiterhin denselben VM-Benutzer `runner`.
 - **Projekt-Secrets**: Projektweit freigegebene Secrets werden beim VM-Start sowie bei laufender VM sofort über SSH-Standardeingabe nach `/home/runner/.secrets/<name>` (`0600`, außerhalb von `workspace/` und `worktrees/`) synchronisiert und stehen allen Chats des Projekts zur Verfügung. Weder Chat- noch Projekt-Secrets werden im Chatverlauf oder in der Storage Box gesichert.

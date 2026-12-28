@@ -222,6 +222,7 @@ test('formatServerSecretMeta and secret views display associated projects and sc
   const confirmed=[],sent=[]
   const ctx=vm.createContext({
     el:makeEl,
+    projects:[{id:'p1',name:'Werkstatt'}],
     $:id=>id==='serverSecretsList'?listNode:makeEl('div'),
     confirm:msg=>{confirmed.push(msg);return false},
     navigator:{},
@@ -241,7 +242,7 @@ test('formatServerSecretMeta and secret views display associated projects and sc
       projects:[{id:'p1',name:'Werkstatt'}],
       scripts:[{name:'deploy-prod',target:'controller'},{name:'check-issues',target:'controller'}],
     }),
-    '28 B · Projekte: Werkstatt · Skripte: deploy-prod, check-issues'
+    '28 B · Projekte: Werkstatt'
   )
   assert.equal(
     ctx.formatServerSecretMeta({size:10,projects:[{id:'p1',name:'Blog'}],scripts:[]}),
@@ -249,7 +250,7 @@ test('formatServerSecretMeta and secret views display associated projects and sc
   )
   assert.equal(
     ctx.formatServerSecretMeta({size:12,projects:[],chats:[{projectName:'Werkstatt',chatName:'Bugfix'}],scripts:[{name:'nightly',target:'worker'}]}),
-    '12 B · Chats: Werkstatt / Bugfix · Skripte: nightly'
+    '12 B · Chats: Werkstatt / Bugfix'
   )
   assert.equal(
     ctx.formatServerSecretMeta({size:5,projects:[],chats:[],scripts:[]}),
@@ -258,12 +259,12 @@ test('formatServerSecretMeta and secret views display associated projects and sc
 
   ctx._seedSecrets=[
     {name:'deploy-token',size:42,readonly:false,description:'Token',projects:[{id:'p1',name:'Werkstatt'}],scripts:[{name:'deploy-prod',target:'controller'}]},
-    {name:'script-only',size:16,readonly:false,description:'',projects:[],scripts:[{name:'nightly',target:'worker'}]},
+    {name:'script-only',size:16,access:{mode:'scripts'},grants:[],readonly:false,description:'',projects:[],scripts:[{name:'nightly',target:'worker'}]},
   ]
   vm.runInContext('serverSecrets = _seedSecrets; renderServerSecrets()',ctx)
   const renderedText=collectText(listNode)
-  assert.match(renderedText,/42 B · Projekte: Werkstatt · Skripte: deploy-prod/)
-  assert.match(renderedText,/16 B · Skripte: nightly/)
+  assert.match(renderedText,/42 B · Projekte: Werkstatt.*Gebundene Skripte deploy-prod Controller/)
+  assert.match(renderedText,/16 B.*Gebundene Skripte nightly Worker-VM Anfragen · Nur Skripte Keine Chat- oder Projektfreigaben/)
 
   // Clicking delete on a secret bound to scripts warns about affected scripts
   const delBtn=listNode.children[0].children[1].children[1]
@@ -298,8 +299,8 @@ test('formatServerSecretMeta and secret views display associated projects and sc
   assert.match(projText,/Chat: Analyse/)
   assert.match(projText,/Für diesen Chat/)
   assert.match(projText,/Ganzes Projekt/)
-  assert.match(projText,/Skripte: deploy-prod/)
-  assert.match(projText,/Skripte: nightly/)
+  assert.match(projText,/Gebundene Skripte deploy-prod Controller/)
+  assert.match(projText,/Gebundene Skripte nightly Worker-VM/)
   const [banner,chat,project,others,available]=feed.children[0].children
   assert.doesNotMatch(collectText(banner),/Freigabedauer/)
   assert.match(collectText(chat),/Noch 15 Min./)
@@ -313,6 +314,50 @@ test('formatServerSecretMeta and secret views display associated projects and sc
   assert.deepEqual(JSON.parse(JSON.stringify(sent)),[
     {path:'/p1/secrets',body:{action:'set_duration',scope:'chat',chatId:'c1',name:'chat-temp',durationMinutes:0}},
     {path:'/p1/secrets',body:{action:'grant',scope:'chat',chatId:'c1',name:'script-only',durationMinutes:240}},
+  ])
+})
+
+test('secret access requires a choice and confirms lost grants separately from value edits',async()=>{
+  const el=(tag,textContent='',className='')=>({
+    tag,textContent,className,children:[],
+    append(...nodes){this.children.push(...nodes)},
+    get lastChild(){return this.children.at(-1)},
+    setAttribute(){}
+  })
+  const projects=[{id:'p1',name:'Website'},{id:'p2',name:'Server'}]
+  const calls=[],warnings=[]
+  const ctx=vm.createContext({
+    projects,el,request:async(...args)=>calls.push(args),loadServerSecrets(){},refresh(){},lastView:'',
+    confirm:msg=>{warnings.push(msg);return warnings.length>1}
+  })
+  vm.runInContext(part('function grantDuration','function renderProjectSecretsView'),ctx)
+  vm.runInContext(part('let serverSecrets=','async function loadServerSecrets'),ctx)
+  const form=el('form')
+  const read=ctx.secretAccessPicker(form,null,projects[0])
+  assert.throws(read,/auswählen/)
+  const [label,choices]=form.lastChild.children
+  assert.deepEqual(Array.from(label.lastChild.children,option=>option.value),['','selected','all'])
+  label.lastChild.value='selected'
+  label.lastChild.onchange()
+  assert.equal(choices.hidden,false)
+  assert.equal(choices.children[0].children[0].disabled,true)
+  assert.deepEqual(Array.from(read().projectIds),['p1'])
+  const row=el('div')
+  ctx.appendSecretAccess(row,{name:'key',readonly:true,access:{mode:'all'},grants:[{projectId:'p1',projectName:'Website'}]})
+  const details=row.lastChild
+  details.open=true
+  details.ontoggle()
+  const [picker,boxes]=details.children[1].children
+  picker.lastChild.value='selected'
+  await details.lastChild.onclick()
+  assert.match(details.children[2].textContent,/mindestens ein Projekt/)
+  boxes.children[1].children[0].checked=true
+  await details.lastChild.onclick()
+  assert.match(warnings[0],/Website/)
+  assert.equal(calls.length,0)
+  await details.lastChild.onclick()
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[
+    ['/secrets',{action:'set_access',name:'key',access:{mode:'selected',projectIds:['p2']}}]
   ])
 })
 
@@ -649,7 +694,7 @@ test('server settings edit and revoke individual grants in the owning project an
   const lists={serverSecretsList:el('div'),serverScriptsList:el('div')}
   const sent=[]
   const ctx=vm.createContext({
-    el,$:id=>lists[id]||el('div'),config:{},lastView:'',refresh(){},formatBytes:()=>'',formatScriptPolicyParts:()=>[],
+    el,projects:[],$:id=>lists[id]||el('div'),config:{},lastView:'',refresh(){},formatBytes:()=>'',formatScriptPolicyParts:()=>[],
     request:async(path,body)=>{sent.push(body?[path,body]:[path]);return []},
   })
   vm.runInContext(part('function grantDuration','function renderProjectSecretsView'),ctx)

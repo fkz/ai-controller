@@ -85,14 +85,60 @@ def _readonly_dir():
 
 
 def _load_meta():
-    path = _meta_file()
-    if not path.exists():
-        return {}
+    # A missing entry is a legacy secret. Unreadable policies must never
+    # silently turn restricted secrets into globally visible ones.
     try:
-        data = json.loads(path.read_text("utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        data = json.loads(_meta_file().read_text("utf-8"))
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError("Secret-Metadaten nicht lesbar.") from exc
+    if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+        raise ValueError("Ungültige Secret-Metadaten.")
+    return data
+
+
+def validate_access(access):
+    if not isinstance(access, dict) or access.keys() - {"mode", "projectIds"}:
+        raise ValueError("Bitte die zulässige Verwendung des Secrets auswählen.")
+    mode = access.get("mode")
+    ids = access.get("projectIds", [])
+    if mode not in ("all", "selected", "scripts") or not isinstance(ids, list):
+        raise ValueError("Ungültige Secret-Verwendung.")
+    if mode == "selected":
+        if not ids or not all(isinstance(pid, str) and pid for pid in ids):
+            raise ValueError("Mindestens ein Projekt auswählen.")
+        return {"mode": mode, "projectIds": sorted(set(ids))}
+    if ids:
+        raise ValueError("Projektauswahl passt nicht zur Verwendung.")
+    return {"mode": mode}
+
+
+def _access(info):
+    return validate_access(info.get("access", {"mode": "all"}))
+
+
+def allows(access, pid):
+    return access["mode"] == "all" or (access["mode"] == "selected" and pid in access["projectIds"])
+
+
+def allowed_names(pid, names):
+    if not names:
+        return []
+    with lock:
+        meta = _load_meta()
+        return [name for name in names if allows(_access(meta.get(name, {})), pid)]
+
+
+def set_access(name, access):
+    validate_name(name)
+    access = validate_access(access)
+    with lock:
+        if name not in _all_entries():
+            raise KeyError(name)
+        meta = _load_meta()
+        meta.setdefault(name, {})["access"] = access
+        _save_meta(meta)
 
 
 def _save_meta(meta):
@@ -161,6 +207,8 @@ def _all_entries():
                 "readonly": False,
                 "_path": item,
             }
+    for name, entry in entries.items():
+        entry["access"] = _access(meta.get(name, {}))
     return entries
 
 
@@ -171,13 +219,20 @@ def _public_entry(entry):
         "size": entry["size"],
         "updatedAt": entry["updatedAt"],
         "readonly": entry["readonly"],
+        "access": entry["access"],
     }
 
 
-def list_metadata():
+def list_metadata(pid=None):
     with lock:
         entries = _all_entries()
-        return [_public_entry(entries[name]) for name in sorted(entries)]
+        result = []
+        for name in sorted(entries):
+            item = _public_entry(entries[name])
+            if pid is not None and not allows(item.pop("access"), pid):
+                continue
+            result.append(item)
+        return result
 
 
 def get_metadata(name):
@@ -205,7 +260,7 @@ def get_bytes(name):
         return entry["_path"].read_bytes()
 
 
-def set_secret(name, data, description=""):
+def set_secret(name, data, description="", *, access=None, create_only=False):
     validate_name(name)
     desc = validate_description(description)
     if not isinstance(data, (bytes, bytearray)) or not data:
@@ -215,6 +270,11 @@ def set_secret(name, data, description=""):
     with lock:
         if name in _readonly_entries():
             raise ValueError("Dieses Server-Secret ist schreibgeschützt.")
+        meta = _load_meta()
+        if create_only and name in _all_entries():
+            raise ValueError("Name bereits vergeben. Bitte einen anderen Namen wählen.")
+        if access is not None:
+            access = validate_access(access)
         root = _store_dir()
         root.mkdir(parents=True, exist_ok=True)
         os.chmod(root, 0o700)
@@ -228,11 +288,17 @@ def set_secret(name, data, description=""):
             tmp.unlink(missing_ok=True)
             raise
         os.chmod(tmp, 0o600)
-        os.replace(tmp, target)
-        meta = _load_meta()
         now = time.time()
-        meta[name] = {"description": desc, "updatedAt": now}
-        _save_meta(meta)
+        info = meta.setdefault(name, {})
+        info.update(description=desc, updatedAt=now)
+        if access is not None:
+            info["access"] = access
+        try:
+            # Write the policy before making the new file visible.
+            _save_meta(meta)
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
         return {
             "name": name,
             "description": desc,
@@ -253,7 +319,7 @@ def update_description(name, description=""):
             raise ValueError("Dieses Server-Secret ist schreibgeschützt.")
         meta = _load_meta()
         now = time.time()
-        meta[name] = {"description": desc, "updatedAt": now}
+        meta.setdefault(name, {}).update(description=desc, updatedAt=now)
         _save_meta(meta)
         return {
             "name": name,
@@ -278,11 +344,11 @@ def delete_secret(name):
         _save_meta(meta)
 
 
-def granted_map(names):
+def granted_map(names, *, pid):
     with lock:
         entries = _all_entries()
         result = {}
         for name in names or ():
-            if name in entries:
+            if name in entries and allows(entries[name]["access"], pid):
                 result[name] = entries[name]["_path"].read_bytes()
         return result

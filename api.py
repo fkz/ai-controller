@@ -1085,6 +1085,7 @@ def read_limits(refresh=False):
 
 secret_sync_locks = {}
 secret_prompt_locks = {}
+secret_policy_lock = threading.Lock()
 active_chat_secret_dirs = set()
 active_chat_secret_lock = threading.Lock()
 script_prompt_locks = {}
@@ -2605,17 +2606,17 @@ def answer_question(pid, body):
                 raise ValueError("Ungültige Freigabe-Reichweite.")
             if mode == "grant_existing":
                 chosen = secrets_store.validate_name(values.get("name", req["name"]))
-                if not secrets_store.exists(chosen):
-                    raise ValueError("Gewähltes Secret existiert nicht.")
+                if not secret_available(pid, chosen):
+                    raise ValueError("Gewähltes Secret ist nicht verfügbar.")
                 result.update(
                     action="accept",
                     content={"mode": "grant_existing", "name": chosen, "scope": scope},
                 )
             elif mode == "create_and_grant":
                 new_name = secrets_store.validate_name(values.get("name", req["name"]))
-                existing = secrets_store.get_metadata(new_name)
-                if existing and existing["readonly"]:
-                    raise ValueError("Dieses Server-Secret ist schreibgeschützt.")
+                if secrets_store.exists(new_name):
+                    raise ValueError("Name bereits vergeben. Bitte einen anderen Namen wählen.")
+                access = validate_secret_access(values.get("access"), pid)
                 data = secrets_store.decode_payload(
                     values.get("content"), values.get("encoding", "utf8")
                 )
@@ -2625,6 +2626,7 @@ def answer_question(pid, body):
                     content={
                         "mode": "create_and_grant",
                         "name": new_name,
+                        "access": access,
                         "data": data,
                         "description": desc,
                         "scope": scope,
@@ -2723,11 +2725,66 @@ def _set_expiry(p, scope, name, minutes=0):
         p.pop("secretExpiries")
 
 
+def validate_secret_access(value, required_project=None):
+    access = secrets_store.validate_access(value)
+    if access["mode"] == "selected":
+        known = {pid for pid, p in projects().items() if visible(p)}
+        if not known.issuperset(access["projectIds"]):
+            raise ValueError("Unbekanntes Projekt in der Auswahl.")
+    if required_project and not secrets_store.allows(access, required_project):
+        raise ValueError("Dieses Projekt muss für die Freigabe ausgewählt sein.")
+    return access
+
+
+def secret_available(pid, name):
+    item = secrets_store.get_metadata(name)
+    return item is not None and secrets_store.allows(item["access"], pid)
+
+
+def set_secret_access(name, access):
+    # Serialize with new grants. Persist revocations before changing visibility
+    # so even a restart or later widening cannot restore a previous grant.
+    with secret_policy_lock:
+        if not secrets_store.exists(name):
+            raise KeyError(name)
+        for pid, p in projects().items():
+            if secrets_store.allows(access, pid):
+                continue
+            if name not in p.get("secrets", []) and not any(
+                name in names for names in p.get("chatSecrets", {}).values()
+            ):
+                continue
+            with writer(pid):
+                latest = projects().get(pid)
+                if not latest:
+                    continue
+                scopes = {"project": latest.get("secrets", [])}
+                scopes.update({"chat:" + cid: names for cid, names in latest.get("chatSecrets", {}).items()})
+                affected = [scope for scope, names in scopes.items() if name in names]
+                if affected:
+                    for scope in affected:
+                        latest.setdefault("secretExpiries", {}).setdefault(scope, {})[name] = 0
+                    save(latest, latest["status"])
+        secrets_store.set_access(name, access)
+        with question_lock:
+            for (pid, _), (form, ready, result) in questions.items():
+                request = form.get("secretRequest")
+                if not request or ready.is_set() or secrets_store.allows(access, pid):
+                    continue
+                if request["name"] == name:
+                    result.update(action="cancel")
+                    ready.set()
+                else:
+                    request["available"] = [s for s in request["available"] if s["name"] != name]
+    expire_secrets()
+
+
 def _active_names(p, scope, names):
     deadlines = p.get("secretExpiries", {}).get(scope, {})
     now = time.time()
-    return [n for n in names if isinstance(n, str) and
-            (n not in deadlines or deadlines[n] > now)]
+    active = [n for n in names if isinstance(n, str) and
+              (n not in deadlines or deadlines[n] > now)]
+    return secrets_store.allowed_names(p["id"], active)
 
 
 def project_secret_names(p):
@@ -2817,7 +2874,7 @@ def sync_project_secrets(p):
         latest = projects().get(pid)
         if not latest or latest["status"] != "running":
             return
-        granted = secrets_store.granted_map(project_secret_names(latest))
+        granted = secrets_store.granted_map(project_secret_names(latest), pid=pid)
         worker.sync_secrets(latest, granted)
 
 
@@ -2830,7 +2887,7 @@ def sync_chat_secrets(p, cid, *, clear=False):
             with active_chat_secret_lock:
                 active_chat_secret_dirs.discard((pid, cid))
             return
-        granted = {} if clear else secrets_store.granted_map(chat_secret_names(latest, cid))
+        granted = {} if clear else secrets_store.granted_map(chat_secret_names(latest, cid), pid=pid)
         worker.sync_chat_secrets(latest, cid, granted)
         with active_chat_secret_lock:
             if granted:
@@ -2846,10 +2903,10 @@ def _chat_has_vm_secrets(pid, cid):
 
 def grant_project_secret(pid, name, *, minutes=0):
     name = secrets_store.validate_name(name)
-    if not secrets_store.exists(name):
-        raise KeyError(name)
     affected_chats = []
-    with writer(pid):
+    with secret_policy_lock, writer(pid):
+        if not secret_available(pid, name):
+            raise KeyError(name)
         p = projects()[pid]
         current = set(p.get("secrets", []))
         current.add(name)
@@ -2896,9 +2953,9 @@ def revoke_project_secret(pid, name):
 
 def grant_chat_secret(pid, cid, name, *, minutes=0, force_sync=False):
     name = secrets_store.validate_name(name)
-    if not secrets_store.exists(name):
-        raise KeyError(name)
-    with writer(pid):
+    with secret_policy_lock, writer(pid):
+        if not secret_available(pid, name):
+            raise KeyError(name)
         p = projects()[pid]
         cid = _validate_project_chat_id(p, cid)
         if name not in project_secret_names(p):
@@ -3034,7 +3091,7 @@ def mcp_list_secrets(pid, cid="main"):
     project_set = set(project_secret_names(p))
     chat_set = set(chat_secret_names(p, cid))
     chat_dir = secrets_store.chat_secrets_dir(cid)
-    items = secrets_store.list_metadata()
+    items = secrets_store.list_metadata(pid)
     granted = []
     available = []
     for item in items:
@@ -3085,7 +3142,10 @@ def mcp_request_secret(pid, cid, forms, name, reason):
         project_set = set(project_secret_names(p))
         chat_set = set(chat_secret_names(p, cid))
         chat_dir = secrets_store.chat_secrets_dir(cid)
-        if name in project_set and secrets_store.exists(name):
+        meta = secrets_store.get_metadata(name)
+        if meta and not secrets_store.allows(meta["access"], pid):
+            return {"status": "denied", "name": name}
+        if name in project_set and meta:
             if p["status"] == "running":
                 sync_project_secrets(p)
             return {
@@ -3094,7 +3154,7 @@ def mcp_request_secret(pid, cid, forms, name, reason):
                 "scope": "project",
                 "path": f"{secrets_store.VM_SECRETS_DIR}/{name}",
             }
-        if name in chat_set and secrets_store.exists(name):
+        if name in chat_set and meta:
             if p["status"] == "running":
                 sync_chat_secrets(p, cid)
             return {
@@ -3110,11 +3170,10 @@ def mcp_request_secret(pid, cid, forms, name, reason):
                 "name": name,
                 "reason": "Client unterstützt keine interaktiven Freigaben.",
             }
-        meta = secrets_store.get_metadata(name)
         granted_here = project_set | chat_set
         available = [
             {"name": s["name"], "description": s["description"]}
-            for s in secrets_store.list_metadata()
+            for s in secrets_store.list_metadata(pid)
             if s["name"] not in granted_here
         ]
         form = {
@@ -3132,6 +3191,7 @@ def mcp_request_secret(pid, cid, forms, name, reason):
                 "projectTargetPath": f"{secrets_store.VM_SECRETS_DIR}/{name}",
                 "defaultScope": "chat",
                 "supportsDuration": True,
+                "supportsSecretAccess": True,
             },
             "fields": {},
         }
@@ -3146,18 +3206,25 @@ def mcp_request_secret(pid, cid, forms, name, reason):
             chosen_name = choice["name"]
             raw = choice.pop("data")
             try:
-                secrets_store.set_secret(chosen_name, raw, choice.get("description", ""))
+                access = validate_secret_access(choice.get("access"), pid)
+                with secret_policy_lock:
+                    secrets_store.set_secret(chosen_name, raw, choice.get("description", ""),
+                                             access=access, create_only=True)
             finally:
                 del raw
             sync_running_projects_for_secret(chosen_name)
         else:
             chosen_name = choice["name"]
-        if scope == "project":
-            grant_project_secret(pid, chosen_name, minutes=grant_duration(choice))
-            target_path = f"{secrets_store.VM_SECRETS_DIR}/{chosen_name}"
-        else:
-            grant_chat_secret(pid, cid, chosen_name, minutes=grant_duration(choice), force_sync=True)
-            target_path = f"{chat_dir}/{chosen_name}"
+        try:
+            if scope == "project":
+                grant_project_secret(pid, chosen_name, minutes=grant_duration(choice))
+                target_path = f"{secrets_store.VM_SECRETS_DIR}/{chosen_name}"
+            else:
+                grant_chat_secret(pid, cid, chosen_name, minutes=grant_duration(choice), force_sync=True)
+                target_path = f"{chat_dir}/{chosen_name}"
+        except KeyError:
+            # The policy may have changed while the question was open.
+            return {"status": "denied", "name": name}
         event(
             p,
             {
@@ -5259,6 +5326,10 @@ def request_permission(
 def wait_for_answer(pid, cid, form, seconds):
     ready, result = threading.Event(), {}
     with question_lock:
+        # A restriction may have landed between building and publishing the prompt.
+        req = form.get("secretRequest")
+        if req and req["exists"] and not secret_available(pid, req["name"]):
+            return {"action": "cancel"}
         questions[pid, cid] = form, ready, result
         active[pid, cid]["question"] = form
     p = projects().get(pid)
@@ -7678,6 +7749,7 @@ def public(p, catalog_cache=None, all_projects=None):
                 ctx_rows[row[0]] = row[1:]
     if catalog_cache is None:
         catalog_cache = {}
+    chat_grants = _chat_secrets_map(p)
     for chat_info in chats:
         thread = p if chat_info["id"] == "main" else p["chats"][chat_info["id"]]
         auth = chat_auth(p, chat_info["id"])
@@ -7705,7 +7777,7 @@ def public(p, catalog_cache=None, all_projects=None):
         chat_info["savedForLater"] = thread.get("savedForLater", False)
         chat_info["readThrough"] = thread.get("readThrough")
         chat_info["suggestion"] = thread.get("suggestion")
-        chat_info["secrets"] = chat_secret_names(p, chat_info["id"])
+        chat_info["secrets"] = chat_grants.get(chat_info["id"], [])
         ctx_usage = (running.get(chat_info["id"]) or {}).get("contextUsage") or thread.get("contextUsage")
         if ctx_usage is None and chat_info["lastSeq"] > 0:
             ctx_usage = _context_usage_from_row(
@@ -7938,14 +8010,26 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, list_server_secrets_public())
                 act = body.get("action", "set")
                 try:
-                    if act == "set":
+                    if act == "set_access":
+                        name = secrets_store.validate_name(body.get("name"))
+                        access = validate_secret_access(body.get("access"))
+                        set_secret_access(name, access)
+                        return self.reply(200, {"ok": True})
+                    if act in ("create", "set"):
                         name = secrets_store.validate_name(body.get("name"))
                         desc = body.get("description", "")
+                        creating = act == "create" or "access" in body
+                        access = validate_secret_access(body.get("access")) if creating else None
+                        if creating and body.get("content") is None:
+                            raise ValueError("Bitte einen Wert eingeben.")
                         if "content" in body and body["content"] is not None:
                             data = secrets_store.decode_payload(
                                 body.get("content"), body.get("encoding", "utf8")
                             )
-                            item = secrets_store.set_secret(name, data, desc)
+                            with secret_policy_lock:
+                                if not creating and not secrets_store.exists(name):
+                                    raise ValueError("Bitte die zulässige Verwendung des Secrets auswählen.")
+                                item = secrets_store.set_secret(name, data, desc, access=access, create_only=creating)
                             del data
                             sync_running_projects_for_secret(name)
                         else:
@@ -7953,12 +8037,15 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(200, item)
                     if act == "delete":
                         name = secrets_store.validate_name(body.get("name"))
-                        secrets_store.delete_secret(name)
-                        sync_running_projects_for_secret(name, deleted=True)
+                        with secret_policy_lock:
+                            secrets_store.delete_secret(name)
+                            sync_running_projects_for_secret(name, deleted=True)
                         return self.reply(200, {"ok": True})
                     return self.reply(400, {"error": "Unknown action"})
                 except ValueError as exc:
                     return self.reply(400, {"error": str(exc)})
+                except KeyError:
+                    return self.reply(404, {"error": "Unknown secret"})
             if parts == ["projects", "scripts"]:
                 if not post:
                     return self.reply(200, list_server_scripts_public())
@@ -8197,7 +8284,8 @@ class Handler(BaseHTTPRequestHandler):
                     except KeyError:
                         return self.reply(404, {"error": "Unknown chat"})
                     scripts_by_secret = _scripts_by_secret()
-                    available = secrets_store.list_metadata()
+                    available = secrets_store.list_metadata(pid)
+                    allowed = {item["name"] for item in available}
                     for item in available:
                         item["scripts"] = scripts_by_secret.get(item["name"], [])
                     chat_grants = _chat_secrets_map(p)
@@ -8220,7 +8308,12 @@ class Handler(BaseHTTPRequestHandler):
                         {
                             "granted": sorted(project_secret_names(p)),
                             "chatId": req_cid,
-                            "secretExpiries": p.get("secretExpiries", {}),
+                            "supportsSecretAccess": True,
+                            "secretExpiries": {
+                                scope: {n: t for n, t in entries.items() if n in allowed}
+                                for scope, entries in p.get("secretExpiries", {}).items()
+                                if allowed.intersection(entries)
+                            },
                             "chatGranted": list(chat_grants.get(req_cid, [])),
                             "chatGrants": chat_grants,
                             "chats": chats_list,
@@ -8391,7 +8484,9 @@ class Handler(BaseHTTPRequestHandler):
                             body.get("content"), body.get("encoding", "utf8")
                         )
                         desc = body.get("description", "")
-                        secrets_store.set_secret(name, data, desc)
+                        access = validate_secret_access(body.get("access"), pid)
+                        with secret_policy_lock:
+                            secrets_store.set_secret(name, data, desc, access=access, create_only=True)
                         del data
                         if use_chat:
                             chat_granted = grant_chat_secret(pid, target_cid, name, minutes=minutes)

@@ -85,6 +85,11 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.assertTrue(items[0]["readonly"])
             self.assertNotIn("super-host-secret", json.dumps(items))
 
+            self.call("/secrets", dict(action="set_access", name="host-api-key", access={"mode": "scripts"}))
+            self.assertEqual(self.call("/secrets")[0]["access"], {"mode": "scripts"})
+            self.assertEqual(secrets_store.list_metadata("any"), [])
+            self.assertEqual(secrets_store.get_bytes("host-api-key"), b"super-host-secret")
+
             # Cannot overwrite or delete read-only host secret
             self.call(
                 "/secrets",
@@ -99,7 +104,7 @@ class SecretsAndFilesTests(unittest.TestCase):
             created = self.call(
                 "/secrets",
                 {
-                    "action": "set",
+                    "action": "create", "access": {"mode": "all"},
                     "name": "github-token",
                     "description": "PAT for pushes",
                     "content": "ghp_supersecret123",
@@ -122,7 +127,7 @@ class SecretsAndFilesTests(unittest.TestCase):
             self.call(
                 "/secrets",
                 {
-                    "action": "set",
+                    "action": "create", "access": {"mode": "all"},
                     "name": "signing.p12",
                     "description": "Android keystore",
                     "content": base64.b64encode(raw_bin).decode("ascii"),
@@ -155,12 +160,12 @@ class SecretsAndFilesTests(unittest.TestCase):
             for bad_name in ("../escape", ".hidden", "a/b", "bad..name", ""):
                 self.call(
                     "/secrets",
-                    {"action": "set", "name": bad_name, "content": "val"},
+                    {"action": "create", "access": {"mode": "all"}, "name": bad_name, "content": "val"},
                     code=400,
                 )
             self.call(
                 "/secrets",
-                {"action": "set", "name": "empty-one", "content": ""},
+                {"action": "create", "access": {"mode": "all"}, "name": "empty-one", "content": ""},
                 code=400,
             )
 
@@ -220,11 +225,89 @@ class SecretsAndFilesTests(unittest.TestCase):
         self.assertIsNotNone(rules()[second, None, "all"]["expiresAt"])
         self.assertFalse(api.script_auto_approve_info(api.projects()[second], "main", name)[0])
 
+    def test_secret_visibility_and_creation(self):
+        a, b = [self.call("", {"name": n}, 201)["id"] for n in ("web", "app")]
+        policy = {"mode": "selected", "projectIds": [a]}
+        create = dict(action="create", name="private", content="test-only")
+        self.call("/secrets", dict(create, action="set"), 400)
+        for access in (None, {}, {"mode": "selected"}, {"mode": "selected", "projectIds": ["missing"]},
+                       {"mode": "scripts", "projectIds": [a]}, {"mode": "other"}):
+            self.call("/secrets", dict(create, access=access), 400)
+        self.call("/secrets", dict(create, access=policy))
+        self.call("/secrets", dict(action="set", name="private", description="private description"))
+        self.call("/secrets", dict(create, action="set", content="rotated"))
+        self.assertEqual(self.call("/secrets")[0]["access"], policy)
+        self.assertEqual(api.mcp_list_secrets(a)["available"][0]["name"], "private")
+        self.assertNotIn("access", self.call(f"/{a}/secrets")["available"][0])
+        self.assertEqual(api.mcp_list_secrets(b)["available"], [])
+        self.assertEqual(self.call(f"/{b}/secrets")["available"], [])
+        for scope in ("project", "chat"):
+            self.call(f"/{b}/secrets", dict(action="grant", name="private", scope=scope, chatId="main"), 404)
+        for name, access in (("private", {"mode": "all"}), ("new", policy), ("new", {"mode": "scripts"})):
+            self.call(f"/{b}/secrets", dict(create, action="create_and_grant", name=name, access=access), 400)
+        self.assertEqual(secrets_store.get_bytes("private"), b"rotated")
+        self.assertFalse(secrets_store.exists("new"))
+        with patch.object(api, "wait_for_answer", return_value={"action": "cancel"}) as prompt:
+            self.assertEqual(api.mcp_request_secret(b, "main", True, "private", "test")["status"], "denied")
+            prompt.assert_not_called()
+            api.mcp_request_secret(b, "main", True, "new", "test")
+            self.assertEqual(prompt.call_args.args[2]["secretRequest"]["available"], [])
+        self.assertEqual(secrets_store.granted_map(["private"], pid=b), {})
+        self.call(f"/{a}/secrets", dict(action="grant", name="private", scope="chat", chatId="main"))
+        self.assertEqual(api.mcp_list_secrets(a)["granted"][0]["name"], "private")
+
+    def test_restrict_while_chat_request_is_pending(self):
+        pid = self.call("", {"name": "web"}, 201)["id"]
+        secrets_store.set_secret("token", b"secret")
+        ready = threading.Event()
+        with patch.dict(api.active, {(pid, "main"): {}}), patch.object(api, "notify_push", side_effect=lambda _: ready.set()), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(api.mcp_request_secret, pid, "main", True, "token", "test")
+            try:
+                self.assertTrue(ready.wait(3))
+                form = api.active[pid, "main"]["question"]
+                self.call("/secrets", dict(action="set_access", name="token", access={"mode": "scripts"}))
+                self.assertEqual(future.result(timeout=3)["status"], "denied")
+                with self.assertRaises(api.Conflict):
+                    api.answer_question(pid, dict(action="accept", id=form["id"], chatId="main",
+                                                  content=dict(mode="grant_existing", name="token")))
+            finally:
+                api.active[pid, "main"]["interrupt"] = True
+        self.assertEqual(self.call("/secrets")[0]["grants"], [])
+
+    def test_restrict_secret_revokes_chat_and_project_and_retries_vm_cleanup(self):
+        a, b = [self.call("", {"name": n}, 201)["id"] for n in ("web", "app")]
+        secrets_store.set_secret("legacy", b"test")
+        self.assertEqual(self.call("/secrets")[0]["access"], {"mode": "all"})
+        api.grant_project_secret(a, "legacy")
+        api.grant_chat_secret(b, "main", "legacy", minutes=60)
+        for p in api.projects().values():
+            api.save(p, "running")
+        change = dict(action="set_access", name="legacy")
+        with patch.object(worker, "sync_secrets") as project, patch.object(worker, "sync_chat_secrets") as chat:
+            chat.side_effect = OSError()
+            self.call("/secrets", dict(change, access={"mode": "selected", "projectIds": [a]}))
+            self.assertEqual(chat.call_args.args[-1], {})
+            self.assertNotIn("legacy", json.dumps(self.call(f"/{b}/secrets")))
+            self.assertEqual(self.call(f"/{a}/secrets")["granted"], ["legacy"])
+            self.assertEqual(api.projects()[b]["secretExpiries"]["chat:main"]["legacy"], 0)
+            chat.side_effect = None
+            self.call("/secrets", dict(change, access={"mode": "scripts"}))
+            self.assertEqual(project.call_args.args[-1], {})
+            self.assertEqual(chat.call_count, 2)
+            self.assertEqual(self.call("/secrets")[0]["grants"], [])
+            self.assertEqual(api.mcp_list_secrets(a)["available"], [])
+            self.call("/secrets", dict(change, access={"mode": "all"}))
+            for pid in (a, b):
+                self.assertEqual(api.mcp_list_secrets(pid)["granted"], [])
+                self.assertNotIn("secretExpiries", api.projects()[pid])
+        self.assertEqual(secrets_store.get_bytes("legacy"), b"test")
+
     def test_timed_secrets(self):
         pid = self.call("", {"name": "demo"}, 201)["id"]
         path = f"/{pid}/secrets"
         for scope in ("project", "chat"):
-            payload = dict(action="create_and_grant", name=scope, scope=scope,
+            payload = dict(action="create_and_grant", access={"mode": "all"}, name=scope, scope=scope,
                            chatId="main", content="value", durationMinutes=60)
             self.call(path, payload, 201)
         self.call(path, dict(action="grant", name="chat", durationMinutes=-1), 400)
@@ -259,7 +342,7 @@ class SecretsAndFilesTests(unittest.TestCase):
         pid = p["id"]
         self.call(
             "/secrets",
-            {"action": "set", "name": "deploy.env", "content": "KEY=SECRET_VAL"},
+            {"action": "create", "access": {"mode": "all"}, "name": "deploy.env", "content": "KEY=SECRET_VAL"},
         )
 
         # Grant while VM is off -> stored on project, no SSH sync yet
@@ -290,6 +373,7 @@ class SecretsAndFilesTests(unittest.TestCase):
                 f"/{pid}/secrets",
                 {
                     "action": "create_and_grant",
+                    "access": {"mode": "selected", "projectIds": [pid]},
                     "name": "npm-token",
                     "description": "NPM",
                     "content": "npm_abc",
@@ -329,7 +413,7 @@ class SecretsAndFilesTests(unittest.TestCase):
         self.call(
             "/secrets",
             {
-                "action": "set",
+                "action": "create", "access": {"mode": "all"},
                 "name": "existing-token",
                 "description": "Existing API token",
                 "content": "SUPER_EXISTING_SECRET",
@@ -596,6 +680,7 @@ class SecretsAndFilesTests(unittest.TestCase):
                     "action": "accept",
                     "content": {
                         "mode": "create_and_grant",
+                        "access": {"mode": "selected", "projectIds": [pid]},
                         "name": "brand-new-secret",
                         "description": "Created inline",
                         "content": "INLINE_SECRET_VALUE_999",
@@ -705,15 +790,15 @@ class SecretsAndFilesTests(unittest.TestCase):
 
         self.call(
             "/secrets",
-            {"action": "set", "name": "proj-sec", "content": "PROJECT_VAL"},
+            {"action": "create", "access": {"mode": "all"}, "name": "proj-sec", "content": "PROJECT_VAL"},
         )
         self.call(
             "/secrets",
-            {"action": "set", "name": "chat-only-sec", "content": "CHAT_A_VAL"},
+            {"action": "create", "access": {"mode": "all"}, "name": "chat-only-sec", "content": "CHAT_A_VAL"},
         )
         self.call(
             "/secrets",
-            {"action": "set", "name": "other-sec", "content": "OTHER_VAL"},
+            {"action": "create", "access": {"mode": "all"}, "name": "other-sec", "content": "OTHER_VAL"},
         )
 
         # Grant proj-sec to whole project, chat-only-sec only to chat_a
@@ -897,6 +982,7 @@ class SecretsAndFilesTests(unittest.TestCase):
             f"/{pid}/secrets",
             {
                 "action": "create_and_grant",
+                "access": {"mode": "selected", "projectIds": [pid]},
                 "scope": "chat",
                 "chatId": chat_b,
                 "name": "chat-b-temp",
@@ -1154,7 +1240,7 @@ class SecretsAndFilesTests(unittest.TestCase):
         self.call(
             "/secrets",
             {
-                "action": "set",
+                "action": "create", "access": {"mode": "scripts"},
                 "name": "deploy-token",
                 "description": "Prod deploy token",
                 "content": "tok_SUPER_SECRET_DEPLOY_999\n",
@@ -1163,7 +1249,7 @@ class SecretsAndFilesTests(unittest.TestCase):
         self.call(
             "/secrets",
             {
-                "action": "set",
+                "action": "create", "access": {"mode": "scripts"},
                 "name": "deploy.env",
                 "content": 'API_KEY="env_secret_value_abc"\nOTHER=plain_secret_xyz\n',
             },
@@ -1303,7 +1389,7 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
             ("project-only", "val-project"),
             ("unused-secret", "val-unused"),
         ):
-            self.call("/secrets", {"action": "set", "name": name, "content": val})
+            self.call("/secrets", {"action": "create", "access": {"mode": "all"}, "name": name, "content": val})
 
         self.call(f"/{pid}/secrets", {"action": "grant", "name": "both-secret"})
         self.call(f"/{pid}/secrets", {"action": "grant", "name": "project-only"})
@@ -1717,7 +1803,7 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
     def test_worker_isolated_script_runner_and_vm_guard(self):
         self.call(
             "/secrets",
-            {"action": "set", "name": "registry-key", "content": "reg_secret_777"},
+            {"action": "create", "access": {"mode": "all"}, "name": "registry-key", "content": "reg_secret_777"},
         )
         scripts_file = self.tmp / "worker-scripts.json"
         scripts_file.write_text(
@@ -1818,7 +1904,7 @@ echo "ERR_LEAK=plain_secret_xyz" >&2
         # Secret NOT granted to project, only bound to scripts
         self.call(
             "/secrets",
-            {"action": "set", "name": "cf-token", "content": "CF_SUPER_TOKEN_12345"},
+            {"action": "create", "access": {"mode": "all"}, "name": "cf-token", "content": "CF_SUPER_TOKEN_12345"},
         )
         scripts_file = self.tmp / "mcp-scripts.json"
         scripts_file.write_text(

@@ -250,13 +250,14 @@
 </section>
 <section id="secretsSettings" hidden>
 <h2>Server-Secrets</h2>
-<p>Ändere die Dauer einzelner Freigaben oder entziehe den Zugriff. Das Secret bleibt dabei gespeichert. Bindungen an Skripte verwaltest du in Nix.</p>
+<p>Unter „Anfragen“ legst du fest, welche Projekte ein Secret sehen und anfragen dürfen. Den Wert gibst du separat für Chats oder Projekte frei. Gebundene Skripte haben unabhängig davon Zugriff. Ihre Zuordnung verwaltest du in Nix.</p>
 <div id="secretsSettingsError" class="inline-error" role="alert" hidden></div>
 <div id="serverSecretsList"></div>
 <form id="serverSecretForm" class="secret-form">
 <h3 id="serverSecretHeading">Neues Secret anlegen</h3>
-<label>Name<input id="serverSecretName" required maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" placeholder="github-token oder deploy.env" autocomplete="off"></label>
+<label>Name<input id="serverSecretName" required maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" placeholder="github-token oder deploy.env" autocomplete="off"></label>
 <label>Beschreibung (optional)<input id="serverSecretDesc" maxlength="256" placeholder="Wofür dieses Secret gedacht ist (für dich und den Agenten)" autocomplete="off"></label>
+<div id="serverSecretAccess"></div>
 <div class="mode-switch" role="group" aria-label="Eingabeart">
 <button type="button" id="serverSecretModeText" aria-pressed="true">Text / Schlüssel</button>
 <button type="button" id="serverSecretModeFile" aria-pressed="false">Datei hochladen</button>
@@ -269,6 +270,7 @@
 <label>Secret-Datei (max. 512 KB)<input id="serverSecretFile" type="file"></label>
 <div id="serverSecretFileInfo" class="muted-note"></div>
 </div>
+<div id="serverSecretFormError" class="inline-error" role="alert" hidden></div>
 <div class="secret-form-actions">
 <button type="button" id="serverSecretCancel" hidden>Abbrechen</button>
 <button type="submit" id="serverSecretSubmit" class="primary">Secret speichern</button>

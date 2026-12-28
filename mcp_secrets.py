@@ -16,7 +16,7 @@ TOOLS = [
     {
         "name": "list_secrets",
         "description": (
-            "List secret names and descriptions available on the controller and show which ones "
+            "List secret names and descriptions available to this project and show which ones "
             "are currently granted to this chat or project (with scope 'chat' under "
             "/home/runner/.chat-secrets/<chatId>/<name> or 'project' under "
             "/home/runner/.secrets/<name>). Always use the exact returned path. "
