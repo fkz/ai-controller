@@ -69,7 +69,9 @@
 #sections .run-link{display:flex;align-items:flex-start;gap:8px;width:100%;padding:11px 1px 3px;text-align:left;font-weight:400;scroll-margin-top:58px}
 .run-link>span{min-width:0;flex:1}
 .run-link b{display:block;font-size:14px;font-weight:630;color:#172e29}
-.run-link code,#sectionRunDetail code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 monospace;color:#415853}
+.run-link code,#sectionGroup>code,#sectionRunDetail code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 monospace;color:#415853}
+#sectionGroup h2{color:#172e29}
+#sectionGroup>code{margin:5px 0 10px}
 .run-link code{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin:3px 0}
 .run-link time{max-width:31%;text-align:right}
 .run-link::after{content:"";width:6px;height:6px;transform:rotate(-45deg);border:solid #81928a;border-width:0 1.5px 1.5px 0;margin:6px 5px 0 0;flex:none}
@@ -98,7 +100,7 @@
 @media(prefers-reduced-motion:no-preference){
   .run-toggle::after{transition:transform .2s ease}
   .run-reveal{transition:grid-template-rows .24s cubic-bezier(.2,.8,.2,1),opacity .18s ease}
-  #sectionHistory,#sectionRunDetail,#sectionUsage{animation:section-enter .18s ease-out}
+  #sectionHistory,#sectionGroup,#sectionRunDetail,#sectionUsage{animation:section-enter .18s ease-out}
 }
 @keyframes section-enter{from{opacity:0;transform:translateY(6px)}}
 #sectionScope{margin:0 0 14px}

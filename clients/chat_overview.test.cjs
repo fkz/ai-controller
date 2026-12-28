@@ -232,3 +232,64 @@ test('usage refreshes changed measurements and quota estimates without polling u
   assert.equal(requests.length,3)
   assert.equal($('sectionUsd').textContent,'2,00 $')
 })
+
+test('only consecutive calls with identical script, target, source and argument list form a group',()=>{
+  const {ctx}=setup()
+  const run={script:'check',source:'agent',target:'worker',args:['a b','c']}
+  const same={...run,args:[...run.args],status:'failed'}
+  for(const change of [{script:'other'},{target:'controller'},{source:'manual'},
+    {args:['a','b','c']},{args:['c','a b']},{args:['a b','c','']},{args:['a b','C']}]){
+    const groups=ctx.groupScriptRuns([run,same,{...run,...change},run,same])
+    assert.deepEqual(Array.from(groups,g=>g.length),[2,1,2])
+  }
+})
+
+test('overview and history show latest output and mixed results, with older logs in the group',async()=>{
+  const {ctx,$,requests}=setup()
+  ctx.openChatOverview()
+  const run={project:'p',chat:'c1',script:'check',args:[],source:'agent',status:'completed'}
+  const runs=Array.from({length:7},(_,i)=>({...run,startedAt:1700000000-i*60,stdout:'log '+i}))
+  runs[2].status='failed'
+  requests[3].resolve({enabled:[],runs:[...runs,{...run,script:'other'},run,{...run,script:'last'}]})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal($('sectionRuns').childElementCount,3)
+  const [link,output]=$('sectionRuns').children[0].children
+  const [title,args,range,meta]=link.children[0].children
+  assert.equal(title.text,'7 × check')
+  assert.equal(args.text,'Keine Parameter')
+  assert.match(range.text,/\d+:\d+:\d+.*–.*\d+:\d+:\d+/)
+  assert.equal(meta.children[0].text,'6 erfolgreich')
+  assert.equal(meta.children[2].text,'1 fehlgeschlagen')
+  function expand(panel,expected){
+    const [toggle,reveal]=panel.children
+    assert.equal(toggle['aria-expanded'],'false')
+    reveal.getClientRects=()=>[]
+    toggle.onclick()
+    assert.equal(reveal.children[0].children[1].text,expected)
+  }
+  assert.equal(output.children[0].text,'Neueste Ausgabe')
+  expand(output,'log 0')
+  link.onclick()
+  assert.equal($('sectionGroup').hidden,false)
+  $('chatTab').onclick()
+  assert.equal($('sectionHome').hidden,false)
+  $('sectionRunHistory').onclick()
+  assert.equal($('sectionHistoryList').childElementCount,4)
+  $('sectionHistoryList').children[0].children[0].onclick()
+  const rows=$('sectionGroup').children.slice(2)
+  assert.equal(rows.length,7)
+  const [oldLink,oldOutput]=rows[2].children
+  expand(oldOutput,'log 2')
+  $('sections').scrollTop=150
+  oldLink.onclick()
+  assert.equal($('sectionRunDetail').hidden,false)
+  assert.equal($('sectionRunDetail').children.at(-1).children[1].children[0].children[1].text,'log 2')
+  $('chatTab').onclick()
+  assert.equal($('sectionGroup').hidden,false)
+  assert.equal($('sections').scrollTop,150)
+  assert.equal(oldOutput.children[0]['aria-expanded'],'true')
+  $('chatTab').onclick()
+  assert.equal($('sectionHistory').hidden,false)
+  $('chatTab').onclick()
+  assert.equal(output.children[0]['aria-expanded'],'true')
+})

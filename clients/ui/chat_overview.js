@@ -13,7 +13,7 @@ function syncChatOverview(p,chat){
   const name=chat?.name||p.name
   const model=choices.get(draftKey())?.model||chat?.model||p.model||agentDisplayName(chat?.agent||p.agent)
   const home=state.page==='home'
-  const titles={home:name,usage:'Token & Kosten',history:'Skriptläufe',run:'Skriptausführung'}
+  const titles={home:name,usage:'Token & Kosten',history:'Skriptläufe',group:'Einzelläufe',run:'Skriptausführung'}
   $('sectionHeading').textContent=titles[state.page]
   const scopedChat=state.scope===state.cid?chat:p.chats?.find(c=>c.id===state.scope)
   const scopeName=state.scope===null?p.name:scopedChat?.name||state.scope
@@ -47,9 +47,10 @@ function showSectionPage(page,restore){
   $('sectionPrice').disabled=usage
   $('sectionPrice').setAttribute('aria-expanded',String(usage))
   $('sectionHistory').hidden=page!=='history'
+  $('sectionGroup').hidden=page!=='group'
   $('sectionRunDetail').hidden=page!=='run'
   const previous=state.stack.at(-1)?.page
-  $('chatTab').querySelector('span').textContent=previous==='history'?'Skriptläufe':previous?'Übersicht':'Zum Chat'
+  $('chatTab').querySelector('span').textContent=({history:'Skriptläufe',group:'Einzelläufe',home:'Übersicht'})[previous]||'Zum Chat'
   syncChatOverview(project(),selectedChat())
   const target=restore?.focus?.isConnected?restore.focus:$('chatTab')
   target.focus({preventScroll:true})
@@ -75,6 +76,7 @@ function openChatOverview(page='home'){
     $('sectionLimits').open=false
     $('sectionRuns').replaceChildren()
     $('sectionHistoryList').replaceChildren()
+    $('sectionGroup').replaceChildren()
     $('sectionRunDetail').replaceChildren()
   }
   dialog.oncancel=e=>{
@@ -87,7 +89,7 @@ function openChatOverview(page='home'){
   $('sectionHistoryList').replaceChildren()
   $('sectionRunHistory').onclick=()=>{
     if(!$('sectionHistoryList').childElementCount){
-      $('sectionHistoryList').replaceChildren(...state.runs.map(sectionRun))
+      $('sectionHistoryList').replaceChildren(...state.groups.map(sectionRunGroup))
     }
     showSectionPage('history')
   }
@@ -122,10 +124,10 @@ function openChatOverview(page='home'){
     const jobs=(data.cronJobs||[]).filter(job=>job.enabled).length
     setSectionRow('scripts',data.enabled.length,jobs===1?'1 geplanter Job':jobs+' geplante Jobs')
     const runs=chatScriptRuns(data.runs||[],state.pid,state.cid)
-    $('sectionRuns').replaceChildren(...runs.slice(0,3).map(sectionRun))
+    state.groups=groupScriptRuns(runs)
+    $('sectionRuns').replaceChildren(...state.groups.slice(0,3).map(sectionRunGroup))
     $('sectionRunHistory').disabled=!runs.length
     if(!runs.length)$('sectionRuns').textContent='Keine Skriptläufe für diesen Chat gefunden.'
-    state.runs=runs
   })
 }
 
@@ -161,6 +163,18 @@ function chatScriptRuns(runs,pid,cid){
     (run.source==='agent'||run.source==='manual'))
 }
 
+function groupScriptRuns(runs){
+  const groups=[]
+  let previous
+  for(const run of runs){
+    const key=JSON.stringify([run.script,run.target,run.source,run.args])
+    if(key!==previous)groups.push([])
+    groups.at(-1).push(run)
+    previous=key
+  }
+  return groups
+}
+
 function sectionArgs(run){
   if(!run.args?.length)return 'Keine Parameter'
   return run.args.map(arg=>/^[\w./:@%+=,-]+$/.test(arg)?arg:JSON.stringify(arg)).join(' ')
@@ -174,14 +188,16 @@ function sectionRunStatus(run){
   return meta
 }
 
-function sectionRunOutput(run,expanded=false){
+function sectionRunOutput(run,{expanded=false,latest=false}={}){
+  const label=latest?'Neueste Ausgabe':'Ausgabe'
   const panel=el('div','','run-log')
   const parts=[['Fehler',run.error],['stdout',run.stdout],['stderr',run.stderr]].filter(([,value])=>value)
   if(!parts.length){
-    panel.textContent=run.status==='running'?'Ausgabe nach Abschluss verfügbar':'Keine Ausgabe'
+    panel.textContent=latest?'Letzter Lauf ohne Ausgabe':'Keine Ausgabe'
+    if(run.status==='running')panel.textContent=label+' nach Abschluss verfügbar'
     return panel
   }
-  const toggle=el('button',run.truncated?'Ausgabe (gekürzt)':'Ausgabe','run-toggle')
+  const toggle=el('button',run.truncated?label+' (gekürzt)':label,'run-toggle')
   const wrapper=el('div','','run-reveal')
   const content=el('div','','run-content')
   wrapper.append(content)
@@ -212,18 +228,54 @@ function sectionRunOutput(run,expanded=false){
   return panel
 }
 
-function sectionRun(run){
-  const item=el('div','','section-run')
-  const button=el('button','','run-link')
+function sectionRunGroup(group){
+  const [latest]=group
+  if(group.length===1)return sectionRun(latest)
+  const title=group.length+' × '+latest.script
   const text=el('span','')
-  text.append(el('b',run.script),el('code',sectionArgs(run)),sectionRunStatus(run))
-  button.append(text)
-  stamp(button,run.startedAt)
-  button.onclick=()=>{
+  text.append(el('b',title),el('code',sectionArgs(latest)))
+  const start=group.at(-1).startedAt,end=latest.startedAt
+  if(Number.isFinite(start)&&Number.isFinite(end)){
+    const dates=new Intl.DateTimeFormat('de-DE',{dateStyle:'short',timeStyle:'medium'})
+    text.append(el('span',dates.formatRange(start*1000,end*1000),'run-meta'))
+  }
+  const counts=new Map()
+  for(const run of group){
+    const {cls}=formatRunStatusBadge(run)
+    counts.set(cls,(counts.get(cls)||0)+1)
+  }
+  const meta=el('span','','run-meta')
+  const labels={ok:'erfolgreich',err:'fehlgeschlagen',running:'laufend',paused:'unterbrochen'}
+  for(const [cls,count] of counts){
+    meta.append(el('strong',count+' '+labels[cls],'run-'+cls),' · ')
+  }
+  meta.append(formatRunSource(latest.source))
+  text.append(meta)
+  return sectionRunRow(text,sectionRunOutput(latest,{latest:true}),()=>{
+    $('sectionGroup').replaceChildren(el('h2',title),el('code',sectionArgs(latest)),
+      ...group.map(run=>sectionRun(run,true)))
+    showSectionPage('group')
+  })
+}
+
+function sectionRun(run,inGroup=false){
+  const text=el('span','')
+  if(inGroup)text.append(el('b',formatRunTimestamp(run.startedAt)))
+  else text.append(el('b',run.script),el('code',sectionArgs(run)))
+  text.append(sectionRunStatus(run))
+  return sectionRunRow(text,sectionRunOutput(run),()=>{
     renderRunDetail(run)
     showSectionPage('run')
-  }
-  item.append(button,sectionRunOutput(run))
+  },inGroup?null:run.startedAt)
+}
+
+function sectionRunRow(text,output,open,startedAt){
+  const item=el('div','','section-run')
+  const button=el('button','','run-link')
+  button.append(text)
+  stamp(button,startedAt)
+  button.onclick=open
+  item.append(button,output)
   return item
 }
 
@@ -237,7 +289,7 @@ function renderRunDetail(run){
   if(run.finishedAt)field('Ende',formatRunTimestamp(run.finishedAt))
   if(run.exitCode!=null)field('Exit-Code',run.exitCode)
   $('sectionRunDetail').replaceChildren(el('h2',run.script),sectionRunStatus(run),
-    el('h3','Parameter'),el('code',sectionArgs(run)),info,sectionRunOutput(run,true))
+    el('h3','Parameter'),el('code',sectionArgs(run)),info,sectionRunOutput(run,{expanded:true}))
 }
 
 function switchUsageScope(cid){
