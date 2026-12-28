@@ -22,6 +22,9 @@ test('desktop image store import, list, upload, binaryDataUrl and delete',async 
   )
 
   const added=await mod.manageImages(null,{images:'import',name:'dir/shot 1.png',data:PNG.toString('base64')})
+  const preview=await mod.manageImages(null,{images:'preview',id:added.id})
+  assert.equal(preview.src,'data:image/png;base64,'+PNG.toString('base64'))
+  await assert.rejects(mod.manageImages(null,{images:'preview',id:'../bad'}))
   assert.equal(added.name,'shot 1.png')
   assert.equal(added.mimeType,'image/png')
   assert.match(added.thumb,/^data:image\/png;base64,/)
@@ -70,7 +73,7 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
   const nodes={}
   function makeNode(tag,text='',cls=''){
     return {
-      tag,textContent:text,className:cls,children:[],attrs:{},dataset:{},hidden:false,open:false,value:'',
+      style:{setProperty(k,v){this[k]=v}},classList:{toggle(){}},tag,textContent:text,className:cls,children:[],attrs:{},dataset:{},hidden:false,open:false,value:'',
       listeners:{},
       append(...items){this.children.push(...items)},
       replaceChildren(...items){this.children=[...items]},
@@ -156,4 +159,46 @@ test('UI image picker (+) and shared image chat selection flow',async()=>{
   assert.equal($('shareTarget').open,false)
   assert.equal(ctx.draftKey(),'__new__')
   assert.equal(ctx.currentDraftImages()[0].id,stored[0].id)
+
+  // Draft editing uses full image coordinates and replaces only the attachment.
+  ctx.Image=class {naturalWidth=400; naturalHeight=200; async decode(){}}
+  ctx.ResizeObserver=class {observe(){}}
+  const canvas=$('editCanvas')
+  let strokes=0
+  const paint=new Proxy({stroke(){strokes++}},{get:(t,k)=>t[k]||(()=>{})})
+  Object.assign(canvas,{
+    getContext:()=>paint,style:{},clientWidth:200,setPointerCapture(){},
+    getBoundingClientRect:()=>({left:0,top:0,width:200,height:100}),
+    toDataURL:()=>'data:image/png;base64,AA=='
+  })
+  ctx.transport=async input=>{
+    if(input.images==='preview')return {src:stored[0].thumb}
+    assert.equal(input.images,'import')
+    assert.equal(input.data,'AA==')
+    return {id:'copy',name:input.name}
+  }
+  ctx.renderAttachments()
+  await $('attachments').children[0].children[0].onclick()
+  function drag(){
+    canvas.onpointerdown({button:0,pointerId:1,clientX:150,clientY:75})
+    canvas.onpointerup({pointerId:1,clientX:50,clientY:25})
+  }
+  $('editCrop').onclick()
+  drag()
+  assert.deepEqual([canvas.width,canvas.height],[200,100])
+  $('editUndo').onclick()
+  assert.equal(canvas.width,400)
+  $('editPen').onclick()
+  assert.equal($('editPalette').hidden,false)
+  assert.equal($('editHint').hidden,true)
+  $('editPalette').children[4].onclick()
+  assert.equal($('editColor').value,'#257aff')
+  assert.equal($('editPalette').hidden,true)
+  assert.equal($('editHint').hidden,false)
+  assert.equal($('editPalette').children[4].attrs['aria-pressed'],'true')
+  drag()
+  assert.ok(strokes>0)
+  await $('editSave').onclick()
+  assert.equal(ctx.currentDraftImages()[0].id,'copy')
+  assert.equal(stored[0].id,'2'.repeat(32))
 })

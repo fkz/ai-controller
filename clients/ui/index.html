@@ -374,7 +374,7 @@
 </dialog>
 <dialog id="imagePicker" aria-labelledby="imagePickerTitle">
 <h1 id="imagePickerTitle">Bilder im App-Bereich</h1>
-<p id="imagePickerHint">Wähle Bilder aus dem App-Bereich für diesen Chat aus oder füge neue Bilder hinzu.</p>
+<p id="imagePickerHint">Tippe zum Vergrößern und Bearbeiten aufs Bild. Wähle es über den Kreis oder den Dateinamen aus.</p>
 <div id="imagePickerError" role="alert"></div>
 <div id="imageGrid" class="image-grid"></div>
 <footer class="image-picker-footer">
@@ -392,6 +392,31 @@
 <button type="button" id="keepSharedInApp">Nur im App-Bereich behalten</button>
 </div>
 <div id="shareList" class="share-list"></div>
+</dialog>
+<dialog id="localEditor" aria-label="Bild bearbeiten">
+<div class="edit-head">
+<span id="editName"></span><span id="editScale" aria-label="Zoomfaktor">1×</span>
+<button id="editClose" aria-label="Schließen"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+</div>
+<div id="editStage"><canvas id="editCanvas"></canvas></div>
+<div class="edit-panel">
+<div class="edit-options">
+<div id="editHint" role="status"></div>
+<div id="editPalette" hidden role="group" aria-label="Stiftfarbe">
+<label id="editCustom"><input type="color" id="editColor" value="#ef3030" aria-label="Eigene Farbe"></label>
+</div>
+</div>
+<div class="edit-actions">
+<div class="edit-tools" role="group" aria-label="Bildwerkzeuge">
+<button id="editView" title="Verschieben" aria-label="Verschieben"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/></svg></button>
+<button id="editZoom" title="Vergrößern" aria-label="Vergrößern"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 17l5 5M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0M6 10h8M10 6v8"/></svg></button>
+<button id="editCrop" title="Zuschneiden" aria-label="Zuschneiden"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 2v16h16M2 6h16v16"/></svg></button>
+<button id="editPen" aria-controls="editPalette" aria-expanded="false" title="Stift und Farbe" aria-label="Stift und Farbe"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 21l1-5L17 3q1-1 2 0l2 2q1 1 0 2L8 20zM14 6l4 4"/></svg></button>
+<button id="editUndo" title="Rückgängig" aria-label="Rückgängig"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 5l-6 6 6 6M3 11h11q7 0 7 8"/></svg></button>
+</div>
+<button id="editSave" class="primary"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg>Kopie übernehmen</button>
+</div>
+</div>
 </dialog>
 <dialog id="imagePreview" aria-label="Bildvorschau">
 <div class="image-preview-head"><span id="imagePreviewName"></span><button type="button" id="closeImagePreview" aria-label="Schließen">×</button></div>

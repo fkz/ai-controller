@@ -96,6 +96,10 @@ function getLocalImage(id){
 async function manageImages(win,input){
   const action=input.images
   if(action==='pendingShared')return []
+  if(action==='preview'){
+    const {meta,file}=getLocalImage(input.id)
+    return {src:'data:'+meta.mimeType+';base64,'+(await fs.promises.readFile(file)).toString('base64')}
+  }
   if(action==='list'){
     const dir=imageDir()
     return readImageIndex()

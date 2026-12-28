@@ -485,6 +485,12 @@ public class MainActivity extends Activity {
                                 try { finishRequest(id, imageStore.list(), null); }
                                 catch (Exception e) { finishRequest(id, null, e.getMessage()); }
                             });
+                        } else if ("preview".equals(action)) {
+                            String imageId = msg.getString("id");
+                            pool.execute(() -> {
+                                try { finishRequest(id, imageStore.preview(imageId), null); }
+                                catch (Exception e) { finishRequest(id, null, e.getMessage()); }
+                            });
                         } else if ("pendingShared".equals(action)) {
                             pool.execute(() -> {
                                 try {

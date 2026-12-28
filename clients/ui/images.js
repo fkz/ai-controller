@@ -54,11 +54,15 @@ function renderAttachments(){
   bar.hidden=!items.length
   bar.replaceChildren(...items.map(item=>{
     const chip=el('div','','attachment-chip')
+    const preview=el('button','','local-preview')
+    preview.type='button'
+    preview.setAttribute('aria-label',(item.name||'Bild')+' vergrößern und bearbeiten')
+    preview.onclick=()=>editLocalImage(item,false)
     if(item.thumb){
       const img=el('img','','attachment-thumb')
       img.src=item.thumb
       img.alt=item.name||'Bild'
-      chip.append(img)
+      preview.append(img)
     }
     const name=el('span',item.name||'Bild','attachment-name')
     const remove=el('button','×','attachment-remove')
@@ -69,7 +73,8 @@ function renderAttachments(){
       renderAttachments()
       updateTurnActions()
     }
-    chip.append(name,remove)
+    preview.append(name)
+    chip.append(preview,remove)
     return chip
   }))
 }
@@ -150,11 +155,15 @@ function renderImageGrid(){
       const selectBtn=el('button','','image-card-select')
       selectBtn.type='button'
       selectBtn.setAttribute('aria-pressed',String(selected))
+      const preview=el('button','','grid-preview')
+      preview.type='button'
+      preview.setAttribute('aria-label',(item.name||'Bild')+' vergrößern und bearbeiten')
+      preview.onclick=()=>editLocalImage(item,true)
       if(item.thumb){
         const img=document.createElement('img')
         img.src=item.thumb
         img.alt=item.name||'Bild'
-        selectBtn.append(img)
+        preview.append(img)
       }
       const badge=el('span',selected?'✓':'','image-check')
       const info=el('span',item.name||'Bild','image-meta')
@@ -192,7 +201,7 @@ function renderImageGrid(){
           del.disabled=false
         }
       }
-      card.append(selectBtn,del)
+      card.append(selectBtn,del,preview)
       return card
     }))
   }
@@ -372,4 +381,260 @@ if(window.Android||window.desktop){
     }
   })
   checkSharedImages()
+}
+
+async function editLocalImage(item,picker){
+  const key=draftKey()
+  const dialog=$('localEditor'),canvas=$('editCanvas'),stage=$('editStage')
+  const ctx=canvas.getContext('2d'),source=new Image()
+  const save=$('editSave'),undo=$('editUndo'),hint=$('editHint')
+  const palette=$('editPalette'),color=$('editColor'),custom=$('editCustom')
+  const history=[]
+  let mode='View',zoom=1,drag,frame,pan,busy=false,closed=false
+  function updateZoom(){
+    const button=$('editZoom')
+    button.title=zoom===1?'Vergrößern':'Einpassen'
+    button.setAttribute('aria-label',button.title)
+    button.classList.toggle('zoomed',zoom>1)
+    $('editScale').textContent=Number(zoom.toFixed(2)).toLocaleString('de-DE')+'×'
+    canvas.style.cursor=mode==='View'?(zoom>1?'grab':'default'):'crosshair'
+  }
+  function fit(){
+    const scale=zoom*Math.min(stage.clientWidth/canvas.width,stage.clientHeight/canvas.height)
+    canvas.style.width=canvas.width*scale+'px'
+    canvas.style.height=canvas.height*scale+'px'
+  }
+  const observer=new ResizeObserver(fit)
+  dialog.onclose=()=>{
+    closed=true
+    observer.disconnect()
+    stage.ontouchstart=stage.ontouchmove=stage.ontouchend=stage.ontouchcancel=null
+    color.onchange=null
+    palette.replaceChildren(custom)
+    for(const name of ["View","Crop","Pen","Undo","Save","Zoom","Close"])$("edit"+name).onclick=null
+    dialog.onclose=dialog.oncancel=null
+    canvas.width=canvas.height=1
+    canvas.onpointerdown=canvas.onpointermove=canvas.onpointerup=canvas.onpointercancel=canvas.onlostpointercapture=null
+    source.removeAttribute('src')
+  }
+  dialog.oncancel=e=>{if(busy)e.preventDefault()}
+  $('editClose').onclick=()=>{if(!busy)dialog.close()}
+  $('editName').textContent=item.name||'Bild'
+  hint.textContent='Bild wird geladen …'
+  canvas.hidden=true
+  save.disabled=undo.disabled=true
+  function showPalette(open){
+    palette.hidden=!open
+    hint.hidden=open
+    $('editPen').setAttribute('aria-expanded',String(open))
+  }
+  const swatches=Object.entries({Rot:'#ef3030',Orange:'#ff941f',Gelb:'#ffdc36',Grün:'#15b675',Blau:'#257aff',Schwarz:'#121820',Weiß:'#ffffff'})
+  const colors=swatches.map(([label,value])=>{
+    const button=el('button','')
+    button.setAttribute('aria-label',label)
+    button.style.setProperty('--swatch',value)
+    button.onclick=()=>selectColor(value)
+    return button
+  })
+  palette.replaceChildren(...colors,custom)
+  function selectColor(value){
+    color.value=value
+    $('editPen').style.setProperty('--ink',value)
+    colors.forEach((button,i)=>button.setAttribute('aria-pressed',String(swatches[i][1]===value)))
+    showPalette(false)
+  }
+  selectColor(color.value)
+  color.onchange=()=>selectColor(color.value)
+  updateZoom()
+  dialog.showModal()
+
+  function line(a,b,color,width){
+    ctx.strokeStyle=color
+    ctx.lineWidth=width
+    ctx.lineCap='round'
+    ctx.beginPath()
+    ctx.moveTo(a.x,a.y)
+    ctx.lineTo(b.x,b.y)
+    ctx.stroke()
+  }
+  function redraw(){
+    frame=history.filter(op=>op.crop).at(-1)?.crop||{x:0,y:0,w:source.naturalWidth,h:source.naturalHeight}
+    canvas.width=frame.w
+    canvas.height=frame.h
+    ctx.translate(-frame.x,-frame.y)
+    paint()
+    fit()
+    save.disabled=undo.disabled=busy||!history.length
+  }
+  function paint(){
+    ctx.clearRect(frame.x,frame.y,frame.w,frame.h)
+    ctx.drawImage(source,0,0)
+    for(const op of history){
+      op.points?.forEach((p,i)=>line(op.points[i-1]||p,p,op.color,op.width))
+    }
+  }
+  function tool(next){
+    if(drag||busy)return
+    mode=next
+    for(const name of ['View','Crop','Pen'])$('edit'+name).setAttribute('aria-pressed',String(mode===name))
+    showPalette(next==='Pen'&&palette.hidden)
+    updateZoom()
+    hint.textContent={View:'Zum Zoomen zwei Finger oder die Lupe nutzen',Crop:'Ausschnitt aufziehen und loslassen',Pen:'Zeichnen · Für die Farbe auf den Stift tippen'}[mode]
+  }
+  try{
+    const {src}=await transport({images:'preview',id:item.id})
+    if(closed)return
+    source.src=src
+    await source.decode()
+    if(closed)return
+    canvas.hidden=false
+    redraw()
+    observer.observe(stage)
+    tool('View')
+  }catch(err){
+    if(!closed)hint.textContent='Bild konnte nicht geladen werden. '+err.message
+    return
+  }
+  for(const name of ['View','Crop','Pen'])$('edit'+name).onclick=()=>tool(name)
+  // Keep the image point under the fingers fixed while scaling.
+  function anchor(x,y){
+    const r=canvas.getBoundingClientRect()
+    return {u:(x-r.left)/r.width,v:(y-r.top)/r.height}
+  }
+  function transform(origin,x,y,scale){
+    zoom=Math.max(1,Math.min(8,scale))
+    fit()
+    const r=canvas.getBoundingClientRect()
+    stage.scrollLeft+=r.left+r.width*origin.u-x
+    stage.scrollTop+=r.top+r.height*origin.v-y
+    updateZoom()
+  }
+  let gesture
+  function measure(touches){
+    const [a,b=a]=touches
+    return {x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2,
+      distance:Math.max(1,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY))}
+  }
+  stage.ontouchstart=e=>{
+    if(busy||e.touches.length>2)return
+    if(e.touches.length===1&&mode!=='View')return
+    if(drag){drag=null;redraw()}
+    const {x,y,distance}=measure(e.touches)
+    gesture={origin:anchor(x,y),distance,zoom,count:e.touches.length}
+  }
+  stage.ontouchmove=e=>{
+    if(!gesture||gesture.count!==e.touches.length)return
+    const {x,y,distance}=measure(e.touches)
+    transform(gesture.origin,x,y,gesture.zoom*distance/gesture.distance)
+  }
+  stage.ontouchend=stage.ontouchcancel=()=>{gesture=null}
+  $('editZoom').onclick=()=>{
+    if(drag||busy)return
+    const r=stage.getBoundingClientRect()
+    const x=r.left+r.width/2,y=r.top+r.height/2
+    transform(anchor(x,y),x,y,zoom===1?2:1)
+    tool('View')
+  }
+  undo.onclick=()=>{
+    if(drag||busy)return
+    history.pop()
+    redraw()
+  }
+  function point(e){
+    const r=canvas.getBoundingClientRect()
+    return {x:frame.x+Math.round(frame.w*Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))),
+            y:frame.y+Math.round(frame.h*Math.max(0,Math.min(1,(e.clientY-r.top)/r.height)))}
+  }
+  canvas.onpointerdown=e=>{
+    if(drag||busy||e.button!==0||e.isPrimary===false)return
+    if(mode==='View'){
+      if(e.pointerType==='mouse'&&zoom>1){
+        canvas.setPointerCapture(e.pointerId)
+        pan={id:e.pointerId,x:e.clientX+stage.scrollLeft,y:e.clientY+stage.scrollTop}
+        canvas.style.cursor='grabbing'
+      }
+      return
+    }
+    showPalette(false)
+    canvas.setPointerCapture(e.pointerId)
+    drag={id:e.pointerId,points:[point(e)],color:$('editColor').value,width:Math.max(1,4*canvas.width/canvas.clientWidth)}
+    save.disabled=undo.disabled=true
+  }
+  canvas.onlostpointercapture=()=>{
+    if(pan){pan=null;updateZoom()}
+  }
+  canvas.onpointermove=e=>{
+    if(pan?.id===e.pointerId){
+      stage.scrollLeft=pan.x-e.clientX
+      stage.scrollTop=pan.y-e.clientY
+      return
+    }
+    if(drag?.id!==e.pointerId)return
+    const a=drag.points.at(-1),b=point(e)
+    if(mode==='Pen'){
+      line(a,b,drag.color,drag.width)
+      drag.points.push(b)
+    }else{
+      const crop=drag.crop={x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),w:Math.abs(a.x-b.x),h:Math.abs(a.y-b.y)}
+      paint()
+      ctx.fillStyle='#0008'
+      ctx.beginPath()
+      ctx.rect(frame.x,frame.y,frame.w,frame.h)
+      ctx.rect(crop.x,crop.y,crop.w,crop.h)
+      ctx.fill('evenodd')
+      const {x,y,w,h}=crop
+      const unit=canvas.width/canvas.clientWidth
+      ctx.strokeStyle='#fff'
+      ctx.lineWidth=1.5*unit
+      ctx.strokeRect(x,y,w,h)
+      if(Math.min(w,h)>50*unit){
+        for(const t of [1/3,2/3]){
+          line({x:x+w*t,y},{x:x+w*t,y:y+h},'#ffffff99',unit)
+          line({x,y:y+h*t},{x:x+w,y:y+h*t},'#ffffff99',unit)
+        }
+      }
+    }
+  }
+  canvas.onpointerup=e=>{
+    if(drag?.id!==e.pointerId)return
+    canvas.onpointermove(e)
+    if(mode==='Pen')history.push(drag)
+    else if(drag.crop.w&&drag.crop.h)history.push({crop:drag.crop})
+    drag=null
+    redraw()
+    if(mode==='Crop')tool('View')
+  }
+  canvas.onpointercancel=e=>{
+    if(drag?.id===e.pointerId){drag=null;redraw()}
+  }
+  save.onclick=async()=>{
+    if(busy||drag||!history.length)return
+    showPalette(false)
+    if(picker&&!pickerSelected.has(item.id)&&pickerSelected.size>=MAX_CHAT_IMAGES){
+      hint.textContent='Auswahl voll. Bitte zuerst ein Bild abwählen.'
+      return
+    }
+    busy=save.disabled=undo.disabled=true
+    hint.textContent='Kopie wird gespeichert …'
+    try{
+      const data=canvas.toDataURL('image/png').split(',')[1]
+      if(!data)throw Error('Bild zu groß')
+      const name=(item.name||'Bild').replace(/\.[^.]*$/,'')+'-bearbeitet.png'
+      const copy=await transport({images:'import',name,data})
+      if(picker){
+        appImages.unshift(copy)
+        pickerSelected=new Set([...pickerSelected].map(id=>id===item.id?copy.id:id))
+        pickerSelected.add(copy.id)
+        renderImageGrid()
+      }else{
+        setDraftImages(key,(draftImages.get(key)||[]).map(i=>i.id===item.id?copy:i))
+        renderAttachments()
+        updateTurnActions()
+      }
+      dialog.close()
+    }catch(err){
+      hint.textContent=err.message
+      busy=save.disabled=undo.disabled=false
+    }
+  }
 }

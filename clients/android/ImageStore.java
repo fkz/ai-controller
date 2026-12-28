@@ -270,6 +270,13 @@ class ImageStore {
         return out;
     }
 
+    synchronized JSONObject preview(String id) throws IOException, JSONException {
+        JSONObject meta = getMeta(id);
+        if (meta == null) throw new IOException("Bild nicht gefunden");
+        String data = Base64.encodeToString(readFile(getFile(id)), Base64.NO_WRAP);
+        return new JSONObject().put("src", "data:" + meta.getString("mimeType") + ";base64," + data);
+    }
+
     synchronized JSONObject get(String id) throws IOException, JSONException {
         JSONObject meta = getMeta(id);
         return meta == null ? null : withThumb(meta);
