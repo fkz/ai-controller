@@ -537,7 +537,7 @@ function el(tag,text,cls='') {
   return n
 }
 const project=()=>projects.find(p=>p.id===current)
-$('menu').onclick=()=>select()
+$('backToList').onclick=()=>select()
 const selectedChats=new Map()
 const chatId=()=>selectedChats.get(current)||'main'
 const draftKey=()=>composingNewChat?'__new__':current+'/'+chatId()
@@ -2945,7 +2945,12 @@ window.chatOverviewBack=()=>{
   }
   if(document.querySelector('dialog[open]:not(#sections)'))return false
   if($('sections').open)backInOverview()
+  else if($('moreChat').getAttribute('aria-expanded')==='true'){
+    $('moreChat').setAttribute('aria-expanded','false')
+    $('moreChat').focus()
+  }
   else if(project()&&tabName()!=='history')openChatOverview()
+  else if(project()||composingNewChat)$('backToList').click()
   else return false
   return true
 }
@@ -6697,19 +6702,13 @@ function setupMobileChat(){
   document.addEventListener('focusin',e=>{
     if(e.target!==more&&!panel.contains(e.target))close()
   })
-  document.addEventListener('keydown',e=>{
-    if(e.key==='Escape'&&more.getAttribute('aria-expanded')==='true'){
-      close()
-      more.focus()
-    }
-  })
   const reveal=()=>document.body.classList.remove('reading-chat')
   const reset=()=>{close();reveal()}
   mobile.addEventListener('change',reset)
   $('prompt').addEventListener('focus',reveal)
   // Moving the field on pointerdown can redirect the tap before it receives focus.
   $('prompt').addEventListener('click',reveal)
-  $('menu').addEventListener('click',reset)
+  $('backToList').addEventListener('click',reset)
   new MutationObserver(reset).observe(feed,{attributes:true,attributeFilter:['data-reading-view']})
   let distance=0, lastY=0
   function move(delta){

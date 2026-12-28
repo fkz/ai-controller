@@ -9,7 +9,7 @@ small,#hint,time{font-size:12px;color:var(--mute)}small{letter-spacing:1.6px;fon
 nav{flex:1;overflow:auto}nav button{display:flex;align-items:center;gap:10px;text-align:left;width:100%;margin-bottom:4px;background:none;border:none}
 nav span,h2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}nav button.active{background:#e4f4ee;color:var(--accent)}
 i{display:inline-block;width:8px;height:8px;flex-shrink:0;border-radius:100%;background:#8c959f}i.running{background:var(--accent)}i.starting,i.deleting{background:#c67f17}
-main{flex:1}header,footer{display:flex;align-items:center;gap:12px}header{min-height:74px;padding:12px 26px;border-bottom:1px solid var(--stroke)}h2{font-size:19px;flex:1;margin:0}#status{color:var(--mute);font-size:13px}#toggle{font-size:13px}#menu{display:none}
+main{flex:1}header,footer{display:flex;align-items:center;gap:12px}header{min-height:74px;padding:12px 26px;border-bottom:1px solid var(--stroke)}h2{font-size:19px;flex:1;margin:0}#status{color:var(--mute);font-size:13px}#toggle{font-size:13px}
 header h2{min-width:0}
 header #title{display:block;width:100%;text-align:left;font:inherit;color:inherit;background:none;border:0;padding:4px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 header #title:disabled{opacity:1;cursor:default}
@@ -36,7 +36,7 @@ dialog{background:var(--bg);border:1px solid #cbd3dc;border-radius:20px;width:mi
 h1{font-size:24px;line-height:1.25;letter-spacing:-.7px;margin:20px 0 10px}p{color:var(--mute);font-size:14px;margin:8px 0 18px}label{display:block;font-size:13px;font-weight:600;margin:16px 0}input,select{display:block;width:100%;padding:12px;background:var(--bg);border:1px solid #bcc5d0;border-radius:9px;font-size:15px;font-weight:400;margin-top:6px}
 footer{justify-content:flex-end;margin-top:20px}#warning,#login{padding:14px 5%;background:#fff4db;color:#7a4b00}#problem{color:#b91c1c}#login{background:#e4f4ee;color:var(--accent)}#code{letter-spacing:2px;font-size:19px;margin-right:10px}
 [hidden]{display:none!important}
-@media(max-width:740px){aside{position:fixed;inset:0 auto 0 0;width:min(85%,310px);display:none;z-index:5;box-shadow:0 0 0 100vw #0005}body.drawer aside{display:flex}#menu{display:block}header{padding:10px;gap:7px;min-height:60px}header button{padding:9px}h2{font-size:16px}#feed{padding:18px 14px}#composer{padding:8px 10px}#hint{font-size:11px}dialog{padding:22px}#login p{margin-bottom:8px}#toggle{max-width:104px;line-height:1.25}#status{font-size:11px}}
+@media(max-width:740px){aside{position:fixed;inset:0 auto 0 0;width:min(85%,310px);display:none;z-index:5;box-shadow:0 0 0 100vw #0005}body.drawer aside{display:flex}header{padding:10px;gap:7px;min-height:60px}header button{padding:9px}h2{font-size:16px}#feed{padding:18px 14px}#composer{padding:8px 10px}#hint{font-size:11px}dialog{padding:22px}#login p{margin-bottom:8px}#toggle{max-width:104px;line-height:1.25}#status{font-size:11px}}
 .metric{padding:10px 0;border-bottom:1px solid var(--stroke);font-variant-numeric:tabular-nums}
 .metric b{text-align:right}
 .metric-right{display:flex;flex-direction:column;align-items:flex-end;gap:2px;text-align:right;flex-shrink:0}
@@ -173,7 +173,7 @@ nav .children .waiting{color:#9a5b00}
 #settingsBar button,#settingsTabs button{
   display:flex;align-items:center;gap:12px;min-height:44px;background:transparent;border:0
 }
-#settingsBar svg,#settingsTabs svg{
+#backToList svg,#settingsBar svg,#settingsTabs svg{
   width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;
   stroke-linecap:round;stroke-linejoin:round;flex:none
 }
@@ -233,7 +233,7 @@ nav .children .waiting{color:#9a5b00}
 .error-entry code{font:12px/1.45 monospace;color:var(--mute);background:#eef1f4;padding:4px 7px;border-radius:6px;display:block;overflow-wrap:anywhere}
 .error-entry time{grid-column:1/-1}
 
-#menu{display:block}
+#backToList{display:grid;place-items:center;flex:none;padding:10px}
 .overview main{display:none}
 .overview aside{position:static;display:flex;width:100%;padding-inline:max(16px,(100% - 880px)/2);background:var(--bg);border:none;box-shadow:none;overflow:auto}
 .overview nav{min-height:120px}
@@ -373,7 +373,7 @@ header #status{order:1;min-width:0;white-space:nowrap;overflow:hidden;text-overf
 header #toggle{order:2}
 @media(max-width:740px){
   header{position:relative;gap:6px;padding:5px 7px;min-height:54px;flex-shrink:0}
-  header #menu,#moreChat{padding:0;width:36px;height:36px}
+  header #backToList,#moreChat{padding:0;width:36px;height:36px}
   .header-name{display:block;flex:1;min-width:0}
   header h2{font-size:15px}
   header #status{display:block;line-height:16px}
