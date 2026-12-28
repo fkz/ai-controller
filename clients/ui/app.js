@@ -1632,6 +1632,10 @@ function render(){
   }
 }
 let editingQueued=null
+function enterSubmits(){
+  return !window.Android && (Boolean(window.desktop) || innerWidth>740)
+}
+
 const busyQueued=new Set()
 function queueIcon(kind){
   if(typeof document==='undefined'||!document.createElementNS)return null
@@ -1752,7 +1756,7 @@ function renderWaiting(progress){
           renderWaiting(selectedChat()?.progress)
           return
         }
-        if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&typeof innerWidth!=='undefined'&&innerWidth>740){
+        if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&enterSubmits()){
           e.preventDefault()
           e.stopPropagation?.()
           save()
@@ -6554,13 +6558,13 @@ $('composer').onsubmit=async e=>{
   }
 }
 $('prompt').onkeydown=e=>{
-  if(e.key!=='Enter'||e.shiftKey||e.isComposing)return
+  if(e.key!=='Enter'||e.shiftKey||e.isComposing||window.Android)return
   if($('speechBar').hidden&&!$('acceptSuggestion').hidden&&!$('prompt').value){
     e.preventDefault()
     acceptSuggestion()
     return
   }
-  if(innerWidth>740){e.preventDefault();$('composer').requestSubmit()}
+  if(enterSubmits()){e.preventDefault();$('composer').requestSubmit()}
 }
 if(window.desktop)$('address').value='http://127.0.0.1:8765'
 async function restore(){

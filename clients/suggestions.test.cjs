@@ -7,7 +7,7 @@ const html=fs.readFileSync(__dirname+'/ui/index.html','utf8')
 const css=fs.readFileSync(__dirname+'/ui/style.css','utf8')
 const source=fs.readFileSync(__dirname+'/ui/app.js','utf8')
 
-function setup({suggestion='',busy=false,running=false,status='running',images=[],innerWidth=1024,recording=false}={}){
+function setup({suggestion='',busy=false,running=false,status='running',images=[],innerWidth=1024,recording=false,window={}}={}){
   const nodes={}
   const makeNode=id=>{
     const classes=new Set()
@@ -34,7 +34,7 @@ function setup({suggestion='',busy=false,running=false,status='running',images=[
   }
   const drafts=new Map()
   const context=vm.createContext({
-    $,drafts,actions:new Map(),innerWidth,
+    $,drafts,actions:new Map(),innerWidth,window,
     get current(){return state.current},
     draftKey:()=>state.current+'/'+state.chat.id,
     project:()=>state.proj,
@@ -45,7 +45,8 @@ function setup({suggestion='',busy=false,running=false,status='running',images=[
     source.indexOf("const DEFAULT_PLACEHOLDER='Aufgabe eingeben …'"),
     source.indexOf('function renderChatActions')
   )
-  const keydown=source.slice(
+  const helper=source.indexOf('function enterSubmits()')
+  const keydown=source.slice(helper,source.indexOf('\n}',helper)+2)+ '\n'+source.slice(
     source.indexOf("$('prompt').onkeydown="),
     source.indexOf("if(window.desktop)$('address')")
   )
@@ -138,7 +139,7 @@ test('pressing Enter on empty input adopts suggestion first, then submits on des
   }
 
   // Desktop: first Enter adopts suggestion without submitting, second Enter submits.
-  const desktop=setup({suggestion:text,innerWidth:1024})
+  const desktop=setup({suggestion:text,innerWidth:500,window:{desktop:{}}})
   assert.equal(press(desktop.$('prompt')),true)
   assert.equal(desktop.$('prompt').value,text)
   assert.equal(desktop.drafts.get('p1/main'),text)
@@ -148,6 +149,15 @@ test('pressing Enter on empty input adopts suggestion first, then submits on des
 
   assert.equal(press(desktop.$('prompt')),true)
   assert.equal(desktop.getSubmits(),1)
+
+  assert.equal(press(desktop.$('prompt'),{shiftKey:true}),false)
+  assert.equal(desktop.getSubmits(),1)
+
+  const android=setup({suggestion:text,innerWidth:1200,window:{Android:{}}})
+  assert.equal(press(android.$('prompt')),false)
+  android.$('prompt').value='Hallo'
+  assert.equal(press(android.$('prompt')),false)
+  assert.equal(android.getSubmits(),0)
 
   // Mobile/narrow width: Enter on empty input also adopts suggestion; second Enter leaves newline alone.
   const mobile=setup({suggestion:text,innerWidth:390})

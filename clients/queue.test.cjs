@@ -58,7 +58,7 @@ function setup({queuedItems,queued,controllable=true,interrupt=null,innerWidth=1
   }
   const ctx=vm.createContext({
     document,
-    innerWidth,
+    innerWidth,window:{desktop:{}},
     current:'p1',
     projects:[proj],
     $:id=>id==='waiting'?waiting:null,
@@ -138,7 +138,7 @@ test('inline edit preserves draft across polls, supports escape cancel, enter sa
     {id:'q1',text:'Alt',label:'Alt [1 Bild]',images:[{id:'img1',name:'pic.png'}]}
   ]
   const {ctx,waiting,chat,requests}=setup({
-    queuedItems:items,
+    queuedItems:items,innerWidth:500,
     requestImpl:async(path,body)=>({
       ok:true,
       queued:[body.prompt?body.prompt+' [1 Bild]':'[1 Bild]'],
