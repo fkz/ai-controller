@@ -332,6 +332,8 @@ def _record_quota_history_locked(payload, sampled_at):
                     minutes = 10080
                 elif win.get("windowMins") == 300 or label.endswith("5-Stunden-Fenster"):
                     minutes = 300
+                elif label.endswith("Monatsfenster") or win.get("bucketId") in ("month", "monthly") or win.get("windowMins") == 43200:
+                    minutes = 43200  # Category only. Use resetsAt for calendar months.
                 else:
                     continue
                 reset = win.get("resetsAt")
@@ -349,15 +351,19 @@ def _record_quota_history_locked(payload, sampled_at):
 def quota_history(minutes, days):
     end = int(time.time())
     start = end - days * 86400
+    windows = (300, 10080, 43200) if minutes is None else (minutes,)
     with db_lock:
         rows = db.execute(
-            "SELECT sampled_at, provider, name, percent, resets_at FROM quota_history "
-            "WHERE minutes=? AND sampled_at BETWEEN ? AND ? ORDER BY sampled_at, provider, name",
-            (minutes, start, end),
+            "SELECT minutes, sampled_at, provider, name, percent, resets_at FROM quota_history "
+            "WHERE minutes IN (" + ",".join("?" for _ in windows) + ") "
+            "AND sampled_at BETWEEN ? AND ? ORDER BY minutes, sampled_at, provider, name",
+            (*windows, start, end),
         ).fetchall()
     series = {}
-    for stamp, provider, name, percent, reset in rows:
-        entry = series.setdefault((provider, name), dict(provider=provider, name=name, points=[]))
+    for window, stamp, provider, name, percent, reset in rows:
+        entry = series.setdefault((window, provider, name), dict(provider=provider, name=name, points=[]))
+        if minutes is None:
+            entry["window"] = window
         entry["points"].append((stamp, percent, reset))
     return dict(start=start, end=end, series=list(series.values()))
 
@@ -8314,9 +8320,9 @@ class Handler(BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(url.query, keep_blank_values=True)
                 window = qs.get("window", ["10080"])[0]
                 days = qs.get("days", ["7"])[0]
-                if window not in ("300", "10080") or days not in ("1", "7", "30", "90", "180"):
+                if window not in ("300", "10080", "43200", "all") or days not in ("1", "7", "30", "90", "180"):
                     return self.reply(400, {"error": "Ungültiger Zeitraum"})
-                return self.reply(200, quota_history(int(window), int(days)))
+                return self.reply(200, quota_history(None if window == "all" else int(window), int(days)))
             if not post and parts == ["projects", "limits"]:
                 refresh = urllib.parse.parse_qs(url.query).get("refresh", [""])[0] in ("1", "true")
                 return self.reply(200, read_limits(refresh=refresh))

@@ -3148,11 +3148,15 @@ class LimitsTests(unittest.TestCase):
                 {"label": "Wochenfenster", "usedPercentExact": 23.75, "resetsAt": now+86400},
                 {"label": "5-Stunden-Fenster", "usedPercent": 33, "resetsAt": now+3600},
                 {"windowMins": 300, "usedPercent": 98, "disabled": True},
+                {"label": "Monatsfenster", "usedPercent": 42},
             ]
         }]}}
         for t in (now-181*86400, now-2*86400, now-900, now-30):
             api._persist_limits(dict(payload, fetchedAt=t), sampled_at=t)
         api._persist_limits({"antigravity": {"state": "error"}, "fetchedAt": now})
+        combined = self.call(path + "?window=all&days=1")["series"]
+        self.assertEqual([s["window"] for s in combined], [300, 10080, 43200])
+        self.assertEqual(combined[-1]["points"][-1], [now-30, 42, None])
         weekly = self.call(path)["series"][0]
         self.assertEqual(weekly["provider"], "google")
         self.assertEqual(weekly["name"], "Gemini")

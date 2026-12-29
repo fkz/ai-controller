@@ -6,7 +6,10 @@
   const date=t=>new Date(t*1000)
   const day=new Intl.DateTimeFormat('de-DE',{day:'numeric',month:'short',year:'numeric'})
   const time=new Intl.DateTimeFormat('de-DE',{hour:'2-digit',minute:'2-digit'})
-  let days=7, minutes=10080, generation=0, data, times=[], index=0, pointer=null
+  let days=7, generation=0, data, times=[], index=0, pointer=null
+  const windows={300:'5 Std.',10080:'1 Woche',43200:'1 Monat'}
+  const excluded=new Set()
+  let visibleSeries=[]
   const left=45, top=18
   let width, height
   const x=t=>left+width*(t-data.start)/(data.end-data.start)
@@ -55,7 +58,7 @@
       ctx.textAlign=i===ticks-1?'right':'center'
       ctx.fillText(fmt.format(date(t))+(days===7?'.':''),x(t),y(0)+22)
     }
-    for(const {points,color} of data.series){
+    for(const {points,color} of visibleSeries){
       // Batch connected segments so a long range does not require a stroke per reading.
       const trace=new Path2D(), resets=new Path2D(), drops=new Path2D()
       let prev, lastReset=-Infinity, connected=false
@@ -108,7 +111,7 @@
     plot.setAttribute('aria-valuetext',$('qhTime').textContent)
     $('qhPrev').disabled=i===0
     $('qhNext').disabled=i===times.length-1
-    for(const series of data.series){
+    for(const series of visibleSeries){
       const p=series.values.get(t)
       if(p!=null){
         dot(ctx,t,p,'white',6)
@@ -124,9 +127,23 @@
     const fill=el('span','','quota-fill'), value=el('b')
     key.style.background=fill.style.background=color
     bar.append(fill)
-    item.append(key,el('span',series.name||names[series.provider]),bar,value)
-    Object.assign(series,{color,fill,value,values:new Map(series.points.map(([t,p])=>[t,p]))})
-    return item
+    item.append(key,el('span',(series.name||names[series.provider])+' · '+windows[series.window]),bar,value)
+    series.group=series.provider==='google'&&/claude|gpt|partner|anthropic|openai/i.test(series.name)?'partner':series.provider
+    Object.assign(series,{item,color,fill,value,values:new Map(series.points.map(([t,p])=>[t,p]))})
+  }
+  function filter(){
+    if(!data)return
+    const t=times[index]
+    visibleSeries=data.series.filter(s=>!excluded.has(s.group)&&!excluded.has(String(s.window)))
+    $('qhValues').replaceChildren(...visibleSeries.map(s=>s.item))
+    times=[...new Set(visibleSeries.flatMap(s=>Array.from(s.values.keys())))].sort((a,b)=>a-b)
+    $('qhEmpty').hidden=times.length>0
+    $('qhDetails').hidden=plot.hidden=!times.length
+    if(!times.length)return
+    plot.setAttribute('aria-valuemax',times.length)
+    index=times.findIndex(v=>v>=t)
+    if(index<0)index=times.length-1
+    draw()
   }
   function seek(e){
     if(!times.length)return
@@ -158,6 +175,7 @@
 
   function clear(){
     generation++
+    visibleSeries=[]
     data=null
     times=[]
     $('qhResult').hidden=true
@@ -169,7 +187,7 @@
     const status=$('qhStatus')
     status.textContent='Verlauf wird geladen …'
     try{
-      const result=await request('/limits/history?window='+minutes+'&days='+days)
+      const result=await request('/limits/history?window=all&days='+days)
       if(id!==generation||origin!==config)return
       if(!Array.isArray(result.series))throw new Error()
       if(!result.series.length){
@@ -178,14 +196,11 @@
       }
       data=result
       data.series.sort((a,b)=>Object.keys(names).indexOf(a.provider)-Object.keys(names).indexOf(b.provider))
-      $('qhValues').replaceChildren(...data.series.map(row))
-      times=[...new Set(data.series.flatMap(s=>Array.from(s.values.keys())))].sort((a,b)=>a-b)
-      plot.setAttribute('aria-valuemax',times.length)
-      index=times.length-1
+      data.series.forEach(row)
       $('qhDates').textContent=day.formatRange(date(data.start),date(data.end))
       status.textContent=''
       $('qhResult').hidden=false
-      draw()
+      filter()
     }catch{
       if(id!==generation||origin!==config)return
       clear()
@@ -210,16 +225,23 @@
   $('quotaOverview').onclick=()=>toggle(false)
   $('quotaHistory').onclick=()=>toggle(true)
   dialog.addEventListener('close',()=>toggle(false))
-  for(const key of ['days','window']){
-    const choices=panel.querySelectorAll('[data-'+key+']')
-    for(const button of choices){
-      button.setAttribute('aria-pressed',Number(button.dataset[key])===(key==='days'?days:minutes))
-      button.onclick=()=>{
-        for(const other of choices)other.setAttribute('aria-pressed',other===button)
-        if(key==='days')days=Number(button.dataset.days)
-        else minutes=Number(button.dataset.window)
-        load()
-      }
+  for(const button of panel.querySelectorAll('[data-window],[data-group]')){
+    const key=button.dataset.window||button.dataset.group
+    button.setAttribute('aria-pressed',true)
+    button.onclick=()=>{
+      if(excluded.has(key))excluded.delete(key)
+      else excluded.add(key)
+      button.setAttribute('aria-pressed',!excluded.has(key))
+      filter()
+    }
+  }
+  const choices=panel.querySelectorAll('[data-days]')
+  for(const button of choices){
+    button.setAttribute('aria-pressed',Number(button.dataset.days)===days)
+    button.onclick=()=>{
+      for(const other of choices)other.setAttribute('aria-pressed',other===button)
+      days=Number(button.dataset.days)
+      load()
     }
   }
 })()
