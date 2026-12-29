@@ -838,13 +838,16 @@ class Lifecycle(unittest.TestCase):
         p = api.projects()[pid]
         p["auth"] = "chatgpt"
         api.save(p, p["status"])
-        api.event(p, {"error": "Usage limit"})
+        api.event(p, {"role": "user", "text": "Hi"})
+        api.touch(pid, "main")
         path = "/" + pid + "/quota-resume"
         body = dict(lastSeq=api._chat_max_seq(pid, "main"), enabled=True)
         self.call(path, body)
         ticket = api.projects()[pid]["quotaResume"]
         self.assertTrue(self.call()[0]["chats"][0]["quotaResume"])
         self.call(path, dict(body, enabled=False))
+        # A full usage window alone does not acknowledge the previous reply.
+        self.assertIsNone(self.call()[0]["chats"][0]["readThrough"])
         with patch.object(api, "chat") as run:
             api.resume_after_reset(pid, "main", ticket)
             run.assert_not_called()
@@ -906,7 +909,10 @@ class Lifecycle(unittest.TestCase):
                     patch.object(worker, "connect", return_value=proc):
                 self.call("/"+pid+"/chat", {"prompt": "private"}, status)
             expected = response.get("result", {}).get("stopReason") in ("error", "rateLimitExceeded")
-            self.assertEqual(api.public(api.projects()[pid])["chats"][0]["canQuotaResume"], expected)
+            info = api.public(api.projects()[pid])["chats"][0]
+            self.assertEqual(info["canQuotaResume"], expected)
+            if status == 502:
+                self.assertEqual(info["lastReplyPreview"], "Anfrage fehlgeschlagen.")
         entries = quota_logs(log)
         self.assertEqual([row["event"] for row in entries], ["diagnosis", "reply_hint", "diagnosis", "diagnosis"])
         self.assertFalse(entries[0]["matched"])
@@ -942,14 +948,22 @@ class Lifecycle(unittest.TestCase):
             '"message": "5 hour usage limit, private"}}}'))
         self.enterContext(patch.object(api, "last_known_limits", self.quota_sample(87, 94)))
         with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
-                patch.object(worker, "connect", return_value=proc):
+                patch.object(worker, "connect", return_value=proc), \
+                patch.object(api, "notify_push") as notify_push:
             error = self.call("/"+pid+"/chat", {"prompt": "Hi"}, 502)["error"]
         self.assertIn("Nutzungslimit", error)
         self.assertNotIn("private", error)
+        notify_push.assert_called_once_with("completed")
         chat = self.call()[0]["chats"][0]
         self.assertTrue(chat["canQuotaResume"])
+        self.assertTrue(chat["quotaFailure"])
+        self.assertGreater(chat["completedAt"], 0)
+        self.assertIsNone(chat["readThrough"])
+        self.assertIn("Nutzungslimit erreicht", chat["lastReplyPreview"])
         self.assertEqual(chat["quotaResetAt"], 4000000500)
         self.call("/"+pid+"/quota-resume", dict(lastSeq=chat["lastSeq"], enabled=True))
+        queued_chat = self.call()[0]["chats"][0]
+        self.assertEqual(queued_chat["readThrough"], chat["completedAt"])
         with patch.object(api.threading, "Thread") as launch:
             api.check_quota_resumes(self.quota_sample(81, 94))
             launch.assert_not_called()
@@ -967,6 +981,57 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(waiting["ready"])
         self.assertTrue(ready["ready"])
         self.assertEqual(ready["windows"][1]["used"], 94)
+
+    def test_quota_prompt_error_marks_previously_read_chat_unread_but_pre_prompt_error_does_not(self):
+        pid = self.call("", {"name": "demo", "auth": "chatgpt"}, 201)["id"]
+        path = "/" + pid
+        # Establish a previously read turn.
+        api.event(api.projects()[pid], {"role": "user", "text": "First task"})
+        api.touch(pid, "main")
+        first = self.call()[0]["chats"][0]
+        self.call(path + "/read", dict(completedAt=first["completedAt"]))
+        read_stamp = self.call()[0]["chats"][0]["readThrough"]
+        self.assertEqual(read_stamp, first["completedAt"])
+
+        # An error before the user prompt is recorded (session/new failure) must not mark the chat unread.
+        fail_init = adapter("test", "ignored")
+        fail_init.stdout = io.StringIO(
+            '{"id":1,"result":{"protocolVersion":1}}\n'
+            '{"id":2,"error":{"code":-32603,"message":"session init failed"}}\n'
+        )
+        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "connect", return_value=fail_init), \
+                patch.object(api, "notify_push") as notify_push:
+            self.call(path + "/chat", {"prompt": "Before record"}, 502)
+        notify_push.assert_not_called()
+        after_init_err = self.call()[0]["chats"][0]
+        self.assertEqual(after_init_err["completedAt"], read_stamp)
+        self.assertEqual(after_init_err["readThrough"], read_stamp)
+
+        # A quota error during session/prompt (after user prompt is recorded) must mark the chat unread.
+        quota_proc = adapter("test", "")
+        rows = quota_proc.stdout.getvalue().splitlines()
+        rows[-1] = json.dumps(dict(
+            id=3,
+            error=dict(code=-32603, data=dict(error=dict(code="usage_limit_reached", message="limit"))),
+        ))
+        quota_proc.stdout = io.StringIO("\n".join(rows) + "\n")
+        self.enterContext(patch.object(api, "last_known_limits", self.quota_sample(100, 50)))
+        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "connect", return_value=quota_proc), \
+                patch.object(api, "notify_push") as notify_push:
+            self.call(path + "/chat", {"prompt": "Next task"}, 502)
+        notify_push.assert_called_once_with("completed")
+        after_quota = self.call()[0]["chats"][0]
+        self.assertTrue(after_quota["quotaFailure"])
+        self.assertGreater(after_quota["lastSeq"], after_init_err["lastSeq"])
+        self.call(path + "/read", dict(completedAt=read_stamp), 409)
+        self.assertNotEqual(after_quota["completedAt"], read_stamp)
+        self.assertEqual(after_quota["readThrough"], read_stamp)
+        self.assertEqual(
+            after_quota["lastReplyPreview"],
+            "Nutzungslimit erreicht. Du kannst die Fortsetzung vormerken.",
+        )
 
     def test_quota_multiple_windows_and_early_reset(self):
         pid = self.call("", {"name": "demo", "auth": "chatgpt"}, 201)["id"]

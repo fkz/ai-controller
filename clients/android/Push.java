@@ -466,11 +466,12 @@ final class Push {
                 JSONObject progress = chat.optJSONObject("progress");
                 JSONObject question = progress != null ? progress.optJSONObject("question") : null;
                 boolean active = progress != null;
+                boolean waitingQuota = chat.optBoolean("quotaResume", false);
                 boolean savedForLater = chat.optBoolean("savedForLater", false);
                 boolean hasCompleted = chat.has("completedAt") && !chat.isNull("completedAt");
                 boolean read = hasCompleted && chat.has("readThrough") && !chat.isNull("readThrough")
                     && chat.optString("readThrough").equals(chat.optString("completedAt"));
-                boolean unread = !active && !savedForLater && hasCompleted && !read;
+                boolean unread = !active && !waitingQuota && !savedForLater && hasCompleted && !read;
                 if (question == null && !unread) continue;
                 JSONObject item = new JSONObject();
                 try {
@@ -821,11 +822,12 @@ final class Push {
                 JSONObject progress = chat.optJSONObject("progress");
                 JSONObject question = progress != null ? progress.optJSONObject("question") : null;
                 boolean active = progress != null;
+                boolean waitingQuota = chat.optBoolean("quotaResume", false);
                 boolean savedForLater = chat.optBoolean("savedForLater", false);
                 boolean hasCompleted = chat.has("completedAt") && !chat.isNull("completedAt");
                 boolean read = hasCompleted && chat.has("readThrough") && !chat.isNull("readThrough")
                     && chat.optString("readThrough").equals(chat.optString("completedAt"));
-                boolean unread = !active && !savedForLater && hasCompleted && !read;
+                boolean unread = !active && !waitingQuota && !savedForLater && hasCompleted && !read;
 
                 String attentionKey = null;
                 String reason = null;

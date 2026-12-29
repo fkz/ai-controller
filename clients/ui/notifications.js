@@ -215,7 +215,7 @@ function collectAttention(projects, activeActions) {
       const key = p.id + '/' + c.id
       const progress = c.progress
       const active = Boolean(progress || activeActions?.has(key))
-      const unread = !active && !c.savedForLater && Boolean(c.completedAt) && c.readThrough !== c.completedAt
+      const unread = !active && !c.quotaResume && !c.savedForLater && Boolean(c.completedAt) && c.readThrough !== c.completedAt
       let attentionKey = '', reason = '', actions = []
       if (progress?.question) {
         attentionKey = 'q:' + (progress.question.id || 'open')

@@ -2107,6 +2107,7 @@ def preview_text(text, max_len=280):
 
 
 def latest_reply_preview(p, chat_id):
+    thread = p if chat_id == "main" else p.get("chats", {}).get(chat_id, {})
     with db_lock:
         rows = db.execute(
             "SELECT body FROM events WHERE project=? AND chat=? ORDER BY seq DESC LIMIT 500",
@@ -2142,10 +2143,12 @@ def latest_reply_preview(p, chat_id):
             if final_chunks:
                 boundary = True
     chunks = final_chunks or turn_chunks
-    if not chunks:
-        return ""
-    chunks.reverse()
-    return preview_text("".join(chunks))
+    reply = "".join(reversed(chunks))
+    if thread.get("quotaFailure"):
+        if not reply.strip():
+            return "Nutzungslimit erreicht. Du kannst die Fortsetzung vormerken."
+        reply = "Nutzungslimit erreicht · " + reply
+    return preview_text(reply)
 
 
 def _is_message_boundary(e):
@@ -7784,6 +7787,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 if turn_images:
                     entry["images"] = turn_images
                 record(entry)
+                if state is not None:
+                    state["_prompt_recorded"] = True
             else:
                 record(dict(usageCall=True, purpose=turn_purpose, auth=auth, model=thread["model"]))
             prompt_text = handoff_prefix + text if handoff_prefix else text
@@ -7938,7 +7943,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 sync_chat_secrets(p, chat_id, clear=True)
 
 
-def touch(pid, completed_chat=None):
+def touch(pid, completed_chat=None, *, failed=False):
     current = projects()[pid]
     current["last_activity"] = time.time()
     should_notify = False
@@ -7947,6 +7952,8 @@ def touch(pid, completed_chat=None):
         thread.pop("savedForLater", None)
         thread["completedAt"] = current["last_activity"]
         preview = latest_reply_preview(current, completed_chat)
+        if failed and not thread.get("quotaFailure"):
+            preview = "Anfrage fehlgeschlagen."
         if preview:
             thread["lastReplyPreview"] = preview
         else:
@@ -8132,6 +8139,7 @@ def public(p, catalog_cache=None, all_projects=None):
         windows, blocked, offer = quota_offer(thread, auth)
         chat_info["quotaResume"] = bool(ticket)
         chat_info["canQuotaResume"] = bool(ticket or offer)
+        chat_info["quotaFailure"] = bool(thread.get("quotaFailure"))
         if ticket:
             blocked = set(ticket.get("blocked", [])) | quota_blockers(windows)
         chat_info["quotaResetAt"] = quota_reset_time(windows, blocked)
@@ -8150,6 +8158,7 @@ def public(p, catalog_cache=None, all_projects=None):
             not preview
             and not chat_info["archived"]
             and not chat_info["progress"]
+            and not chat_info["quotaResume"]
             and chat_info["completedAt"]
             and chat_info["readThrough"] != chat_info["completedAt"]
         ):
@@ -9073,8 +9082,7 @@ class Handler(BaseHTTPRequestHandler):
                             "queuedItems": list(state["queuedItems"]),
                         }
                 return self.reply(200, resp)
-            notify_completed = False
-            with operation(pid, action, cid, request_id=body.get("requestId")):
+            with contextlib.ExitStack() as after_operation, operation(pid, action, cid, request_id=body.get("requestId")):
                 # A move that already checked admission must finish before this
                 # turn looks up its chat in the source project.
                 if action == "chat":
@@ -9110,6 +9118,9 @@ class Handler(BaseHTTPRequestHandler):
                                     blocked=sorted(blocked),
                                     observed={k: usage._window_used_exact(w) for k, w in windows.items()},
                                 )
+                                if stamp and thread.get("quotaFailure"):
+                                    thread["readThrough"] = stamp
+                                    thread.pop("savedForLater", None)
                             else:
                                 _cancel_quota_resume(thread, pid, cid, "user")
                         elif not stamp or body.get("completedAt") != stamp:
@@ -9253,15 +9264,18 @@ class Handler(BaseHTTPRequestHandler):
                         and model not in account.models()
                     ):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
-                    completed = None
+                    failed = True
                     try:
                         result = chat(p, prompt, model, rid, cid, body.get("supportsQuestions") is True, effort, mode, turn_images, recover_session=body.get("recoverSession"))
-                        if not active[pid, cid].get("_move_done"):
-                            completed = cid
+                        failed = False
                     finally:
                         invalidate_weekly_spend_cache()
+                        state = active[pid, cid]
+                        completed = not state.get("_move_done") and (not failed or state.get("_prompt_recorded"))
                         with writer(pid):
-                            notify_completed = touch(pid, completed)
+                            if touch(pid, cid if completed else None, failed=failed):
+                                # Push clients must see the chat as idle, even on an RPC error.
+                                after_operation.callback(notify_push, "completed")
                 elif action in ("start", "stop"):
                     try:
                         if action == "stop" and "discardVm" in body:
@@ -9283,8 +9297,6 @@ class Handler(BaseHTTPRequestHandler):
                     result = public(projects()[pid])
                 else:
                     return self.reply(404, {})
-            if notify_completed:
-                notify_push("completed")
             self.reply(200, result)
         except AgentError as exc:
             self.reply(502, {"error": str(exc)})

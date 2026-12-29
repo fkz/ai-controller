@@ -17,6 +17,10 @@ test('drafts lead new chats, questions and unread results, active and idle chats
   assert.equal(chatRow(p,{...c,progress:{question:{}}}).rank,2)
   assert.equal(chatRow(p,c).rank,2)
   assert.equal(chatRow(p,c).label,'Ungelesen')
+  const quotaErr=chatRow(p,{...c,quotaFailure:true,canQuotaResume:true})
+  assert.equal(quotaErr.rank,2)
+  assert.equal(quotaErr.label,'Nutzungslimit erreicht')
+  assert.equal(quotaErr.attention,true)
   const waiting=chatRow(p,{...c,quotaResume:true,quotaResetAt:Date.now()/1000+3600})
   assert.ok(waiting.rank>3&&waiting.rank<4)
   assert.match(waiting.label,/Wartet auf Kontingent · ca. .* Uhr/)
@@ -28,6 +32,7 @@ test('drafts lead new chats, questions and unread results, active and idle chats
   assert.equal(chatRow(p,{...later,progress:{question:{}}}).rank,2)
   c.readThrough=1
   assert.equal(chatRow(p,c).rank,5)
+  assert.equal(chatRow(p,{...c,quotaFailure:true,canQuotaResume:true}).rank,5)
   assert.equal(chatRow(p,{...c,completedAt:2}).rank,2)
 
   // Whitespace-only draft does not promote a chat
@@ -294,9 +299,12 @@ test('chat actions follow the read button or move next to edit',()=>{
   render({lastSeq:3,canQuotaResume:true},false)
   assert.equal(nodes.quotaNotice.hidden,false)
   assert.equal(nodes.quotaResume.textContent,'Automatisch fortsetzen')
-  render({lastSeq:3,canQuotaResume:true,quotaResume:true},false)
+  render({lastSeq:3,completedAt:2,canQuotaResume:true,quotaResume:true},false)
   assert.equal(nodes.quotaResume.textContent,'Abbrechen')
   assert.match(nodes.quotaForecast.textContent,/15 Minuten/)
+  assert.equal(bar.hidden,true)
+  assert.equal(buttons.parentNode,header)
+  render({lastSeq:3,canQuotaResume:true,quotaResume:true},false)
   assert.equal(nodes.saveLater.hidden,true)
   render(null,true)
   assert.ok(buttons.hidden&&bar.hidden)

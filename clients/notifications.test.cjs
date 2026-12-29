@@ -22,15 +22,18 @@ test('collectAttention matches Aufmerksamkeit criteria and ignores archived, act
       {id:'busy',name:'Läuft',completedAt:5,progress:{step:'working'}},
       {id:'read',name:'Gelesen',completedAt:10,readThrough:10},
       {id:'later',name:'Später',completedAt:10,savedForLater:true},
+      {id:'waitingQuota',name:'Wartet',completedAt:10,quotaResume:true},
+      {id:'quotaErr',name:'Limit',completedAt:11,quotaFailure:true,lastReplyPreview:'Nutzungslimit erreicht. Du kannst die Fortsetzung vormerken.'},
       {id:'arch',name:'Alt',completedAt:10,archived:true}
     ]
   }]
   const map=collectAttention(projects,new Set())
-  assert.deepEqual([...map.keys()].sort(),['p1/main','p1/perm','p1/q'])
+  assert.deepEqual([...map.keys()].sort(),['p1/main','p1/perm','p1/q','p1/quotaErr'])
   assert.equal(map.get('p1/main').reason,'Antwort fertig')
   assert.equal(map.get('p1/main').title,'Hauptchat · Alpha')
   assert.equal(map.get('p1/q').reason,'Rückfrage offen')
   assert.equal(map.get('p1/perm').reason,'Freigabe erforderlich')
+  assert.equal(map.get('p1/quotaErr').reason,'Nutzungslimit erreicht. Du kannst die Fortsetzung vormerken.')
 })
 
 test('desktop notifier seeds without alerting, alerts on new attention, clears on read and opens chat',async()=>{

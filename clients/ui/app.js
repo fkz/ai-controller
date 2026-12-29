@@ -737,7 +737,7 @@ function select(id,cid) {
   resetFileBrowser()
   resetView()
   const chat=id&&selectedChat()
-  show._unread=!!chat&&!chat.progress&&!chat.savedForLater&&isUnread(chat)
+  show._unread=!!chat&&!chat.progress&&!chat.quotaResume&&!chat.savedForLater&&isUnread(chat)
   $('login').hidden=true
   if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(id,id?chatId():null,Boolean(id))
   render()
@@ -961,7 +961,7 @@ function chatRow(p,c){
   const draft=hasDraft(p,c)
   const fresh=!active&&!waiting&&!attention&&!c.savedForLater&&isNewChat(c)
   const estimate=waiting&&quotaTime(c.quotaResetAt)
-  const statusLabel=waiting?'Wartet auf Kontingent'+(estimate?' · ca. '+estimate:''):progress?.question?'Rückfrage offen':unread?'Ungelesen':active?steps[progress?.step]||steps.sending:c.savedForLater?'Für später':''
+  const statusLabel=waiting?'Wartet auf Kontingent'+(estimate?' · ca. '+estimate:''):progress?.question?'Rückfrage offen':unread?(c.quotaFailure?'Nutzungslimit erreicht':'Ungelesen'):active?steps[progress?.step]||steps.sending:c.savedForLater?'Für später':''
   const rank=draft?0:fresh?1:attention?2:active?3:waiting?3.5:c.savedForLater?4:5
   const label=draft?(statusLabel?'Entwurf · '+statusLabel:'Entwurf'):fresh?'Neu':statusLabel
   const draftAt=draft&&typeof draftUpdatedAt!=='undefined'?(draftUpdatedAt.get(key)||0):0
@@ -1490,7 +1490,7 @@ function renderChatActions(chat,hidden){
     button.textContent=waiting?'Abbrechen':'Automatisch fortsetzen'
     button.setAttribute('aria-label',waiting?'Automatische Fortsetzung abbrechen':'Bei freiem Kontingent automatisch fortsetzen')
   }
-  const below=!hidden&&(isUnread(chat)||chat.savedForLater)
+  const below=!hidden&&!chat?.quotaResume&&(isUnread(chat)||chat.savedForLater)
   bar.hidden=!below
   buttons.hidden=hidden
   if(hidden)return
@@ -2521,7 +2521,7 @@ function schedulePrefetches(list){
       const prevSeq=seenChatSeqs.get(jobKey)
       seenChatSeqs.set(jobKey,c.lastSeq)
       if(current===p.id&&chatId()===cid&&tabName()==='history')continue
-      const unread=!c.progress&&!c.savedForLater&&Boolean(c.completedAt)&&c.readThrough!==c.completedAt
+      const unread=!c.progress&&!c.quotaResume&&!c.savedForLater&&Boolean(c.completedAt)&&c.readThrough!==c.completedAt
       const attention=Boolean(c.progress?.question||unread)
       const updatedIdle=prevSeq!==undefined&&c.lastSeq>prevSeq&&!c.progress
       if(!attention&&!updatedIdle)continue
