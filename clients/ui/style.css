@@ -916,6 +916,16 @@ article .html-link{background:none;border:0;padding:0;font:inherit;color:inherit
 .qh-row i{width:10px;height:10px;flex:none;border-radius:50%}
 .qh-row .quota-bar{margin-left:auto;flex:0 0 29%;background:#e1e9e7}
 .qh-row b{text-align:right;min-width:52px;font-variant-numeric:tabular-nums}
+.qh-eta{color:var(--mute);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+.qh-eta:empty{display:none}
+@media(min-width:601px){
+  #qhValues:has(.qh-eta:not(:empty)) .qh-row .quota-bar{flex-basis:24%}
+  #qhValues:has(.qh-eta:not(:empty)) .qh-eta{display:block;min-width:152px}
+}
+@media(max-width:600px){
+  .qh-row{flex-wrap:wrap;row-gap:2px}
+  .qh-eta{flex:1 0 100%}
+}
 @media(max-width:500px){
   .qh-tabs{margin-bottom:12px}
   .qh-days{margin:12px 0}

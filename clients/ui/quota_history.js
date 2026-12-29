@@ -61,16 +61,24 @@
     for(const {points,color} of visibleSeries){
       // Batch connected segments so a long range does not require a stroke per reading.
       const trace=new Path2D(), resets=new Path2D(), drops=new Path2D()
-      let prev, lastReset=-Infinity, connected=false
+      let prev, lastReset=-Infinity, pendingReset=null, connected=false
+      const markReset=ts=>{
+        if(!ts||ts<data.start||ts>data.end)return
+        const rx=x(ts)
+        if(rx-lastReset<4)return
+        lastReset=rx
+        resets.moveTo(rx,top)
+        resets.lineTo(rx,y(0))
+      }
       for(const point of points){
         const [t,p,reset]=point
-        if(reset && reset<=data.end && x(reset)-lastReset>=4){
-          lastReset=x(reset)
-          resets.moveTo(lastReset,top)
-          resets.lineTo(lastReset,y(0))
-        }
         const gap=!prev || t-prev[0]>2700
-        const resetPassed=prev && prev[2] && prev[2]<=t
+        const resetPassed=prev && prev[1]>0 && prev[2] && prev[2]<=t
+        if(pendingReset && (pendingReset<=t || (prev && p<prev[1] && (!reset || Math.abs(reset-pendingReset)>60)))){
+          markReset(pendingReset)
+          pendingReset=null
+        }
+        if(p>0 && reset)pendingReset=reset
         if(gap||resetPassed||p<prev[1]){
           if(prev&&!connected)dot(ctx,prev[0],prev[1],color,2)
           if(!gap&&resetPassed){
@@ -87,6 +95,7 @@
         }
         prev=point
       }
+      if(pendingReset)markReset(pendingReset)
       if(prev&&!connected)dot(ctx,prev[0],prev[1],color,2)
       ctx.setLineDash([3,4])
       ctx.strokeStyle='#a6b3bb'
@@ -112,24 +121,26 @@
     $('qhPrev').disabled=i===0
     $('qhNext').disabled=i===times.length-1
     for(const series of visibleSeries){
-      const p=series.values.get(t)
+      const entry=series.values.get(t)
+      const p=entry?.[0], reset=entry?.[1]
       if(p!=null){
         dot(ctx,t,p,'white',6)
         dot(ctx,t,p,series.color,4.5)
       }
       series.fill.style.width=(p??0)+'%'
       series.value.textContent=p==null?'–':p.toLocaleString('de-DE',{maximumFractionDigits:1})+' %'
+      series.reset.textContent=p>0&&reset&&reset>t?budgetReset(reset,t*1000):''
     }
   }
   function row(series,i){
     const color=colors[i]||'hsl('+Math.round(i*137.5)+' 55% 40%)'
     const item=el('div','','qh-row'), key=el('i'), bar=el('span','','quota-bar')
-    const fill=el('span','','quota-fill'), value=el('b')
+    const fill=el('span','','quota-fill'), value=el('b'), reset=el('time','','qh-eta')
     key.style.background=fill.style.background=color
     bar.append(fill)
-    item.append(key,el('span',(series.name||names[series.provider])+' · '+windows[series.window]),bar,value)
+    item.append(key,el('span',(series.name||names[series.provider])+' · '+windows[series.window]),bar,value,reset)
     series.group=series.provider==='google'&&/claude|gpt|partner|anthropic|openai/i.test(series.name)?'partner':series.provider
-    Object.assign(series,{item,color,fill,value,values:new Map(series.points.map(([t,p])=>[t,p]))})
+    Object.assign(series,{item,color,fill,value,reset,values:new Map(series.points.map(([t,p,r])=>[t,[p,r]]))})
   }
   function filter(){
     if(!data)return
