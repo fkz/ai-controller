@@ -1171,10 +1171,12 @@ def quota_ready(ticket, windows):
 
 
 def quota_offer(thread, auth):
-    windows = quota_windows(last_known_limits, auth, thread.get("model"))
     failure = thread.get("quotaFailure")
-    blocked = quota_blockers(windows, failure)
-    return windows, blocked, bool(failure or blocked)
+    # Account-wide measurements predict resets, but cannot identify an interrupted chat.
+    if not failure and not thread.get("quotaResume"):
+        return {}, set(), False
+    windows = quota_windows(last_known_limits, auth, thread.get("model"))
+    return windows, quota_blockers(windows, failure), bool(failure)
 
 
 def resume_after_reset(pid, cid, ticket):
@@ -9124,7 +9126,7 @@ class Handler(BaseHTTPRequestHandler):
                                     blocked=sorted(blocked),
                                     observed={k: usage._window_used_exact(w) for k, w in windows.items()},
                                 )
-                                if stamp and thread.get("quotaFailure"):
+                                if stamp:
                                     thread["readThrough"] = stamp
                                     thread.pop("savedForLater", None)
                             else:
@@ -9141,7 +9143,7 @@ class Handler(BaseHTTPRequestHandler):
                         save(p, p["status"])
                         if action == "quota-resume" and body["enabled"]:
                             _quota_log("queued", auth, pid, cid, windows=windows, blocked=blocked,
-                                       source="agent" if thread.get("quotaFailure") else "measurement")
+                                       source="agent")
                     return self.reply(200, {"ok": True})
                 if action == "fork":
                     try:

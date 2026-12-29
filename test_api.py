@@ -832,11 +832,33 @@ class Lifecycle(unittest.TestCase):
             self.call(path + "/archive", dict(chatId=chat, archived=False))
             self.assertFalse(any(c["archived"] for c in self.call()[0]["chats"]))
 
+    def test_quota_exhausted_in_another_chat(self):
+        pid = self.call("", {"name": "demo", "auth": "chatgpt"}, 201)["id"]
+        path = "/" + pid
+        cid = self.call(path + "/chats", {"name": "Second"}, 201)["id"]
+        p = api.projects()[pid]
+        api.event(p, {"role": "user", "text": "Hi"})
+        api.event(p, {"stopReason": "end_turn"})
+        api.touch(pid, "main")
+        p = api.projects()[pid]
+        api.event(p, {"role": "user", "text": "Next"}, cid)
+        p["chats"][cid]["quotaFailure"] = api._quota_failure({"code": "usage_limit_exceeded"})
+        api.save(p, p["status"])
+        with patch.object(api, "last_known_limits", self.quota_sample(100, 92)):
+            chats = {c["id"]: c for c in self.call()[0]["chats"]}
+            self.assertTrue(chats[cid]["canQuotaResume"])
+            self.assertEqual(chats[cid]["quotaResetAt"], 4000000500)
+            main = chats["main"]
+            self.assertFalse(main["canQuotaResume"])
+            self.assertIsNone(main["quotaResetAt"])
+            self.call(path + "/quota-resume", dict(lastSeq=main["lastSeq"], enabled=True), 409)
+
     def test_quota_resume(self):
         self.enterContext(patch.object(api, "last_known_limits", self.quota_sample(100, 85)))
         pid = self.call("", {"name": "demo"}, 201)["id"]
         p = api.projects()[pid]
         p["auth"] = "chatgpt"
+        p["quotaFailure"] = dict(minutes=300)
         api.save(p, p["status"])
         api.event(p, {"role": "user", "text": "Hi"})
         api.touch(pid, "main")
@@ -846,8 +868,9 @@ class Lifecycle(unittest.TestCase):
         ticket = api.projects()[pid]["quotaResume"]
         self.assertTrue(self.call()[0]["chats"][0]["quotaResume"])
         self.call(path, dict(body, enabled=False))
-        # A full usage window alone does not acknowledge the previous reply.
-        self.assertIsNone(self.call()[0]["chats"][0]["readThrough"])
+        chat = self.call()[0]["chats"][0]
+        self.assertEqual(chat["readThrough"], chat["completedAt"])
+        self.assertTrue(chat["canQuotaResume"])
         with patch.object(api, "chat") as run:
             api.resume_after_reset(pid, "main", ticket)
             run.assert_not_called()
@@ -1042,6 +1065,9 @@ class Lifecycle(unittest.TestCase):
         path = "/"+pid+"/quota-resume"
         body = dict(lastSeq=chat["lastSeq"], enabled=True)
         self.call(path, body, 409)
+        p = api.projects()[pid]
+        p["quotaFailure"] = dict(minutes=None)
+        api.save(p, p["status"])
         api.last_known_limits = self.quota_sample(100, 92)
         self.call(path, body)
         self.assertEqual(self.call()[0]["chats"][0]["quotaResetAt"], 4000000500)
