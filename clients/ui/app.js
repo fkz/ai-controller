@@ -2354,12 +2354,13 @@ function historyNodes(data,feed,opts=null){
 
 function show(data,p,stale=false) {
   const started=performance.now()
-  const key=draftKey(), task=actions.get(key)
+  const key=draftKey(), localTask=actions.get(key)
   const isHistory=!files&&!secretsTab&&!scriptsTab&&Array.isArray(data)
+  const task=localTask||(isHistory&&p?.chats?.find(c=>c.id===chatId())?.progress?.pendingMessage)
   if(!lastView)show._ref=null
   const forkDisabled=Boolean(p?.exclusive||actions.has(p?.id))
   if(isHistory){
-    if(task?.requestId&&data.some(row=>row.event.requestId===task.requestId))task.accepted=true
+    if(localTask?.requestId&&data.some(row=>row.event.requestId===localTask.requestId))localTask.accepted=true
     const entry=restored.get(key)
     if(entry&&data.some(row=>row.event.requestId===entry.requestId)){
       restored.delete(key)
@@ -2451,7 +2452,7 @@ function show(data,p,stale=false) {
           btn.type='button'
           btn.title=img.name||'Bild'
           btn.append(el('span',img.name||'Bild','chat-image-label'))
-          if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:false})
+          if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:!localTask})
           strip.append(btn)
         }
         pending.append(strip)

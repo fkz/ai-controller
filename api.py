@@ -7151,6 +7151,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             if pending or p["status"] == "starting":
                 state["step"] = "shutdown" if waiting_for_stop else "start"
             state["requestId"] = request_id
+            if request_id:
+                state["pendingMessage"] = dict(prompt=prompt, previewImages=images or [],
+                                               requestId=request_id, started=state["started"])
             state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
     if pending:
         pending.wait()
@@ -7822,7 +7825,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     entry["images"] = turn_images
                 record(entry)
                 if state is not None:
-                    state["_prompt_recorded"] = True
+                    with admission:
+                        state["_prompt_recorded"] = True
+                        state.pop("pendingMessage", None)
             else:
                 record(dict(usageCall=True, purpose=turn_purpose, auth=auth, model=thread["model"]))
             prompt_text = handoff_prefix + text if handoff_prefix else text

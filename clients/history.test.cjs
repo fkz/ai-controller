@@ -387,3 +387,23 @@ test('compaction divider updates when the next context sample arrives',()=>{
   rows.splice(2,0,{event:{stopReason:'end_turn'}})
   assert.equal(render().children.length,0)
 })
+
+test('shutdown preview survives a client reload until the matching history entry arrives',()=>{
+  let nodes
+  const context=require('vm').createContext({
+    actions:new Map(),restored:new Map(),files:false,secretsTab:false,scriptsTab:false,lastView:'',
+    draftKey:()=>'p/main',chatId:()=>'main',performance:{now:()=>0},recordTiming(){},
+    $:()=>({replaceChildren(...items){nodes=items}}),
+    el:(tag,text,cls)=>({text,cls}),stamp(){},renderMessage(){},
+    historyNodes:data=>data.map(row=>row.event)
+  })
+  require('vm').runInContext(source.slice(source.indexOf('function show(data,p,'),source.indexOf('const tabName=')),context)
+  const pendingMessage={requestId:'r1',prompt:'Hallo'}
+  const p={id:'p',chats:[{id:'main',progress:{step:'shutdown',pendingMessage}}]}
+  const cached=[]
+  context.show(cached,p)
+  assert.deepEqual(nodes,[{text:'Hallo',cls:'you pending'}])
+  const event={role:'user',text:'Hallo',requestId:'r1'}
+  context.show([{event}],p)
+  assert.deepEqual(nodes,[event])
+})

@@ -650,11 +650,13 @@ class Lifecycle(unittest.TestCase):
                     self.assertGreaterEqual(project["shutdown"]["elapsed"], 0)
                 self.call(path + "/read", {"completedAt": 42})
                 cid = self.call(path + "/chats", {"name": "New"}, 201)["id"]
-                turn = pool.submit(self.call, path + "/chat", {"prompt": "first"})
+                turn = pool.submit(self.call, path + "/chat", {"prompt": "first", "requestId": "r1"})
                 for _ in range(100):
                     if (self.call()[0]["progress"] or {}).get("step") == ("shutdown" if action == "stop" else "start"):
                         break
                     time.sleep(.01)
+                preview = self.call()[0]["chats"][0]["progress"]["pendingMessage"]
+                self.assertEqual((preview["prompt"], preview["requestId"]), ("first", "r1"))
                 self.call(path + "/queue", {"prompt": "second"})
                 self.assertEqual(create.call_count, int(action == "start"))
                 self.assertEqual(proc.stdin.getvalue(), "")
