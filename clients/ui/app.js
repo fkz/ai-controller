@@ -6609,8 +6609,7 @@ notifier=typeof createNotifier==='function'?createNotifier({
 }):null
 notifier?.bindSettings()
 window.openChat=(pid,cid)=>{
-  notifier?.requestOpenChat(pid,cid,projects)
-  if(config&&!projects.some(p=>p.id===pid))refreshList()
+  if(!notifier?.requestOpenChat(pid,cid,projects)&&config&&pid)refreshList()
 }
 window.refreshNow=()=>{if(config)refresh()}
 window.pushStatusChanged=()=>{

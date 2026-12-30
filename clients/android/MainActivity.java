@@ -62,7 +62,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void handleNotificationIntent(Intent intent, boolean deliverNow) {
+    private void handleNotificationIntent(Intent intent) {
         if (intent == null) return;
         String pid = intent.getStringExtra("projectId");
         if (pid == null || pid.isEmpty()) return;
@@ -72,20 +72,15 @@ public class MainActivity extends Activity {
         intent.removeExtra("chatId");
         pendingProjectId = pid;
         pendingChatId = cid;
-        if (deliverNow && ui != null && !isDestroyed()) {
-            pendingProjectId = null;
-            pendingChatId = null;
-            final String targetPid = pid;
-            final String targetCid = cid;
-            runOnUiThread(() -> {
-                if (!isDestroyed()) {
-                    ui.evaluateJavascript(
-                        "window.openChat && window.openChat(" + JSONObject.quote(targetPid) + "," + JSONObject.quote(targetCid) + ")",
-                        null
-                    );
-                }
-            });
-        }
+        deliverPendingChat();
+    }
+
+    private void deliverPendingChat() {
+        if (!pageLoaded || pendingProjectId == null || isDestroyed()) return;
+        ui.evaluateJavascript("window.openChat(" + JSONObject.quote(pendingProjectId)
+            + "," + JSONObject.quote(pendingChatId) + ")", null);
+        pendingProjectId = null;
+        pendingChatId = null;
     }
 
     private static void applySystemInsets(android.view.Window window, android.view.View root) {
@@ -102,7 +97,7 @@ public class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle bundle) {
         super.onCreate(bundle);
-        handleNotificationIntent(getIntent(), false);
+        handleNotificationIntent(getIntent());
         imageStore = new ImageStore(this);
         ui = new WebView(this);
         ui.setBackgroundColor(0xffffffff);
@@ -131,6 +126,7 @@ public class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) {return true;}
             @Override public void onPageFinished(WebView w, String url) {
                 pageLoaded = true;
+                deliverPendingChat();
                 notifySharedImages();
                 if (pendingRefresh && resumed && !isDestroyed()) {
                     pendingRefresh = false;
@@ -175,7 +171,7 @@ public class MainActivity extends Activity {
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleNotificationIntent(intent, true);
+        handleNotificationIntent(intent);
         handleShareIntent(intent);
     }
 
@@ -403,16 +399,6 @@ public class MainActivity extends Activity {
                         String activeCid = active.isNull("chatId") ? null : active.optString("chatId", null);
                         Push.setActiveChat(MainActivity.this, activePid, activeCid);
                         finishRequest(id, null, null);
-                    } else if (msg.optBoolean("takePendingChat")) {
-                        JSONObject result = null;
-                        if (pendingProjectId != null) {
-                            result = new JSONObject()
-                                .put("projectId", pendingProjectId)
-                                .put("chatId", pendingChatId != null ? pendingChatId : "main");
-                            pendingProjectId = null;
-                            pendingChatId = null;
-                        }
-                        finishRequest(id, result, null);
                     } else if (msg.optBoolean("checkUpdate")) {
                         pool.execute(() -> {
                             try { finishRequest(id,Updates.check(),null); }

@@ -129,7 +129,6 @@ test('android UnifiedPush settings manage distributor selection, enable, test an
         state={...state,enabled:false,state:'unregistered',token:''}
         return structuredClone(state)
       }
-      if(input.takePendingChat)return {projectId:'p1',chatId:'c2'}
       return null
     },
     request:async(path,body)=>{
@@ -169,9 +168,18 @@ test('android UnifiedPush settings manage distributor selection, enable, test an
   assert.equal(transportCalls.at(-1).pushDisable,true)
   assert.equal($('pushStatus').textContent,'Deaktiviert')
 
-  // Seed sync checks pending chat intent on Android.
-  notifier.sync([{id:'p1',name:'Proj',chats:[{id:'c2',name:'Chat 2'}]}],{seed:true})
-  await new Promise(resolve=>setImmediate(resolve))
+  // The WebView can receive a tap before the connection has loaded projects.
+  assert.equal(notifier.requestOpenChat('p1','c2',[]),false)
+  const loaded=[{id:'p1',chats:[{id:'c2'}]}]
+  notifier.sync(loaded,{seed:true})
+  notifier.sync(loaded)
+  assert.deepEqual(opened,[['p1','c2']])
+
+  // A stale project list must not redirect a new chat to the main chat.
+  opened.length=0
+  assert.equal(notifier.requestOpenChat('p1','c2',[{id:'p1',chats:[{id:'main'}]}]),false)
+  assert.deepEqual(opened,[])
+  notifier.sync(loaded)
   assert.deepEqual(opened,[['p1','c2']])
 })
 

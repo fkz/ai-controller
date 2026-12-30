@@ -273,17 +273,16 @@ function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, 
     if (!pendingOpen) return false
     const { projectId, chatId } = pendingOpen
     const p = (projects || []).find(item => item.id === projectId)
-    if (!p) return false
+    if (!p || (chatId !== 'main' && !p.chats?.some(c => c.id === chatId))) return false
     pendingOpen = null
-    const targetChat = (p.chats || []).some(c => c.id === chatId) ? chatId : 'main'
-    onOpenChat(projectId, targetChat)
+    onOpenChat(projectId, chatId)
     return true
   }
 
   function requestOpenChat(projectId, chatId, projects) {
     if (!projectId) return
     pendingOpen = { projectId, chatId: chatId || 'main' }
-    tryOpenPending(projects)
+    return tryOpenPending(projects)
   }
 
   async function handleNotificationAction(payload) {
@@ -359,13 +358,7 @@ function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, 
         }
       }).catch(() => {})
     }
-    if (seed && isAndroid) {
-      transport({ takePendingChat: true }).then(target => {
-        if (target?.projectId) requestOpenChat(target.projectId, target.chatId, projects)
-      }).catch(() => {})
-    } else {
-      tryOpenPending(projects)
-    }
+    tryOpenPending(projects)
   }
 
   function activeChanged(projectId, chatId, viewingChat) {
