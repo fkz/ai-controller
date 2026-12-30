@@ -368,6 +368,7 @@ class VibeWorkerTests(unittest.TestCase):
                 self.assertIn("VIBE_TEST_DISABLE_KEYRING=1", cmd)
                 self.assertIn("PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring", cmd)
                 self.assertIn("VIBE_TOKEN_STORE=file", cmd)
+                self.assertIn("VIBE_DEFAULT_APPROVAL_POLICY=smart-approve", cmd)
                 self.assertIn("/usr/local/bin/vibe-acp", cmd)
                 self.assertIn("rm -f --", cmd)
                 self.assertEqual(stdin_writes[-1], bundle + "\n")
@@ -380,9 +381,14 @@ class VibeWorkerTests(unittest.TestCase):
                 self.assertIn("/home/runner/.vibe-chats/main", cmd2)
                 self.assertIn("MISTRAL_API_KEY", cmd2)
                 self.assertIn("VIBE_TOKEN_STORE=memory", cmd2)
+                self.assertIn("VIBE_DEFAULT_APPROVAL_POLICY=smart-approve", cmd2)
                 for command, key in ((cmd, None), (cmd2, "dummy")):
                     self.assertNotIn("VIBE_MODELS", command)
                     self.assertNotIn("VIBE_MODELS", vibe_login._vibe_env(sec, api_key=key))
+                    self.assertNotIn(
+                        "VIBE_DEFAULT_APPROVAL_POLICY",
+                        vibe_login._vibe_env(sec, api_key=key),
+                    )
                 self.assertEqual(stdin_writes[-1], "sk-mistral-xyz\n")
 
     def test_prepare_copy_vibe_profile_excludes_credentials_and_copies_db(self):
@@ -695,6 +701,225 @@ class VibeApiIntegrationTests(unittest.TestCase):
                 409,
             )
             self.assertIn("Mistral Vibe", err["error"])
+
+    def test_smart_approve_skips_duplicate_review_and_merges_tool_call(self):
+        secrets_dir = worker.STATE / "creds"
+        secrets_dir.mkdir(mode=0o700, exist_ok=True)
+        (secrets_dir / "hcloud").write_text("hc-test\n", encoding="utf-8")
+        (secrets_dir / "mistral").write_text("sk-mistral-api\n", encoding="utf-8")
+
+        class PermFakeProc:
+            def __init__(self, *, offer_smart_approve=True):
+                import queue
+
+                self.offer_smart_approve = offer_smart_approve
+                self._q = queue.SimpleQueue()
+                self._closed = False
+                self._pending_prompt_id = None
+                self.perm_reply = None
+                self.stdin = self
+                self.stdout = self
+
+            def write(self, data):
+                for line in data.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    msg = json.loads(line)
+                    if "method" not in msg and msg.get("id") == 900:
+                        self.perm_reply = msg.get("result")
+                        self._q.put(
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "vibe-perm-1",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": {"type": "text", "text": "Erledigt"},
+                                        },
+                                    },
+                                }
+                            )
+                            + "\n"
+                        )
+                        self._q.put(
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": self._pending_prompt_id,
+                                    "result": {"stopReason": "end_turn"},
+                                }
+                            )
+                            + "\n"
+                        )
+                        continue
+                    method = msg.get("method")
+                    mid = msg.get("id")
+                    if method == "initialize":
+                        self._q.put(
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": mid,
+                                    "result": {"protocolVersion": 1, "agentCapabilities": {}},
+                                }
+                            )
+                            + "\n"
+                        )
+                    elif method == "session/new":
+                        modes = [
+                            {"id": "ask", "name": "Ask"},
+                            {"id": "accept-edits", "name": "Accept Edits"},
+                            {"id": "auto-approve", "name": "Auto Approve"},
+                        ]
+                        cur = "accept-edits"
+                        if self.offer_smart_approve:
+                            modes.insert(2, {"id": "smart-approve", "name": "Smart Approve"})
+                            cur = "smart-approve"
+                        self._q.put(
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": mid,
+                                    "result": {
+                                        "sessionId": "vibe-perm-1",
+                                        "modes": {"currentModeId": cur, "availableModes": modes},
+                                        "configOptions": [
+                                            {"id": "model", "currentValue": "devstral-2", "options": [{"value": "devstral-2"}]}
+                                        ],
+                                    },
+                                }
+                            )
+                            + "\n"
+                        )
+                    elif method == "session/prompt":
+                        self._pending_prompt_id = mid
+                        # Like vibe-acp 3.x: full tool metadata comes on tool_call,
+                        # while session/request_permission only carries toolCallId.
+                        self._q.put(
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "vibe-perm-1",
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": "tc-push-1",
+                                            "title": "Run bash",
+                                            "kind": "execute",
+                                            "status": "pending",
+                                            "rawInput": {"command": "git push origin main"},
+                                        },
+                                    },
+                                }
+                            )
+                            + "\n"
+                        )
+                        self._q.put(
+                            json.dumps(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": 900,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": "vibe-perm-1",
+                                        "toolCall": {"toolCallId": "tc-push-1"},
+                                        "options": [
+                                            {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                                            {"optionId": "reject_once", "kind": "reject_once", "name": "Deny"},
+                                        ],
+                                    },
+                                }
+                            )
+                            + "\n"
+                        )
+
+            def flush(self):
+                pass
+
+            def close(self):
+                if not self._closed:
+                    self._closed = True
+                    self._q.put(None)
+
+            def __iter__(self):
+                while True:
+                    item = self._q.get()
+                    if item is None:
+                        return
+                    yield item
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.close()
+
+        captured_forms = []
+
+        def fake_wait_for_answer(pid, cid, form, seconds):
+            captured_forms.append(form)
+            return {"action": "accept", "content": {"permission": "allow_once"}}
+
+        # 1. With smart-approve active: skip controller review, merge tool_call details.
+        proc_smart = PermFakeProc(offer_smart_approve=True)
+        with patch.object(worker, "SECRETS", secrets_dir), patch.object(
+            worker, "find", return_value=None
+        ), patch.object(
+            worker, "create", return_value={"id": 101, "public_net": {"ipv4": {"ip": "127.0.0.1"}}}
+        ), patch.object(
+            worker, "ready", return_value=None
+        ), patch.object(
+            worker, "connect", return_value=proc_smart
+        ), patch.object(
+            api, "review_permission_request"
+        ) as review_mock, patch.object(
+            api, "wait_for_answer", side_effect=fake_wait_for_answer
+        ):
+            p = self.call("", {"name": "vibe-smart", "auth": "mistral-api-key"}, 201)
+            res = self.call(
+                "/" + p["id"] + "/chat",
+                {"prompt": "Bitte pushen", "permissionMode": "auto", "supportsQuestions": True},
+            )
+        self.assertEqual(res["stopReason"], "end_turn")
+        review_mock.assert_not_called()
+        self.assertEqual(len(captured_forms), 1)
+        self.assertEqual(captured_forms[0]["permissionRequest"]["command"], "git push origin main")
+        self.assertEqual(captured_forms[0]["permissionRequest"]["title"], "Run bash")
+        self.assertEqual(proc_smart.perm_reply, {"outcome": {"outcome": "selected", "optionId": "allow_once"}})
+
+        # 2. Without smart-approve (fallback to accept-edits): controller review still runs with merged details.
+        proc_fallback = PermFakeProc(offer_smart_approve=False)
+        reviewed_infos = []
+
+        def fake_review(pid, cid, auth, user_prompt, info):
+            reviewed_infos.append(info)
+            return "allow", "Passt"
+
+        with patch.object(worker, "SECRETS", secrets_dir), patch.object(
+            worker, "find", return_value=None
+        ), patch.object(
+            worker, "create", return_value={"id": 102, "public_net": {"ipv4": {"ip": "127.0.0.1"}}}
+        ), patch.object(
+            worker, "ready", return_value=None
+        ), patch.object(
+            worker, "connect", return_value=proc_fallback
+        ), patch.object(
+            api, "review_permission_request", side_effect=fake_review
+        ):
+            p2 = self.call("", {"name": "vibe-fallback", "auth": "mistral-api-key"}, 201)
+            res2 = self.call(
+                "/" + p2["id"] + "/chat",
+                {"prompt": "Bitte pushen", "permissionMode": "auto", "supportsQuestions": True},
+            )
+        self.assertEqual(res2["stopReason"], "end_turn")
+        self.assertEqual(len(reviewed_infos), 1)
+        self.assertEqual(reviewed_infos[0]["command"], "git push origin main")
+        self.assertEqual(reviewed_infos[0]["title"], "Run bash")
+        self.assertEqual(proc_fallback.perm_reply, {"outcome": {"outcome": "selected", "optionId": "allow_once"}})
 
 
 if __name__ == "__main__":

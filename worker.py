@@ -1196,6 +1196,7 @@ def connect(p, access=None, chat_id="main"):
         export VIBE_ENABLE_TELEMETRY=false
         export VIBE_ENABLE_UPDATE_CHECKS=false
         export VIBE_ENABLE_AUTO_UPDATE=false
+        export VIBE_DEFAULT_APPROVAL_POLICY=smart-approve
         set -eu
         umask 077
         mkdir -p "$VIBE_HOME"

@@ -5267,6 +5267,41 @@ def _extract_permission_content_preview(tool):
     return clip_answer(joined, 1800) if joined else None
 
 
+_TRACKED_TOOL_CALL_KEYS = (
+    "toolCallId",
+    "title",
+    "kind",
+    "rawInput",
+    "locations",
+    "content",
+    "_meta",
+)
+
+
+def _merge_tool_call_state(existing, update):
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    if not isinstance(update, dict):
+        return merged
+    for key in _TRACKED_TOOL_CALL_KEYS:
+        val = update.get(key)
+        if val is None:
+            continue
+        if isinstance(val, (str, list, dict)) and not val and merged.get(key):
+            continue
+        merged[key] = val
+    return merged
+
+
+def _resolve_permission_tool_call(tool, tracked):
+    if not isinstance(tool, dict):
+        return {}
+    tid = tool.get("toolCallId")
+    base = tracked.get(tid) if (isinstance(tracked, dict) and tid is not None) else None
+    if not isinstance(base, dict):
+        return tool
+    return _merge_tool_call_state(base, tool)
+
+
 def _describe_permission_request(tool):
     title = (tool.get("title") or "").strip() if isinstance(tool.get("title"), str) else ""
     if not title:
@@ -5603,6 +5638,7 @@ def request_permission(
     grants,
     *,
     mode="auto",
+    active_mode=None,
     auth=None,
     user_prompt="",
     on_review=None,
@@ -5643,8 +5679,15 @@ def request_permission(
         return dict(outcome="selected", optionId=once[0]), "project"
 
     # 3. In Auto mode, run prompt-aware AI safety review before interrupting the user.
+    # When Mistral Vibe already runs its own in-process Smart Approve classifier,
+    # an escalated permission request has already been reviewed and requires user confirmation.
     review_hint = None
-    if mode == "auto" and AGENTS.get(auth) in ("antigravity", "vibe") and len(once) == 1:
+    if (
+        mode == "auto"
+        and AGENTS.get(auth) in ("antigravity", "vibe")
+        and not (AGENTS.get(auth) == "vibe" and active_mode == "smart-approve")
+        and len(once) == 1
+    ):
         if callable(on_review):
             review_detail = info.get("summary") or info.get("displaySummary")
             try:
@@ -7414,6 +7457,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         "thought_len": 0,
         "thought_detail": None,
         "active_tools": {},
+        "tool_calls": {},
         "step_tool_ids": set(),
         "plan_detail": None,
         "plan_steps": None,
@@ -7428,6 +7472,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     def reset_prompt_progress():
         reset_thought_progress()
         progress_ctx["active_tools"].clear()
+        progress_ctx["tool_calls"].clear()
         progress_ctx["step_tool_ids"].clear()
         progress_ctx["plan_detail"] = None
         progress_ctx["plan_steps"] = None
@@ -7516,12 +7561,21 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                             and params.get("sessionId") == thread["session"]
                             and (forms or mode == "bypass")
                         ):
+                            resolved_tool = _resolve_permission_tool_call(
+                                params.get("toolCall"), progress_ctx["tool_calls"]
+                            )
+                            perm_params = (
+                                dict(params, toolCall=resolved_tool)
+                                if resolved_tool
+                                else params
+                            )
                             outcome, scope = request_permission(
                                 p["id"],
                                 chat_id,
-                                params,
+                                perm_params,
                                 grants,
                                 mode=mode,
+                                active_mode=thread.get("activeMode"),
                                 auth=auth,
                                 user_prompt=current_user_prompt,
                                 on_review=lambda detail=None: phase(p, "review", detail),
@@ -7567,6 +7621,17 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                         turn_tool_calls.add(update.get("toolCallId") or f"anon-{len(turn_tool_calls)}")
                         reset_thought_progress()
                         tid = update.get("toolCallId")
+                        if tid is not None:
+                            if update.get("status") in ("completed", "failed"):
+                                progress_ctx["tool_calls"].pop(tid, None)
+                            else:
+                                progress_ctx["tool_calls"][tid] = _merge_tool_call_state(
+                                    progress_ctx["tool_calls"].get(tid), update
+                                )
+                                if len(progress_ctx["tool_calls"]) > 256:
+                                    progress_ctx["tool_calls"].pop(
+                                        next(iter(progress_ctx["tool_calls"])), None
+                                    )
                         is_step_tool = (
                             (tid is not None and tid in progress_ctx["step_tool_ids"])
                             or _is_steps_tool_call(update)
