@@ -24,6 +24,7 @@ function setDraftImages(key,items){
       draftUpdatedAt.delete(key)
     }
   }
+  if(typeof syncQuickNewChatDiscard==='function')syncQuickNewChatDiscard()
   if(typeof renderTree==='function')renderTree()
 }
 

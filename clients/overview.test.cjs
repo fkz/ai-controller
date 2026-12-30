@@ -900,3 +900,120 @@ test('shutdown displays server elapsed time and only shows measured verification
   render(container,[])
   assert.equal(container.hidden,true)
 })
+
+test('unsent quick new chats appear as Entwurf or Neu in renderTree, filter by project and search, and discard cleanly',()=>{
+  const makeEl=(tag,text='',cls='')=>({
+    tag,text,cls,hidden:false,disabled:false,dataset:{},attrs:{},children:[],
+    append(...items){this.children.push(...items)},
+    replaceChildren(...items){this.children=items},
+    setAttribute(k,v){this.attrs[k]=v},
+    querySelector(){return this.children.find(b=>b.attrs['aria-pressed']==='true')},
+    focus(){},scrollIntoView(){}
+  })
+  const nodes={}
+  const $=id=>nodes[id]??=makeEl('div')
+  $('chatSearch').value=''
+  $('showArchived').checked=false
+  $('prompt').value=''
+  const now=Math.floor(Date.now()/1000)
+  const drafts=new Map([['__new__/draft-1','NixOS Config prüfen']])
+  const draftUpdatedAt=new Map([['__new__/draft-1',now-10]])
+  const draftImages=new Map([['__new__/draft-1',[{id:'img1'}]]])
+  const localCreatedAt=new Map(), actions=new Map(), expanded=new Set()
+  const projects=[
+    {id:'p1',name:'Web',status:'off',chats:[
+      {id:'main',name:'Hauptchat',agent:'codex',lastSeq:2,lastReplyAt:now-200,completedAt:now-200,readThrough:now-200}
+    ]},
+    {id:'p2',name:'Infra',status:'running',chats:[
+      {id:'main',name:'Hauptchat',agent:'antigravity',lastSeq:2,lastReplyAt:now-150,completedAt:now-150,readThrough:now-150}
+    ]}
+  ]
+  const draft1={
+    id:'draft-1',key:'__new__/draft-1',projectId:'p2',auth:'google',model:'gemini-4-neon',effort:'high',
+    permissionMode:'auto',routing:false,problem:'',createdAt:now-40,
+    defaults:{projectId:'auto',auth:'chatgpt',model:'',effort:'',permissionMode:'auto'}
+  }
+  const draft2={
+    id:'draft-2',key:'__new__/draft-2',projectId:'auto',auth:'chatgpt',model:'gpt-5.4',effort:'',
+    permissionMode:'auto',routing:false,problem:'',createdAt:now-30,
+    defaults:{projectId:'auto',auth:'chatgpt',model:'',effort:'',permissionMode:'auto'}
+  }
+  const draftEmpty={
+    id:'draft-3',key:'__new__/draft-3',projectId:'auto',auth:'chatgpt',model:'',effort:'',
+    permissionMode:'auto',routing:false,problem:'',createdAt:now-20,
+    defaults:{projectId:'auto',auth:'chatgpt',model:'',effort:'',permissionMode:'auto'}
+  }
+  const opened=[], discarded=[]
+  const ctx=vm.createContext({
+    $,el:makeEl,agentDisplayName,projects,actions,drafts,draftUpdatedAt,draftImages,localCreatedAt,expanded,
+    AUTH_BY_VALUE:{
+      chatgpt:{value:'chatgpt',agent:'codex'},
+      google:{value:'google',agent:'antigravity'}
+    },
+    steps:{sending:'sending'},
+    current:null,
+    composingNewChat:false,
+    quickNewChat:draft1,
+    quickNewChats:[draft1,draft2,draftEmpty],
+    chatId:()=>'main',
+    draftKey:()=>ctx.composingNewChat?(ctx.quickNewChat?.key||'__new__'):ctx.current+'/main',
+    select(){},
+    newChat(){},
+    openQuickNewChat(opts){opened.push(opts)},
+    discardQuickNewChat(id){discarded.push(id)},
+    stamp(node,time){node.append(makeEl('time','t:'+time))}
+  })
+  const slice=source.slice(source.indexOf('let projectFilter=null'),source.indexOf('const DEFAULT_PLACEHOLDER'))
+  vm.runInContext(slice,ctx)
+
+  // Inactive untouched draft-3 is omitted; draft-1 shows as Entwurf and draft-2 (customized model) as Neu.
+  ctx.renderTree()
+  const openSection=$('list').children[0]
+  assert.equal(openSection.children[0].text,'Offene Chats')
+  assert.equal(openSection.children[1].text,'2')
+  const row1=openSection.children[2]
+  assert.equal(row1.cls,'fresh-chat')
+  assert.equal(row1.children[0].children[0].text,'NixOS Config prüfen')
+  assert.equal(row1.children[0].children[1].text,'Infra · Antigravity · gemini-4-neon · 1 Bild')
+  assert.equal(row1.children[0].children[2].text,'Entwurf')
+  assert.equal(row1.children[0].children[2].cls,'draft')
+  assert.equal(row1.children[1].text,'Entfernen')
+
+  const row2=openSection.children[3]
+  assert.equal(row2.cls,'fresh-chat')
+  assert.equal(row2.children[0].children[0].text,'Neuer Chat')
+  assert.equal(row2.children[0].children[1].text,'Projekt automatisch · Codex · gpt-5.4')
+  assert.equal(row2.children[0].children[2].text,'Neu')
+
+  // Clicking opens the specific draft; Entfernen discards it.
+  row1.children[0].onclick()
+  row2.children[1].onclick()
+  assert.deepEqual(structuredClone(opened),[{draftId:'draft-1'}])
+  assert.deepEqual(discarded,['draft-2'])
+
+  // While actively composing untouched draft-3, it appears as selected Neu in the sidebar.
+  ctx.composingNewChat=true
+  ctx.quickNewChat=draftEmpty
+  ctx.renderTree()
+  const openWhileComposing=$('list').children[0]
+  assert.equal(openWhileComposing.children[1].text,'3')
+  const activeEmptyRow=openWhileComposing.children[3]
+  assert.equal(activeEmptyRow.children[0].cls,'active')
+  assert.equal(activeEmptyRow.children[0].attrs['aria-current'],'true')
+  ctx.composingNewChat=false
+
+  // Project filter Infra keeps draft-1 (targets Infra) and hides auto draft-2.
+  $('activeProjects').children[0].onclick()
+  const filteredOpen=$('list').children[0]
+  assert.equal(filteredOpen.children[1].text,'1')
+  assert.equal(filteredOpen.children[2].children[0].children[0].text,'NixOS Config prüfen')
+  assert.equal(filteredOpen.children[2].children[0].children[1].text,'Antigravity · gemini-4-neon · 1 Bild')
+
+  // Search matches quick draft body text even when no server chat matches.
+  $('allProjects').onclick()
+  $('chatSearch').value='nixos config'
+  ctx.renderTree()
+  const searchOpen=$('list').children[0]
+  assert.equal(searchOpen.children[1].text,'1')
+  assert.equal(searchOpen.children[2].children[0].children[0].text,'NixOS Config prüfen')
+})

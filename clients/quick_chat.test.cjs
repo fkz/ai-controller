@@ -347,3 +347,177 @@ for(const phase of ['upload','boot','working','failed move during upload']){
       permissionMode:'auto',model:'model',supportsQuestions:true,images:['right-image'],requestId:sent[0].body.requestId})
   })
 }
+
+test('unsent quick new chats preserve project, auth, model, effort, permission mode, text and images across navigation',()=>{
+  const nodes={}
+  const $=id=>nodes[id]??=makeNode(
+    ['chatAuth','model','effort','permissionMode','method','moveTargetProject','defaultChatAuth','defaultChatModel','defaultChatEffort','routerAuth','routerModel'].includes(id)?'select':'div'
+  )
+  $('permissionMode').options=[
+    {text:'Auto (mit Prüfung)',value:'auto'},
+    {text:'Alles erlauben (VM)',value:'bypass'}
+  ]
+  const projects=[
+    {id:'p1',name:'Web',description:'Frontend',auth:'chatgpt',chats:[{id:'main',name:'Hauptchat',agent:'codex'}]},
+    {id:'p2',name:'Infra',description:'NixOS Server',auth:'google',chats:[{id:'main',name:'Hauptchat',agent:'antigravity'}]}
+  ]
+  const context=vm.createContext({
+    $,
+    Option:function(text,value){return {text,value}},
+    el:(tag,text='',cls='')=>makeNode(tag,text,cls),
+    document:{
+      body:{classList:{remove(){},toggle(){}}},
+      createTextNode:t=>({textContent:t})
+    },
+    innerWidth:1024,
+    config:{url:'https://srv'},
+    projects,actions:new Map(),listRequest:null,
+    current:'p1',
+    composingNewChat:false,
+    managedProjects:false,
+    files:false,usage:false,secretsTab:false,scriptsTab:false,
+    newChatSettings:{defaultAuth:'chatgpt',defaultModel:'gpt-5.4',defaultEffort:'high',routerAuth:null,routerModel:null},
+    resolvedRouter:null,
+    quickNewChat:{projectId:'auto',auth:null,model:'',effort:'',permissionMode:'auto',routing:false,problem:''},
+    quickNewChats:[],
+    quickNewChatSeq:0,
+    availableAuths:['chatgpt','google'],
+    AUTH_BY_VALUE:{
+      chatgpt:{value:'chatgpt',agent:'codex',label:'Codex · ChatGPT-Abo',title:'Codex'},
+      google:{value:'google',agent:'antigravity',label:'Antigravity · Google-Abo',title:'Antigravity'}
+    },
+    authOptionsFor:()=>[
+      {value:'chatgpt',agent:'codex',label:'Codex · ChatGPT-Abo',title:'Codex'},
+      {value:'google',agent:'antigravity',label:'Antigravity · Google-Abo',title:'Antigravity'}
+    ],
+    shortAuthLabel:o=>o.title,
+    authLabel:v=>v,
+    defaultAuthFor:p=>p.auth,
+    effortNames:{low:'Niedrig',medium:'Mittel',high:'Hoch'},
+    models:['gpt-5.4','gpt-5.4-mini'],
+    catalog:{'gpt-5.4':['low','medium','high'],'gpt-5.4-mini':['low']},
+    agyCatalogs:{google:{'gemini-4-neon':['low','medium','high'],'gemini-4-hydrogen':['low']}},
+    agyModelRequests:new Map(),
+    account:{state:'connected'},
+    googleState:'connected',
+    drafts:new Map(),
+    draftUpdatedAt:new Map(),
+    draftImages:new Map(),
+    localCreatedAt:new Map(),
+    choices:new Map(),
+    modeChoices:new Map(),
+    recentRouteNotices:new Map(),
+    historyCache:{reset(){}},
+    window:{},
+    chatId:()=>'main',
+    draftKey:()=>context.composingNewChat?(context.quickNewChat?.key||'__new__'):context.current+'/main',
+    project:()=>projects.find(p=>p.id===context.current),
+    selectedChat:()=>projects.find(p=>p.id===context.current)?.chats[0],
+    setDraft(k,v){
+      if(v){context.drafts.set(k,v);if(v.trim())context.draftUpdatedAt.set(k,Date.now()/1000)}
+      else{context.drafts.delete(k);if(!context.draftImages.get(k)?.length)context.draftUpdatedAt.delete(k)}
+    },
+    setDraftImages(k,v){if(v.length)context.draftImages.set(k,v);else context.draftImages.delete(k)},
+    renderChatActions(){},
+    renderProgressStep(){},
+    updateTurnActions(){},
+    syncProjectAuthOptions(){},
+    loadModels(){},
+    loadAntigravityModels(){},
+    googleAccount:async()=>{},
+    manageLogin(){},
+    refreshList(){},
+    alert(){},
+    renderTree(){},
+    select(pid){
+      if(context.current||context.composingNewChat)context.setDraft(context.draftKey(),$('prompt').value)
+      if(context.composingNewChat)context.pruneEmptyQuickNewChats(null)
+      context.composingNewChat=false
+      context.current=pid??null
+      $('prompt').value=context.current?(context.drafts.get(context.draftKey())||''):''
+    },
+    render(){if(context.composingNewChat)context.renderQuickNewChat()}
+  })
+  const permSlice=source.slice(source.indexOf("$('permissionMode').onchange="),source.indexOf('let models='))
+  const modelSlice=source.slice(source.indexOf("$('model').onchange="),source.indexOf("let account={state:'disconnected'}"))
+  const authChangeSlice=source.slice(source.indexOf("$('chatAuth').onchange="),source.indexOf("$('editChat').onclick="))
+  const quickSlice=source.slice(source.indexOf("$('newProject').onclick="),source.indexOf('async function action('))
+  vm.runInContext(permSlice+modelSlice+authChangeSlice+quickSlice,context)
+
+  // Start draft 1 and customize project, auth, model, effort, permissionMode, text, and image.
+  context.openQuickNewChat()
+  const draft1=context.quickNewChat
+  const sel1=$('feed').children[0].children.find(c=>c.className==='new-chat-field').children[1]
+  sel1.value='p2'
+  sel1.onchange()
+  $('chatAuth').value='google'
+  $('chatAuth').onchange()
+  $('model').value='gemini-4-neon'
+  $('model').onchange()
+  $('effort').value='high'
+  $('effort').onchange()
+  $('permissionMode').value='bypass'
+  $('permissionMode').onchange()
+  $('prompt').value='NixOS Config prüfen'
+  context.setDraft(context.draftKey(),$('prompt').value)
+  context.setDraftImages(context.draftKey(),[{id:'img1',name:'shot.png'}])
+
+  // Switch away to an existing chat -> draft 1 stays stored.
+  context.select('p1')
+  assert.equal(context.composingNewChat,false)
+  assert.equal(context.quickNewChats.length,1)
+
+  // Clicking "Neuer Chat" opens a fresh draft 2 without clobbering draft 1.
+  context.openQuickNewChat()
+  const draft2=context.quickNewChat
+  assert.notEqual(draft2.id,draft1.id)
+  assert.equal(draft2.projectId,'auto')
+  assert.equal(draft2.auth,'chatgpt')
+  assert.equal(draft2.model,'gpt-5.4')
+  assert.equal($('prompt').value,'')
+  assert.equal(context.quickNewChats.length,2)
+
+  // Leaving untouched empty draft 2 prunes draft 2 while keeping draft 1.
+  context.select('p1')
+  assert.deepEqual(context.quickNewChats.map(d=>d.id),[draft1.id])
+
+  // Re-opening draft 1 restores every field: project, auth, model, effort, permissionMode, text and images.
+  context.openQuickNewChat({draftId:draft1.id})
+  assert.equal(context.quickNewChat.id,draft1.id)
+  const restoredSel=$('feed').children[0].children.find(c=>c.className==='new-chat-field').children[1]
+  assert.equal(restoredSel.value,'p2')
+  assert.equal($('chatAuth').value,'google')
+  assert.equal($('model').value,'gemini-4-neon')
+  assert.equal($('effort').value,'high')
+  assert.equal($('permissionMode').value,'bypass')
+  assert.equal($('prompt').value,'NixOS Config prüfen')
+  assert.equal(context.draftImages.get(draft1.key).length,1)
+
+  // A new chat with customized project/model (and no text yet) is also preserved as "Neu" on leave.
+  context.openQuickNewChat()
+  const draft3=context.quickNewChat
+  const sel3=$('feed').children[0].children.find(c=>c.className==='new-chat-field').children[1]
+  sel3.value='p1'
+  sel3.onchange()
+  $('model').value='gpt-5.4-mini'
+  $('model').onchange()
+  context.select()
+  assert.deepEqual(context.quickNewChats.map(d=>d.id),[draft1.id,draft3.id])
+  context.openQuickNewChat({draftId:draft3.id})
+  assert.equal(context.quickNewChat.projectId,'p1')
+  assert.equal($('model').value,'gpt-5.4-mini')
+  assert.equal($('prompt').value,'')
+
+  // Discarding draft 1 cleans up its state and keeps draft 3.
+  context.discardQuickNewChat(draft1.id)
+  assert.deepEqual(context.quickNewChats.map(d=>d.id),[draft3.id])
+  assert.equal(context.drafts.has(draft1.key),false)
+  assert.equal(context.draftImages.has(draft1.key),false)
+  assert.equal(context.choices.has(draft1.key),false)
+  assert.equal(context.modeChoices.has(draft1.key),false)
+
+  // Discarding the currently viewed draft exits compose mode cleanly.
+  context.discardQuickNewChat(draft3.id)
+  assert.equal(context.quickNewChats.length,0)
+  assert.equal(context.composingNewChat,false)
+})

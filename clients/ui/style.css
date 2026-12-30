@@ -723,7 +723,7 @@ article.you .message-images:first-child{margin-top:0}
 .new-chat-field{text-align:left;margin:4px 0 0}
 .new-chat-field select{margin-top:6px}
 .new-chat-routing-hint{font-size:12px;color:var(--mute);text-align:left}
-.new-chat-extra-actions{display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:4px}
+.new-chat-extra-actions,.new-chat-discard{display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:4px}
 .new-chat-secondary{font-size:13px;padding:7px 12px;background:var(--bg);color:var(--mute)}
 .new-chat-secondary:hover{color:#182026;background:var(--panel)}
 #newVoiceChat{color:var(--accent);background:#e4f4ee;border-color:#8ccbb7}

@@ -202,13 +202,19 @@ $('model').onchange=()=>{
     quickNewChat.effort=''
     const a=quickNewChat.auth
     renderModels({auth:a,agent:AUTH_BY_VALUE[a]?.agent||'codex',model:quickNewChat.model||null,effort:null,models:[],efforts:{}},quickNewChat.routing)
+    if(typeof syncQuickNewChatDiscard==='function')syncQuickNewChatDiscard()
+    if(typeof renderTree==='function')renderTree()
     return
   }
   renderModels({...project(),...selectedChat()},false)
 }
 $('effort').onchange=()=>{
   choices.set(draftKey(),{model:$('model').value,effort:$('effort').value})
-  if(typeof composingNewChat!=='undefined'&&composingNewChat)quickNewChat.effort=$('effort').value
+  if(typeof composingNewChat!=='undefined'&&composingNewChat){
+    quickNewChat.effort=$('effort').value
+    if(typeof syncQuickNewChatDiscard==='function')syncQuickNewChatDiscard()
+    if(typeof renderTree==='function')renderTree()
+  }
 }
 const effortNames={off:'Aus',none:'Keine',minimal:'Minimal',low:'Niedrig',medium:'Mittel',high:'Hoch',xhigh:'Sehr hoch',extra:'Extra',max:'Maximal'}
 function renderModels(p,busy){
@@ -310,6 +316,7 @@ function renderChatAuth(p,chat,busy){
 let seq = 0, config, projects = [], current, files = false, secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
 let managedProjects=false, newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null,shareChatContext:false}, resolvedRouter=null
 let composingNewChat=false, quickNewChat={projectId:'auto',auth:null,model:'',effort:'',permissionMode:'auto',routing:false,problem:''}
+let quickNewChats=[], quickNewChatSeq=0
 const recentRouteNotices=new Map()
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
 const slowLimit=1000, runningRequests=new Set()
@@ -540,7 +547,7 @@ const project=()=>projects.find(p=>p.id===current)
 $('backToList').onclick=()=>select()
 const selectedChats=new Map()
 const chatId=()=>selectedChats.get(current)||'main'
-const draftKey=()=>composingNewChat?'__new__':current+'/'+chatId()
+const draftKey=()=>composingNewChat?(quickNewChat?.key||'__new__'):current+'/'+chatId()
 const expanded=new Set()
 const selectedChat=()=>project()?.chats?.find(c=>c.id===chatId())
 let chatProject, editingChat
@@ -674,7 +681,7 @@ $('chatAuth').onchange=()=>{
     quickNewChat.auth=val
     quickNewChat.model=''
     quickNewChat.effort=''
-    choices.delete('__new__')
+    choices.delete(draftKey())
     if((val==='google'||val==='gemini-api-key'||val==='mistral'||val==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(val)
     render()
     return
@@ -726,6 +733,7 @@ $('regenTitle').onclick=async()=>{
 function select(id,cid) {
   window.cancelDictation?.()
   if(current||composingNewChat) setDraft(draftKey(),$('prompt').value)
+  if(composingNewChat&&typeof pruneEmptyQuickNewChats==='function')pruneEmptyQuickNewChats(null)
   composingNewChat=false
   current=id
   if(id)expanded.add(id)
@@ -923,7 +931,10 @@ function isNewChat(c){
   return !c?.archived&&!c?.lastReplyAt&&!c?.completedAt&&!(c?.lastSeq>0)
 }
 function draftTextFor(key){
-  if(typeof current!=='undefined'&&current&&typeof chatId==='function'&&key===current+'/'+chatId()){
+  const activeKey=(typeof composingNewChat!=='undefined'&&composingNewChat)
+    ?(typeof draftKey==='function'?draftKey():(typeof quickNewChat!=='undefined'&&quickNewChat?.key||'__new__'))
+    :(typeof current!=='undefined'&&current&&typeof chatId==='function'?current+'/'+chatId():null)
+  if(activeKey&&key===activeKey){
     const input=typeof $==='function'?$('prompt'):null
     if(input&&typeof input.value==='string')return input.value
   }
@@ -996,14 +1007,19 @@ function isOldReadChat(p,c,now=Date.now()/1000){
   const activity=chatActivityAt(c,p?.id)
   return activity>0&&now-activity>OLD_CHAT_AGE
 }
-function chatButton({p,c,rank,label,attention,draft},match,query,showProject=false){
-  const selected=p.id===current&&c.id===chatId()
+function chatButton({p,c,rank,label,attention,draft,quickDraft},match,query,showProject=false){
+  const selected=quickDraft
+    ?(typeof composingNewChat!=='undefined'&&composingNewChat&&typeof quickNewChat!=='undefined'&&quickNewChat?.id===quickDraft.id)
+    :(p.id===current&&c.id===chatId())
   const button=el('button','',selected?'active':'')
   if(selected)button.setAttribute('aria-current','true')
   button.dataset.rank=rank
   button.append(el('span',c.name,'chat-name'))
-  const meta=el('span',(showProject?p.name+' · ':'')+agentDisplayName(c.agent),'meta')
-  if(Number.isFinite(c.lastReplyAt)){
+  const metaText=quickDraft&&typeof quickNewChatMeta==='function'
+    ?quickNewChatMeta(quickDraft,p,showProject)
+    :(showProject?p.name+' · ':'')+agentDisplayName(c.agent)
+  const meta=el('span',metaText,'meta')
+  if(!quickDraft&&Number.isFinite(c.lastReplyAt)){
     meta.append(' · ')
     stamp(meta,c.lastReplyAt)
   }
@@ -1025,7 +1041,9 @@ function chatButton({p,c,rank,label,attention,draft},match,query,showProject=fal
   }
   const badgeClass=attention?'waiting':draft?'draft':''
   if(label)button.append(el('time',label,badgeClass))
-  button.onclick=()=>select(p.id,c.id)
+  button.onclick=quickDraft
+    ?()=>openQuickNewChat({draftId:quickDraft.id})
+    :()=>select(p.id,c.id)
   return button
 }
 function visibleProjects(projects,query,showArchived,messageMatches,showOlder=false,now=Date.now()/1000){
@@ -1254,6 +1272,64 @@ function appendReadProjects(content,matches,renderChatButton){
     }
   }
 }
+const AUTO_PROJECT={id:'__new__',name:'Automatisch'}
+function hasQuickDraftContent(draft){
+  if(!draft?.key)return false
+  return Boolean(draftTextFor(draft.key).trim())||hasDraftImagesFor(draft.key)
+}
+function isQuickDraftCustomized(draft){
+  if(!draft?.defaults)return false
+  const d=draft.defaults
+  return draft.projectId!==d.projectId
+    ||draft.auth!==d.auth
+    ||(draft.model||'')!==(d.model||'')
+    ||(draft.effort||'')!==(d.effort||'')
+    ||(draft.permissionMode||'auto')!==(d.permissionMode||'auto')
+}
+function isQuickDraftMeaningful(draft){
+  if(!draft)return false
+  return Boolean(draft.routing||hasQuickDraftContent(draft)||isQuickDraftCustomized(draft))
+}
+function quickNewChatTitle(draft){
+  const text=draftTextFor(draft.key).replace(/\s+/g,' ').trim()
+  if(!text)return 'Neuer Chat'
+  return text.length>56?text.slice(0,55)+'…':text
+}
+function quickNewChatMeta(draft,p,showProject=true){
+  const proj=draft.projectId&&draft.projectId!=='auto'
+    ?(projects.find(pr=>pr.id===draft.projectId)||(p&&p.id!=='__new__'?p:null))
+    :null
+  const imgCount=typeof draftImages!=='undefined'?(draftImages.get(draft.key)?.length||0):0
+  const imgPart=imgCount?(imgCount===1?'1 Bild':imgCount+' Bilder'):''
+  if(draft.auth==='auto'){
+    if(showProject&&!proj)return ['Projekt & Modell automatisch',imgPart].filter(Boolean).join(' · ')
+    return [showProject?proj.name:'','Modell automatisch',imgPart].filter(Boolean).join(' · ')
+  }
+  const agent=(typeof AUTH_BY_VALUE!=='undefined'&&AUTH_BY_VALUE[draft.auth]?.agent)||'codex'
+  const projectPart=showProject?(proj?proj.name:'Projekt automatisch'):''
+  return [projectPart,agentDisplayName(agent),draft.model||'',imgPart].filter(Boolean).join(' · ')
+}
+function quickNewChatRow(draft){
+  const proj=draft.projectId&&draft.projectId!=='auto'
+    ?projects.find(pr=>pr.id===draft.projectId)||null
+    :null
+  const p=proj||AUTO_PROJECT
+  const hasContent=hasQuickDraftContent(draft)
+  const active=Boolean(draft.routing)
+  const rank=active?3:hasContent?0:1
+  const label=active?(draft.projectId==='auto'||draft.auth==='auto'?'Passendes Projekt wird gewählt':'Chat wird erstellt'):hasContent?'Entwurf':'Neu'
+  const draftAt=rank===0&&typeof draftUpdatedAt!=='undefined'?(draftUpdatedAt.get(draft.key)||draft.createdAt||0):0
+  const agent=draft.auth==='auto'?'codex':((typeof AUTH_BY_VALUE!=='undefined'&&AUTH_BY_VALUE[draft.auth]?.agent)||'codex')
+  const c={
+    id:draft.id,
+    name:quickNewChatTitle(draft),
+    agent,
+    createdAt:draft.createdAt||0,
+    lastReplyAt:null,
+    lastSeq:0
+  }
+  return {p,c,rank,label,draft:rank===0,attention:false,active,draftAt,quickDraft:draft}
+}
 function renderTree(){
   const stoppingProjects=projects.filter(p=>p.shutdown)
   renderShutdown($('shutdownList'),stoppingProjects.filter(p=>p.id!==current))
@@ -1273,8 +1349,29 @@ function renderTree(){
   const ordered=visibleProjects(selected?[selected]:projects,query,showArchived,activeMatches,showOlder)
   const groups=ordered.map(p=>p.chats
     .map(c=>chatRow(p,c)).sort(compareChats))
+  const quickList=typeof quickNewChats!=='undefined'?quickNewChats:[]
+  const activeQuickId=(typeof composingNewChat!=='undefined'&&composingNewChat&&typeof quickNewChat!=='undefined')?(quickNewChat?.id||null):null
+  const quickRows=quickList
+    .filter(draft=>{
+      const isActive=activeQuickId!==null&&draft.id===activeQuickId
+      if(!isActive&&!isQuickDraftMeaningful(draft))return false
+      const proj=draft.projectId&&draft.projectId!=='auto'?projects.find(pr=>pr.id===draft.projectId)||null:null
+      if(selected&&(!proj||proj.id!==selected.id))return false
+      if(query){
+        const title=quickNewChatTitle(draft)
+        const text=draftTextFor(draft.key)
+        const meta=quickNewChatMeta(draft,proj||AUTO_PROJECT,true)
+        const hay=(title+' '+meta+' '+text+' '+(proj?.name||'Automatisch')).toLowerCase()
+        if(!hay.includes(query))return false
+      }
+      return true
+    })
+    .map(quickNewChatRow)
   const matchFor=(p,c)=>activeMatches?.get(p.id+'/'+c.id)||null
-  const signature=JSON.stringify([projectFilter,groupMore,$('newVoiceChat')?.hidden,query,showArchived,showOlder,searching,current,chatId(),[...expanded],[...actions.keys()],
+  const signature=JSON.stringify([projectFilter,groupMore,$('newVoiceChat')?.hidden,query,showArchived,showOlder,searching,current,chatId(),activeQuickId,[...expanded],[...actions.keys()],
+    quickRows.map(({p,c,rank,label,draft,active,draftAt,quickDraft})=>[
+      c.id,p.id,p.name,c.name,quickNewChatMeta(quickDraft,p,!selected),rank,label,draft,active,draftAt,Boolean(quickDraft.routing)
+    ]),
     ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,p.hiddenOlder||0,p.olderCount||0,groups[i].map(({c,rank,label,draft,attention,active})=>{
       const m=matchFor(p,c)
       return [c.id,c.name,c.agent,c.lastReplyAt,rank,label,draft,attention,active,m?.count||0,m?.snippet||'']
@@ -1283,14 +1380,25 @@ function renderTree(){
   list.dataset.signature=signature
   summary.hidden=true
   summary.replaceChildren()
-  if(query&&!ordered.length){
+  if(query&&!ordered.length&&!quickRows.length){
     list.replaceChildren(el('p',searching?'Suche in Nachrichten …':'Keine Chats gefunden.'))
     return
   }
   const groupReadByProject=groupMore&&!selected&&!query
   const renderChatButton=row=>{
-    const {p,c}=row
-    const button=chatButton(row,matchFor(p,c),query,!selected&&!(row.rank===5&&groupReadByProject))
+    const {p,c,quickDraft}=row
+    const button=chatButton(row,quickDraft?null:matchFor(p,c),query,!selected&&!(row.rank===5&&groupReadByProject))
+    if(quickDraft){
+      if(quickDraft.routing)return button
+      const wrapper=el('div','','fresh-chat')
+      const remove=el('button','Entfernen')
+      remove.type='button'
+      remove.title='Entwurf verwerfen'
+      remove.setAttribute('aria-label',c.name+' verwerfen')
+      remove.onclick=()=>discardQuickNewChat(quickDraft.id)
+      wrapper.append(button,remove)
+      return wrapper
+    }
     if(row.rank!==1)return button
     const wrapper=el('div','','fresh-chat')
     const remove=el('button','Entfernen')
@@ -1300,7 +1408,7 @@ function renderTree(){
     wrapper.append(button,remove)
     return wrapper
   }
-  const rows=groups.flat().sort(compareChats)
+  const rows=[...quickRows,...groups.flat()].sort(compareChats)
   const totalHiddenOlder=ordered.reduce((sum,p)=>sum+(p.hiddenOlder||0),0)
   const totalOlder=ordered.reduce((sum,p)=>sum+(p.olderCount||0),0)
   const specs=[
@@ -1472,6 +1580,7 @@ $('prompt').oninput=()=>{
     else drafts.delete(draftKey())
   }
   updateTurnActions()
+  if(typeof syncQuickNewChatDiscard==='function')syncQuickNewChatDiscard()
   if(typeof renderTree==='function')renderTree()
 }
 
@@ -5777,6 +5886,8 @@ async function connect(credentials){
     $('connection').close()
     current=null
     if(typeof composingNewChat!=='undefined')composingNewChat=false
+    if(typeof quickNewChats!=='undefined')quickNewChats=[]
+    if(typeof quickNewChat!=='undefined')quickNewChat={projectId:'auto',auth:null,model:'',effort:'',permissionMode:'auto',routing:false,problem:''}
     if(typeof managedProjects!=='undefined')managedProjects=false
     if(typeof newChatSettings!=='undefined')newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null,shareChatContext:false}
     if(typeof resolvedRouter!=='undefined')resolvedRouter=null
@@ -5842,7 +5953,93 @@ function openCreateProjectDialog(){
   $('create').showModal()
   $('name').focus()
 }
-function openQuickNewChat({voice=false}={}){
+function quickDraftStore(){
+  if(typeof quickNewChats==='undefined')quickNewChats=[]
+  return quickNewChats
+}
+function quickDraftNextId(){
+  if(typeof quickNewChatSeq==='undefined')quickNewChatSeq=0
+  return 'draft-'+(++quickNewChatSeq)
+}
+function quickDraftMeaningful(draft){
+  if(!draft)return false
+  if(typeof isQuickDraftMeaningful==='function')return isQuickDraftMeaningful(draft)
+  const k=draft.key||'__new__'
+  const hasText=typeof drafts!=='undefined'&&Boolean((drafts.get(k)||'').trim())
+  const hasImg=typeof draftImages!=='undefined'&&Boolean(draftImages.get(k)?.length)
+  const d=draft.defaults
+  const custom=Boolean(d&&(draft.projectId!==d.projectId||draft.auth!==d.auth||(draft.model||'')!==(d.model||'')||(draft.effort||'')!==(d.effort||'')||(draft.permissionMode||'auto')!==(d.permissionMode||'auto')))
+  return Boolean(draft.routing||hasText||hasImg||custom)
+}
+function defaultQuickNewChatState(){
+  const pref=newChatSettings||{}
+  const defaultAuth=pref.defaultAuth==='auto'
+    ?'auto'
+    :(pref.defaultAuth&&availableAuths.includes(pref.defaultAuth)?pref.defaultAuth:(availableAuths[0]||'chatgpt'))
+  const defaultModel=defaultAuth!=='auto'&&pref.defaultAuth===defaultAuth?(pref.defaultModel||''):''
+  const defaultEffort=defaultModel?(pref.defaultEffort||''):''
+  const projectId=projects.length>1?'auto':projects[0].id
+  return {projectId,auth:defaultAuth,model:defaultModel,effort:defaultEffort,permissionMode:'auto'}
+}
+function createQuickNewChat(){
+  const defaults=defaultQuickNewChatState()
+  const id=quickDraftNextId()
+  const draft={
+    id,
+    key:'__new__/'+id,
+    ...defaults,
+    routing:false,
+    problem:'',
+    createdAt:Date.now()/1000,
+    defaults:{...defaults}
+  }
+  quickDraftStore().push(draft)
+  return draft
+}
+function removeQuickNewChat(id,key){
+  const list=quickDraftStore()
+  const idx=list.findIndex(d=>d.id===id)
+  const found=idx>=0?list[idx]:null
+  const k=key||found?.key
+  if(idx>=0)list.splice(idx,1)
+  if(k){
+    if(typeof setDraft==='function')setDraft(k,'')
+    else drafts.delete(k)
+    if(typeof setDraftImages==='function')setDraftImages(k,[])
+    else if(typeof draftImages!=='undefined')draftImages.delete(k)
+    choices.delete(k)
+    modeChoices.delete(k)
+  }
+}
+function pruneEmptyQuickNewChats(keepId=null){
+  for(const d of [...quickDraftStore()]){
+    if(d.id===keepId)continue
+    if(!quickDraftMeaningful(d))removeQuickNewChat(d.id,d.key)
+  }
+}
+function syncQuickNewChatDiscard(){
+  if(typeof composingNewChat==='undefined'||!composingNewChat)return
+  const wrap=$('newChatDiscard')
+  if(!wrap)return
+  wrap.hidden=Boolean(quickNewChat?.routing)||!quickDraftMeaningful(quickNewChat)
+}
+function discardQuickNewChat(id){
+  const draft=quickDraftStore().find(d=>d.id===id)
+  if(!draft||draft.routing)return
+  const wasViewing=composingNewChat&&quickNewChat?.id===id
+  if(wasViewing)window.cancelDictation?.()
+  removeQuickNewChat(draft.id,draft.key)
+  if(wasViewing){
+    composingNewChat=false
+    quickNewChat={projectId:'auto',auth:null,model:'',effort:'',permissionMode:'auto',routing:false,problem:''}
+    $('prompt').value=''
+    if(typeof select==='function')select()
+    else render()
+  }else{
+    render()
+  }
+}
+function openQuickNewChat({voice=false,draftId=null}={}){
   if(!config)return
   if(!projects.length){
     if(!managedProjects)openCreateProjectDialog()
@@ -5851,29 +6048,29 @@ function openQuickNewChat({voice=false}={}){
   }
   window.cancelDictation?.()
   if(current||composingNewChat)setDraft(draftKey(),$('prompt').value)
+  const list=quickDraftStore()
+  let target=draftId?list.find(d=>d.id===draftId):null
+  if(!target&&!draftId){
+    if(composingNewChat&&quickNewChat&&list.includes(quickNewChat)&&!quickDraftMeaningful(quickNewChat)){
+      target=quickNewChat
+    }else{
+      target=createQuickNewChat()
+    }
+  }
+  if(!target)return
+  pruneEmptyQuickNewChats(target.id)
   current=null
   composingNewChat=true
   files=secretsTab=scriptsTab=false
-  const pref=newChatSettings||{}
-  const defaultAuth=pref.defaultAuth==='auto'
-    ?'auto'
-    :(pref.defaultAuth&&availableAuths.includes(pref.defaultAuth)?pref.defaultAuth:(availableAuths[0]||'chatgpt'))
-  const defaultModel=defaultAuth!=='auto'&&pref.defaultAuth===defaultAuth?(pref.defaultModel||''):''
-  const defaultEffort=defaultModel?(pref.defaultEffort||''):''
-  quickNewChat={
-    projectId:projects.length>1?'auto':projects[0].id,
-    auth:defaultAuth,
-    model:defaultModel,
-    effort:defaultEffort,
-    permissionMode:'auto',
-    routing:false,
-    problem:''
-  }
-  choices.delete('__new__')
-  if(defaultModel)choices.set('__new__',{model:defaultModel,effort:defaultEffort})
-  modeChoices.delete('__new__')
-  $('prompt').value=drafts.get('__new__')||''
-  if((defaultAuth==='google'||defaultAuth==='gemini-api-key'||defaultAuth==='mistral'||defaultAuth==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(defaultAuth)
+  quickNewChat=target
+  const key=draftKey()
+  choices.delete(key)
+  if(target.model||target.effort)choices.set(key,{model:target.model||'',effort:target.effort||''})
+  if(target.permissionMode&&target.permissionMode!=='auto')modeChoices.set(key,target.permissionMode)
+  else modeChoices.delete(key)
+  $('prompt').value=drafts.get(key)||''
+  const auth=target.auth
+  if((auth==='google'||auth==='gemini-api-key'||auth==='mistral'||auth==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(auth)
   document.body.classList.remove('drawer')
   if(typeof notifier!=='undefined'&&notifier)notifier.activeChanged(null,null,false)
   render()
@@ -5914,6 +6111,7 @@ function renderQuickNewChat(){
   const feed=$('feed')
   const cardSig=JSON.stringify([
     projects.map(pr=>[pr.id,pr.name,pr.description||'']),
+    quickNewChat.id||'',
     quickNewChat.projectId,quickNewChat.routing,quickNewChat.problem,managedProjects
   ])
   if(feed.dataset.newChatSig!==cardSig||!feed.querySelector?.('.new-chat-card')){
@@ -5935,7 +6133,7 @@ function renderQuickNewChat(){
       sel.append(new Option(label,pr.id))
     }
     sel.value=quickNewChat.projectId
-    sel.onchange=()=>{quickNewChat.projectId=sel.value;renderQuickNewChat()}
+    sel.onchange=()=>{quickNewChat.projectId=sel.value;renderQuickNewChat();if(typeof renderTree==='function')renderTree()}
     field.append(sel)
     card.append(field)
     const hintText=quickNewChat.projectId==='auto'
@@ -5946,6 +6144,17 @@ function renderQuickNewChat(){
       const err=el('div',quickNewChat.problem,'inline-error')
       err.setAttribute('role','alert')
       card.append(err)
+    }
+    if(quickNewChat.id){
+      const discardWrap=el('div','','new-chat-discard')
+      discardWrap.id='newChatDiscard'
+      discardWrap.hidden=Boolean(quickNewChat.routing)||!quickDraftMeaningful(quickNewChat)
+      const discardBtn=el('button','Entwurf verwerfen','new-chat-secondary')
+      discardBtn.type='button'
+      discardBtn.disabled=quickNewChat.routing
+      discardBtn.onclick=()=>discardQuickNewChat(quickNewChat.id)
+      discardWrap.append(discardBtn)
+      card.append(discardWrap)
     }
     if(!managedProjects){
       const extra=el('div','','new-chat-extra-actions')
@@ -5958,6 +6167,7 @@ function renderQuickNewChat(){
     }
     feed.replaceChildren(card)
   }
+  syncQuickNewChatDiscard()
 
   // Composer auth/model/effort/permissionMode controls
   const authMenu=$('chatAuth')
@@ -6011,16 +6221,20 @@ function renderQuickNewChat(){
       :'Neuer Chat in „'+(projects.find(pr=>pr.id===quickNewChat.projectId)?.name||'')+'“.'
 }
 async function submitQuickNewChat(prompt,attached){
-  if(quickNewChat.routing)return
+  const draft=quickNewChat
+  if(!draft||draft.routing)return
   const origin=config
-  quickNewChat.routing=true
-  quickNewChat.problem=''
+  const draftKeyVal=draftKey()
+  draft.routing=true
+  draft.problem=''
+  const initialProjectId=draft.projectId
+  let targetPid=draft.projectId
+  let chosenAuth=draft.auth
+  let chosenModel=chosenAuth==='auto'?null:($('model').value||draft.model||null)
+  let chosenEffort=chosenAuth==='auto'?null:($('effort').value||draft.effort||null)
+  const chosenPermMode=draft.permissionMode||'auto'
   render()
   try{
-    let targetPid=quickNewChat.projectId
-    let chosenAuth=quickNewChat.auth
-    let chosenModel=chosenAuth==='auto'?null:($('model').value||quickNewChat.model||null)
-    let chosenEffort=chosenAuth==='auto'?null:($('effort').value||quickNewChat.effort||null)
     let routeInfo=null
     if(targetPid==='auto'||chosenAuth==='auto'){
       routeInfo=await request('/route',{
@@ -6043,7 +6257,7 @@ async function submitQuickNewChat(prompt,attached){
       await googleAccount()
       if(config!==origin)return
       if(googleState!=='connected'){
-        quickNewChat.routing=false
+        draft.routing=false
         render()
         $('settings').click()
         $('accountTab').click()
@@ -6054,7 +6268,7 @@ async function submitQuickNewChat(prompt,attached){
       await mistralAccount()
       if(config!==origin)return
       if(mistralState!=='connected'){
-        quickNewChat.routing=false
+        draft.routing=false
         render()
         $('settings').click()
         $('accountTab').click()
@@ -6062,7 +6276,7 @@ async function submitQuickNewChat(prompt,attached){
       }
     }
     if(chosenAuth==='chatgpt'&&account.state!=='connected'){
-      quickNewChat.routing=false
+      draft.routing=false
       render()
       return manageLogin()
     }
@@ -6075,23 +6289,25 @@ async function submitQuickNewChat(prompt,attached){
     localCreatedAt.set(targetPid+'/'+created.id,created.createdAt)
     const latestProj=projects.find(pr=>pr.id===targetPid)||targetProj
     if(!latestProj.chats.some(c=>c.id===created.id))latestProj.chats.push(created)
-    if(routeInfo&&quickNewChat.projectId==='auto'){
+    if(routeInfo&&initialProjectId==='auto'){
       recentRouteNotices.set(targetPid+'/'+created.id,routeInfo)
     }
-    const permMode=(chosenAuth==='google'||chosenAuth==='gemini-api-key'||chosenAuth==='mistral'||chosenAuth==='mistral-api-key')?(quickNewChat.permissionMode||'auto'):undefined
-    if(typeof setDraft==='function')setDraft('__new__','')
-    else drafts.delete('__new__')
-    if(typeof setDraftImages==='function')setDraftImages('__new__',[])
-    choices.delete('__new__')
-    modeChoices.delete('__new__')
-    quickNewChat.routing=false
-    composingNewChat=false
-    select(targetPid,created.id)
-    await action('chat',{prompt,auth:chosenAuth,permissionMode:permMode,model:chosenModel,effort:chosenEffort},attached,{quickStart:true})
+    const permMode=(chosenAuth==='google'||chosenAuth==='gemini-api-key'||chosenAuth==='mistral'||chosenAuth==='mistral-api-key')?chosenPermMode:undefined
+    const stillViewing=composingNewChat&&quickNewChat===draft
+    removeQuickNewChat(draft.id,draftKeyVal)
+    draft.routing=false
+    if(stillViewing){
+      composingNewChat=false
+      select(targetPid,created.id)
+      await action('chat',{prompt,auth:chosenAuth,permissionMode:permMode,model:chosenModel,effort:chosenEffort},attached,{quickStart:true})
+    }else{
+      render()
+      await action('chat',{prompt,auth:chosenAuth,permissionMode:permMode,model:chosenModel,effort:chosenEffort},attached,{quickStart:true,targetProjectId:targetPid,targetChatId:created.id})
+    }
   }catch(err){
     if(config!==origin)return
-    quickNewChat.routing=false
-    quickNewChat.problem=err.message||'Chat konnte nicht erstellt werden.'
+    draft.routing=false
+    draft.problem=err.message||'Chat konnte nicht erstellt werden.'
     render()
   }
 }
@@ -6445,45 +6661,48 @@ function renderSessionRecovery(key){
   $('editRecoveryDraft').onclick=()=>resolve('edit')
   return true
 }
-async function action(method,body={},localImages=[],{retry=false,quickStart=false,keepDraft=false}={}){
-  const p=project()
+async function action(method,body={},localImages=[],{retry=false,quickStart=false,keepDraft=false,targetProjectId=null,targetChatId=null}={}){
+  const p=targetProjectId?projects.find(item=>item.id===targetProjectId):project()
   if(!p)return
   const isChat=method==='chat'
-  const actionKey=isChat?draftKey():method+':'+p.id
+  const cid=targetChatId||chatId()
+  const key=targetProjectId&&targetChatId?targetProjectId+'/'+targetChatId:draftKey()
+  const actionKey=isChat?key:method+':'+p.id
   if(actions.has(actionKey))return
   const task={started:Date.now()/1000,label:{stop:body.discardVm?'VM wird gelöscht …':'Sicherung und Stopp …',start:'VM startet …',chat:''}[method]}
-  const key=draftKey()
   if(isChat){
     body.supportsQuestions=true
-    body.chatId=chatId()
+    body.chatId=cid
     if(!keepDraft){
       if(typeof setDraft==='function')setDraft(key,'')
       else drafts.delete(key)
       if(typeof setDraftImages==='function')setDraftImages(key,[])
-      $('prompt').value=''
+      if(key===draftKey())$('prompt').value=''
     }
     restored.delete(key)
     if(!retry)body.requestId=crypto.getRandomValues(new Uint32Array(4)).join('-')
     Object.assign(task,body,{previewImages:localImages,quickStart})
-    const feed=$('feed')
-    feed.querySelector('.empty')?.remove()
-    const pending=el('article',body.prompt||'','you pending')
-    if(body.prompt)renderMessage(pending)
-    if(localImages.length){
-      const strip=el('div','','message-images')
-      for(const img of localImages){
-        const btn=el('button','','chat-image')
-        btn.type='button'
-        btn.title=img.name||'Bild'
-        btn.append(el('span',img.name||'Bild','chat-image-label'))
-        if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:false})
-        strip.append(btn)
+    if(key===draftKey()){
+      const feed=$('feed')
+      feed.querySelector('.empty')?.remove()
+      const pending=el('article',body.prompt||'','you pending')
+      if(body.prompt)renderMessage(pending)
+      if(localImages.length){
+        const strip=el('div','','message-images')
+        for(const img of localImages){
+          const btn=el('button','','chat-image')
+          btn.type='button'
+          btn.title=img.name||'Bild'
+          btn.append(el('span',img.name||'Bild','chat-image-label'))
+          if(typeof attachChatImage==='function')attachChatImage(btn,{...img,remote:false})
+          strip.append(btn)
+        }
+        pending.append(strip)
       }
-      pending.append(strip)
+      stamp(pending,task.started)
+      feed.append(pending)
+      feed.scrollTop=feed.scrollHeight
     }
-    stamp(pending,task.started)
-    feed.append(pending)
-    feed.scrollTop=feed.scrollHeight
   }
   actions.set(actionKey,task)
   setTimeout(refresh,350)
