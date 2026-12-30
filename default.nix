@@ -49,6 +49,7 @@ let
     mkdir -p "$out"
     cp ${./agy_login.py} "$out/agy_login.py"
     cp ${./vibe_login.py} "$out/vibe_login.py"
+    cp ${./convenience.py} "$out/convenience.py"
     cp ${./account.py} "$out/account.py"
     cp ${./push.py} "$out/push.py"
     cp ${./usage.py} "$out/usage.py"

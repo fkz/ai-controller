@@ -617,7 +617,7 @@ class VibeApiIntegrationTests(unittest.TestCase):
 
         agent_impl = FakeVibeAgent(support_images=True, require_load_before_fork=True)
 
-        with patch.object(worker, "SECRETS", secrets_dir), patch.object(
+        with patch.object(vibe_login, "prompt", return_value="{}"), patch.object(worker, "SECRETS", secrets_dir), patch.object(
             worker, "find", return_value=None
         ), patch.object(
             worker, "create", return_value={"id": 99, "public_net": {"ipv4": {"ip": "127.0.0.1"}}}

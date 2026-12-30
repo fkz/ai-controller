@@ -308,7 +308,7 @@ function renderChatAuth(p,chat,busy){
   menu.disabled=Boolean(busy)||!canEditChatAuth(p,chat)
 }
 let seq = 0, config, projects = [], current, files = false, secretsTab=false, scriptsTab=false, lastView = '', notifier = null, historyCache = null
-let managedProjects=false, newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null}, resolvedRouter=null
+let managedProjects=false, newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null,shareChatContext:false}, resolvedRouter=null
 let composingNewChat=false, quickNewChat={projectId:'auto',auth:null,model:'',effort:'',permissionMode:'auto',routing:false,problem:''}
 const recentRouteNotices=new Map()
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
@@ -5778,7 +5778,7 @@ async function connect(credentials){
     current=null
     if(typeof composingNewChat!=='undefined')composingNewChat=false
     if(typeof managedProjects!=='undefined')managedProjects=false
-    if(typeof newChatSettings!=='undefined')newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null}
+    if(typeof newChatSettings!=='undefined')newChatSettings={defaultAuth:null,defaultModel:null,defaultEffort:null,routerAuth:null,routerModel:null,shareChatContext:false}
     if(typeof resolvedRouter!=='undefined')resolvedRouter=null
     if(typeof recentRouteNotices!=='undefined')recentRouteNotices.clear()
     sessionFailures.clear()
@@ -6222,13 +6222,13 @@ function pickFastAgyModel(list){
   for(const m of list||[]){
     if(typeof m==='string'&&/hydrogen|flash/i.test(m))return m
   }
-  return (list||[]).find(m=>typeof m==='string'&&m)||null
+  return null
 }
 function pickFastVibeModel(list){
   for(const m of list||[]){
     if(typeof m==='string'&&/small|mini|nano|flash/i.test(m))return m
   }
-  return (list||[]).find(m=>typeof m==='string'&&m)||null
+  return null
 }
 function resolveRouterDisplay(selectedAuth){
   const info=typeof resolvedRouter!=='undefined'?resolvedRouter:null
@@ -6247,7 +6247,9 @@ function resolveRouterDisplay(selectedAuth){
   }else if(!effModel&&isVibe){
     effModel=pickFastVibeModel(Object.keys(agyCatalogs[effAuth]||{}))
   }
-  const effEffort=(isAutoAuth?info?.auto?.effort:null)||byAuth?.effort||(isVibe?'off':'low')
+  const levels=settingsModelsFor(effAuth).efforts[effModel]||[]
+  const effEffort=(isAutoAuth?info?.auto?.effort:null)||byAuth?.effort||
+    ['off','none','minimal','low','medium','high'].find(v=>levels.includes(v))
   const loading=Boolean((isAgy||isVibe)&&!effModel&&agyModelRequests.has(effAuth))
   return {auth:effAuth,model:effModel,effort:effEffort,isAgy,isVibe,loading,disconnected:false}
 }
@@ -6267,26 +6269,27 @@ function renderRouterAutoSummary(selectedAuth,selectedModel){
   }
   box.hidden=false
   if(eff.disconnected){
-    box.textContent='Aktuell bei „Automatisch“: kein Konto verbunden (Fallback auf zuletzt aktives Projekt).'
+    box.textContent='Kein Konto verbunden. Die automatische Auswahl verwendet das zuletzt aktive Projekt.'
     return
   }
-  const effortLabel=effortNames[eff.effort]||eff.effort||'Niedrig'
+  const effortLabel=effortNames[eff.effort]||eff.effort
   const prefix=!selectedAuth
-    ?'Aktuell bei „Automatisch“: '+authLabel(eff.auth)+' · '
-    :'Aktuell bei „Standard / Schnell“: '
+    ?'Titel und Vorschläge nutzen ein kleines Modell des jeweiligen Chat-Zugangs. Projektauswahl: '+authLabel(eff.auth)+' · '
+    :'Automatische Modellwahl: '
   if(eff.model){
-    box.textContent=prefix+eff.model+' (Denken: '+effortLabel+')'
+    box.textContent=prefix+eff.model+(effortLabel?' (Denken: '+effortLabel+')':'')
   }else if(eff.loading){
     box.textContent=prefix+'Modell wird geladen …'
-  }else if(eff.isAgy){
-    box.textContent=prefix+'schnelles Modell (Hydrogen/Flash, Denken: '+effortLabel+')'
-  }else if(eff.isVibe){
-    box.textContent=prefix+'schnelles Mistral-Vibe-Modell (Denken: '+effortLabel+')'
   }else{
-    box.textContent=prefix+'Codex-Standardmodell (Denken: '+effortLabel+')'
+    box.textContent=prefix+'Kein kleines Modell bekannt. Der Zugang wird beim Aufruf geprüft.'
   }
 }
-function renderNewChatSettings(){
+function renderNewChatSettings(reset=false){
+  if(reset){
+    for(const id of ['defaultChatAuth','defaultChatModel','defaultChatEffort','routerAuth','routerModel','shareChatContext']){
+      if($(id)?.dataset)delete $(id).dataset.loaded
+    }
+  }
   const dAuth=$('defaultChatAuth'), dModel=$('defaultChatModel'), dEffort=$('defaultChatEffort')
   const rAuth=$('routerAuth'), rModel=$('routerModel')
   if(!dAuth||!dModel||!dEffort||!rAuth||!rModel)return
@@ -6298,7 +6301,7 @@ function renderNewChatSettings(){
   const prevRModel=rModel.dataset.loaded?rModel.value:(cur.routerModel||'')
 
   const authOpts=authOptionsFor()
-  const dAuthList=[['','Projekt-Standard'],['auto','Automatisch (per Auswahl-Modell)'],...authOpts.map(o=>[o.value,o.label])]
+  const dAuthList=[['','Projekt-Standard'],['auto','Automatisch (per Hilfsmodell)'],...authOpts.map(o=>[o.value,o.label])]
   if(prevDAuth&&!dAuthList.some(([v])=>v===prevDAuth))dAuthList.push([prevDAuth,authLabel(prevDAuth)])
   dAuth.replaceChildren(...dAuthList.map(([v,l])=>new Option(l,v)))
   dAuth.value=prevDAuth
@@ -6322,7 +6325,7 @@ function renderNewChatSettings(){
   dEffort.disabled=deDisabled
   dEffort.dataset.loaded='1'
 
-  const rAuthList=[['','Automatisch (schnelles verfügbares Modell)'],...authOpts.map(o=>[o.value,o.label])]
+  const rAuthList=[['','Automatisch (je nach Aufgabe)'],...authOpts.map(o=>[o.value,o.label])]
   if(prevRAuth&&!rAuthList.some(([v])=>v===prevRAuth))rAuthList.push([prevRAuth,authLabel(prevRAuth)])
   rAuth.replaceChildren(...rAuthList.map(([v,l])=>new Option(l,v)))
   rAuth.value=prevRAuth
@@ -6331,27 +6334,27 @@ function renderNewChatSettings(){
   const rmInfo=settingsModelsFor(rAuth.value)
   const rmDisabled=!rAuth.value
   const effAuto=resolveRouterDisplay(rAuth.value)
-  const autoLabel=effAuto?.model
-    ?effAuto.model+' (Automatisch)'
-    :(effAuto?.auth&&!effAuto.isAgy&&!effAuto.isVibe?'Codex-Standardmodell (Automatisch)':'Automatisch (schnell)')
+  const autoLabel='Automatisch je Zugang'
   const stdLabel=rmInfo.loading
     ?'Modelle werden geladen …'
-    :(effAuto?.model?'Standard / Schnell ('+effAuto.model+')':'Standard / Schnell')
+    :(effAuto?.model?'Automatisch ('+effAuto.model+')':'Automatisch (kleines Modell)')
   const rmItems=[['',rmDisabled?autoLabel:stdLabel],...rmInfo.list.map(m=>[m,m])]
   if(!rmDisabled&&prevRModel&&!rmItems.some(([v])=>v===prevRModel))rmItems.push([prevRModel,prevRModel])
   rModel.replaceChildren(...rmItems.map(([v,l])=>new Option(l,v)))
   rModel.value=rmDisabled?'':prevRModel
   rModel.disabled=rmDisabled
   rModel.dataset.loaded='1'
+  const share=$('shareChatContext')
+  if(!share.dataset.loaded)share.checked=cur.shareChatContext===true
+  share.dataset.loaded='1'
+  share.disabled=rmDisabled
+  $('shareChatContextRow').hidden=rmDisabled
   renderRouterAutoSummary(rAuth.value,rModel.disabled?'':rModel.value)
 }
 async function loadNewChatSettings(){
   const origin=config
   if($('defaultsSettingsError'))$('defaultsSettingsError').hidden=true
   if($('defaultsSettingsStatus'))$('defaultsSettingsStatus').textContent=''
-  for(const id of ['defaultChatAuth','defaultChatModel','defaultChatEffort','routerAuth','routerModel']){
-    if($(id)?.dataset)delete $(id).dataset.loaded
-  }
   loadModels()
   for(const a of availableAuths){
     if((a==='google'||a==='gemini-api-key'||a==='mistral'||a==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(a)
@@ -6362,7 +6365,7 @@ async function loadNewChatSettings(){
     if(data?.newChat&&typeof data.newChat==='object')newChatSettings=data.newChat
     if(typeof data?.managedProjects==='boolean')managedProjects=data.managedProjects
     if(data?.resolvedRouter&&typeof data.resolvedRouter==='object')resolvedRouter=data.resolvedRouter
-    renderNewChatSettings()
+    renderNewChatSettings(true)
   }catch(e){
     if(config===origin&&$('defaultsSettingsError')){
       $('defaultsSettingsError').textContent=e.message
@@ -6383,6 +6386,7 @@ if($('defaultChatModel'))$('defaultChatModel').onchange=()=>{
 }
 if($('routerAuth'))$('routerAuth').onchange=()=>{
   if($('routerModel'))$('routerModel').value=''
+  $('shareChatContext').checked=false
   const v=$('routerAuth').value
   if((v==='google'||v==='gemini-api-key'||v==='mistral'||v==='mistral-api-key')&&typeof loadAntigravityModels==='function')loadAntigravityModels(v)
   renderNewChatSettings()
@@ -6401,6 +6405,7 @@ if($('newChatSettingsForm'))$('newChatSettingsForm').onsubmit=async e=>{
         defaultModel:$('defaultChatModel').disabled?null:($('defaultChatModel').value||null),
         defaultEffort:$('defaultChatEffort').disabled?null:($('defaultChatEffort').value||null),
         routerAuth:$('routerAuth').value||null,
+        shareChatContext:!$('shareChatContext').disabled&&$('shareChatContext').checked,
         routerModel:$('routerModel').disabled?null:($('routerModel').value||null)
       }
     }
@@ -6408,10 +6413,7 @@ if($('newChatSettingsForm'))$('newChatSettingsForm').onsubmit=async e=>{
     if(config!==origin)return
     if(res?.newChat)newChatSettings=res.newChat
     if(res?.resolvedRouter&&typeof res.resolvedRouter==='object')resolvedRouter=res.resolvedRouter
-    for(const id of ['defaultChatAuth','defaultChatModel','defaultChatEffort','routerAuth','routerModel']){
-      if($(id)?.dataset)delete $(id).dataset.loaded
-    }
-    renderNewChatSettings()
+    renderNewChatSettings(true)
     $('defaultsSettingsStatus').textContent='Einstellungen gespeichert.'
   }catch(err){
     if(config===origin){

@@ -13,6 +13,7 @@ import tempfile
 import threading
 
 import account
+import convenience
 import worker
 
 lock = threading.RLock()
@@ -431,7 +432,7 @@ def last_prompt_result():
     return getattr(_prompt_meta, "last_result", None)
 
 
-def prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None):
+def prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None, strict=False):
     """Run a one-shot, tool-free Antigravity prompt locally on the controller."""
     _prompt_meta.last_result = None
     token_mode, token_bytes, api_key = _load_acp_credentials(auth)
@@ -441,62 +442,9 @@ def prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None):
         if not sid:
             raise RuntimeError("Antigravity ACP missing sessionId")
         req_id = 4
-        config_options = session.get("configOptions") or []
-        model_opt = next(
-            (o for o in config_options if isinstance(o, dict) and o.get("id") == "model"),
-            {},
+        model_name, req_id = convenience.configure_acp(
+            "antigravity", _acp_rpc, proc, session, req_id, model=model, fast=fast, strict=strict,
         )
-        current_model = model_opt.get("currentValue")
-        target_model = None
-        if isinstance(model, str) and model.strip():
-            target_model = model.strip()
-        elif fast:
-            target_model = next(
-                (
-                    item.get("value")
-                    for item in model_opt.get("options") or []
-                    if isinstance(item, dict)
-                    and isinstance(item.get("value"), str)
-                    and any(
-                        tok in (item.get("value", "") + " " + str(item.get("name") or "")).lower()
-                        for tok in ("hydrogen", "flash")
-                    )
-                ),
-                None,
-            )
-        if target_model and target_model != current_model:
-            try:
-                changed = _acp_rpc(
-                    proc,
-                    req_id,
-                    "session/set_config_option",
-                    {"sessionId": sid, "configId": "model", "value": target_model},
-                )
-                config_options = changed.get("configOptions") or config_options
-            except RuntimeError:
-                pass
-            req_id += 1
-        model_name, _ = _parse_config_values(config_options, "model")
-        for opt in config_options:
-            if isinstance(opt, dict) and opt.get("id") in ("thought_level", "reasoning_effort"):
-                vals = [
-                    item.get("value")
-                    for item in opt.get("options") or []
-                    if isinstance(item, dict)
-                ]
-                target = next((v for v in ("none", "minimal", "low") if v in vals), None)
-                if target and target != opt.get("currentValue"):
-                    try:
-                        _acp_rpc(
-                            proc,
-                            req_id,
-                            "session/set_config_option",
-                            {"sessionId": sid, "configId": opt["id"], "value": target},
-                        )
-                    except RuntimeError:
-                        pass
-                    req_id += 1
-                break
 
         def collect(params):
             if params.get("sessionId") != sid:

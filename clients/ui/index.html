@@ -218,18 +218,22 @@
 </div>
 </section>
 <section id="defaultsSettings" hidden>
-<h2>Neue Chats &amp; Projektauswahl</h2>
-<p>Lege fest, mit welchem Modell neue Chats standardmäßig starten und welches Modell bei der automatischen Projekt- und Modellauswahl genutzt wird.</p>
+<h2>Neue Chats &amp; Hilfsmodell</h2>
+<p>Das Startmodell beantwortet deine Nachrichten. Das Hilfsmodell übernimmt kurze Aufgaben im Hintergrund.</p>
 <form id="newChatSettingsForm">
 <h3>Start-Modell für neue Chats</h3>
 <label>Agent und Zugang<select id="defaultChatAuth"></select></label>
 <label>Start-Modell<select id="defaultChatModel"></select></label>
 <label>Denkstufe<select id="defaultChatEffort"></select></label>
-<h3>Modell für automatische Auswahl</h3>
-<p class="muted-note">Wird für das schnelle Einordnen neuer Chats (Text oder Spracheingabe) in das passende Projekt verwendet.</p>
-<label>Zugang für Auswahl<select id="routerAuth"></select></label>
-<label>Modell für Auswahl<select id="routerModel"></select></label>
+<h3>Hilfsmodell (Convenience-LLM)</h3>
+<p class="muted-note">Für Chattitel, Nachrichtenvorschläge und die automatische Projekt- und Modellauswahl. Ist das Modell nicht verfügbar, entfällt der Aufruf.</p>
+<label>Zugang für Hilfsaufgaben<select id="routerAuth"></select></label>
+<label>Hilfsmodell<select id="routerModel"></select></label>
 <p id="routerAutoSummary" class="router-auto-summary" role="status" hidden></p>
+<div id="shareChatContextRow" hidden>
+<label class="toggle"><input id="shareChatContext" type="checkbox"> Auch Auszüge aus Chats anderer Zugänge an diesen Zugang senden</label>
+<p class="muted-note">Ohne Freigabe gibt es Titel und Vorschläge nur für Chats mit dem gewählten Zugang.</p>
+</div>
 <div id="defaultsSettingsError" class="inline-error" role="alert" hidden></div>
 <p id="defaultsSettingsStatus" class="muted-note" role="status"></p>
 <div class="secret-form-actions">

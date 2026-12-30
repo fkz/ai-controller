@@ -1358,8 +1358,9 @@ def report(
                 "compacted": purpose == "compaction",
                 "_toolIds": set(),
             }
-            if meta.get("auth"):
-                item["auth"] = meta["auth"]
+            event_auth = e.get("auth") or meta.get("auth")
+            if event_auth:
+                item["auth"] = event_auth
             if meta.get("name"):
                 item["chatName"] = meta["name"]
             prompts.append(item)

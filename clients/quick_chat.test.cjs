@@ -182,7 +182,7 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
         managedProjects:true,
         resolvedRouter:{
           auto:{auth:'google',model:'gemini-4-hydrogen',effort:'low'},
-          byAuth:{google:{model:'gemini-4-hydrogen',effort:'low'},chatgpt:{model:null,effort:'low'}}
+          byAuth:{google:{model:'gemini-4-hydrogen',effort:'low'},chatgpt:{model:'gpt-5.4-mini',effort:'low'}}
         }
       }
       return {}
@@ -235,7 +235,8 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
   $('routerAuth').value=''
   $('routerAuth').onchange()
   assert.equal($('routerModel').disabled,true)
-  assert.equal($('routerModel').options[0].text,'gemini-4-hydrogen (Automatisch)')
+  assert.equal($('routerModel').options[0].text,'Automatisch je Zugang')
+  assert.equal($('shareChatContextRow').hidden,true)
   assert.equal($('routerAutoSummary').hidden,false)
   assert.ok($('routerAutoSummary').textContent.includes('gemini-4-hydrogen'))
   assert.ok($('routerAutoSummary').textContent.includes('Niedrig'))
@@ -246,6 +247,9 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
   $('routerModel').value='gemini-4-hydrogen'
   $('routerModel').onchange()
   assert.equal($('routerAutoSummary').hidden,true)
+  assert.equal($('shareChatContextRow').hidden,false)
+  assert.equal($('shareChatContext').checked,false)
+  $('shareChatContext').checked=true
   $('defaultChatAuth').value='auto'
   $('defaultChatAuth').onchange()
   assert.equal($('defaultChatModel').disabled,true)
@@ -253,6 +257,18 @@ test('quick new chat routes automatically, starts voice dictation, and respects 
   const savedReq=reqs.filter(r=>r.path==='/settings'&&r.body).at(-1)
   assert.equal(savedReq.body.newChat.defaultAuth,'auto')
   assert.equal(savedReq.body.newChat.routerModel,'gemini-4-hydrogen')
+  assert.equal(savedReq.body.newChat.shareChatContext,true)
+  $('routerAuth').value='chatgpt'
+  $('routerAuth').onchange()
+  assert.equal($('shareChatContext').checked,false)
+  assert.ok($('routerAutoSummary').textContent.includes('gpt-5.4-mini'))
+
+  // An early catalog response must not mask the server's saved choice or sharing state.
+  context.loadModels=()=>context.renderNewChatSettings()
+  await context.loadNewChatSettings()
+  assert.equal($('routerAuth').value,'google')
+  assert.equal($('routerModel').value,'gemini-4-hydrogen')
+  assert.equal($('shareChatContext').checked,true)
 })
 
 for(const phase of ['upload','boot','working','failed move during upload']){

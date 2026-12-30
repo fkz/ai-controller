@@ -357,8 +357,34 @@ def limits():
         return parse_limits(result)
 
 
+_prompt_meta = threading.local()
+
+
+def last_prompt_result():
+    return getattr(_prompt_meta, "last_result", None)
+
+
+def _exec_usage(stdout):
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "turn.completed":
+            continue
+        usage = event.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        inp, out = usage.get("input_tokens"), usage.get("output_tokens")
+        if type(inp) == int and type(out) == int:
+            return {"usage": dict(inputTokens=inp, outputTokens=out, totalTokens=inp + out,
+                                  cachedReadTokens=usage.get("cached_input_tokens", 0))}
+    return {}
+
+
 def prompt(auth, instruction, timeout_seconds=45, *, model=None):
     """Run a one-shot, tool-free Codex prompt locally on the controller."""
+    _prompt_meta.last_result = None
     if auth not in ("chatgpt", "api-key"):
         raise ValueError("Invalid Codex auth")
     api_key = None
@@ -401,6 +427,11 @@ def prompt(auth, instruction, timeout_seconds=45, *, model=None):
             "codex",
             "exec",
             "--ephemeral",
+            "--json",
+            "--disable", "shell_tool",
+            "--disable", "unified_exec",
+            "--disable", "view_image",
+            "-c", 'web_search="disabled"',
             "--skip-git-repo-check",
             "--ignore-user-config",
             "--ignore-rules",
@@ -426,10 +457,9 @@ def prompt(auth, instruction, timeout_seconds=45, *, model=None):
             timeout=timeout_seconds,
         )
         text = out_file.read_text(encoding="utf-8").strip() if out_file.is_file() else ""
-        if proc.returncode != 0 and not text:
+        if proc.returncode != 0:
             raise RuntimeError(f"Codex prompt failed ({proc.returncode})")
-        if not text:
-            text = (proc.stdout or "").strip()
+        _prompt_meta.last_result = (_exec_usage(proc.stdout or ""), model)
         if not text:
             raise RuntimeError("Codex prompt returned empty output")
         return text

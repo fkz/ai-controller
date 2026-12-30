@@ -44,6 +44,7 @@ def adapter(session, text):
 
 class Lifecycle(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(api, "chat_convenience_prompt", return_value="{}"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         for key, value in dict(
@@ -235,16 +236,14 @@ class Lifecycle(unittest.TestCase):
                 sessionUpdate="agent_message_chunk", content=dict(type="text", text=text))))
         messages = [json.loads(line) for line in proc.stdout]
         messages[-2] = chunk(cid, "Paris")
-        messages.extend([dict(id=7, result=dict(sessionId="title")),
-                         chunk("title", "Frankreichs Hauptstadt"),
-                         dict(id=8, result=dict(stopReason="end_turn"))])
+        api.chat_convenience_prompt.return_value = "Frankreichs Hauptstadt"
         proc.stdout = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
         with patch.object(api, "start"), patch.object(account, "access", return_value="token"), patch.object(worker, "connect", return_value=proc):
             self.call(path + "/chat", dict(chatId=cid, prompt="Hauptstadt?"))
         project = api.projects()[pid]
         self.assertEqual(project["chats"][cid]["name"], "Frankreichs Hauptstadt")
         self.assertNotIn("Frankreichs Hauptstadt", str(api.history(project, cid)))
-        self.assertIn("Paris", proc.stdin.getvalue())
+        self.assertIn("Paris", api.chat_convenience_prompt.call_args.args[2])
         self.call(path + "/chats", dict(chatId=cid, name=" Reisen "))
         self.assertEqual(api.projects()[pid]["chats"][cid]["name"], "Reisen")
 
@@ -3944,68 +3943,81 @@ class SuggestionTests(unittest.TestCase):
                 ),
             )
 
-        def make_proc(session_id, reply_text, meta_text, *, with_effort=False):
-            proc = adapter(session_id, "ok")
+        def turn(sid, question, answer):
+            proc = adapter(sid, "ok")
             messages = [json.loads(line) for line in proc.stdout]
-            messages[-2] = chunk(session_id, reply_text)
-            meta_session = dict(sessionId="meta")
-            if with_effort:
-                meta_session["configOptions"] = [
-                    dict(
-                        id="reasoning_effort",
-                        currentValue="high",
-                        options=[{"value": "low"}, {"value": "high"}],
-                    )
-                ]
-            messages.append(dict(id=7, result=meta_session))
-            if with_effort:
-                messages.append(dict(id=99, result=dict(configOptions=[])))
-            messages.extend(
-                [
-                    chunk("meta", meta_text),
-                    dict(id=8, result=dict(stopReason="end_turn")),
-                ]
-            )
+            messages[-2] = chunk(sid, answer)
             proc.stdout = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
-            return proc
+            with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
+                    patch.object(worker, "connect", return_value=proc):
+                self.call(path + "/chat", dict(chatId=sid, prompt=question))
+            methods = [json.loads(line)["method"] for line in proc.stdin.getvalue().splitlines()]
+            self.assertEqual(methods.count("session/prompt"), 1)
+            return next(c for c in self.call()[0]["chats"] if c["id"] == sid)
 
-        # Turn 1 on main chat: produces a suggestion and lowers side-session effort.
-        p1 = make_proc(
-            "main",
-            "Fertig! Soll ich als Nächstes die Tests ausführen?",
-            '{"suggestion": "Ja, bitte führe jetzt die Tests aus."}',
-            with_effort=True,
-        )
-        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
-                patch.object(worker, "connect", return_value=p1):
-            self.call(path + "/chat", dict(prompt="Baue das Feature"))
-        proj = self.call()[0]
-        self.assertNotIn("suggestion", proj)
-        self.assertEqual(proj["chats"][0]["suggestion"], "Ja, bitte führe jetzt die Tests aus.")
-        self.assertNotIn("Ja, bitte führe jetzt die Tests aus.", str(api.history(api.projects()[pid], "main")))
-        sent_methods = [json.loads(line)["method"] for line in p1.stdin.getvalue().splitlines()]
-        self.assertIn("session/set_config_option", sent_methods)
+        with patch.object(account, "prompt", return_value='{"suggestion":"Ja, bitte teste das."}') as prompt:
+            main = turn("main", "Baue das Feature", "Fertig! Soll ich die Tests ausführen?")
+        self.assertEqual(main["suggestion"], "Ja, bitte teste das.")
+        self.assertEqual(prompt.call_args.kwargs["model"], "gpt-5.4-mini")
+        self.assertNotIn("Ja, bitte teste das.", str(api.history(api.projects()[pid], "main")))
 
-        # Turn 2 on main chat: no next step -> clears previous suggestion.
-        p2 = make_proc("main", "Alle Tests sind grün.", '{"suggestion": null}')
-        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
-                patch.object(worker, "connect", return_value=p2):
-            self.call(path + "/chat", dict(prompt="Ja, bitte führe jetzt die Tests aus."))
-        self.assertIsNone(self.call()[0]["chats"][0]["suggestion"])
+        # Existing routing preferences do not implicitly share chat excerpts.
+        self.call("/settings", {"routerAuth": "google", "routerModel": "gemini-4-hydrogen"})
+        with patch.object(agy_login, "prompt") as google, patch.object(account, "prompt") as codex:
+            self.assertIsNone(turn("main", "Teste", "Alle Tests sind grün.")["suggestion"])
+            google.assert_not_called()
+            codex.assert_not_called()
 
-        # Turn 1 on a new chat: generates both chat name and suggestion in one side-session.
+        self.call("/settings", {"shareChatContext": True})
         cid = self.call(path + "/chats", {}, 201)["id"]
-        p3 = make_proc(
-            cid,
-            "Ich habe den Plan erstellt. Soll ich damit loslegen?",
-            '{"title": "Neuer Plan", "suggestion": "Ja, setze den Plan um."}',
-        )
-        with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
-                patch.object(worker, "connect", return_value=p3):
-            self.call(path + "/chat", dict(chatId=cid, prompt="Plane die Änderung"))
-        chat = next(c for c in self.call()[0]["chats"] if c["id"] == cid)
+        result = ({"usage": {"totalTokens": 91}}, "gemini-4-hydrogen")
+        with patch.object(agy_login, "prompt", return_value='{"title":"Neuer Plan","suggestion":"Los!"}') as google, \
+                patch.object(agy_login, "last_prompt_result", return_value=result):
+            chat = turn(cid, "Plane die Änderung", "Soll ich damit loslegen?")
         self.assertEqual(chat["name"], "Neuer Plan")
-        self.assertEqual(chat["suggestion"], "Ja, setze den Plan um.")
+        self.assertEqual(chat["suggestion"], "Los!")
+        self.assertEqual(chat["auth"], "chatgpt")
+        google.assert_called_once()
+        self.assertEqual(google.call_args.args[0], "google")
+        self.assertEqual(google.call_args.kwargs["model"], "gemini-4-hydrogen")
+        self.assertTrue(google.call_args.kwargs["strict"])
+        entries = [r["event"] for r in api.history(api.projects()[pid], cid) if r["event"].get("usageCall")]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["purpose"], "title_and_suggestion")
+        self.assertEqual(entries[0]["auth"], "google")
+        self.assertEqual(entries[0]["model"], "gemini-4-hydrogen")
+        self.assertEqual(entries[0]["usage"]["totalTokens"], 91)
+        report = self.call(f"/{pid}/usage?chatId={cid}")
+        item = next(row for row in report["prompts"] if row["purpose"] == "title_and_suggestion")
+        self.assertEqual(item["auth"], "google")
+        self.assertEqual(item["model"], "gemini-4-hydrogen")
+
+        with patch.object(agy_login, "prompt", return_value='{"title":"Neuer Titel"}') as google:
+            self.call(path + "/title", {"chatId": cid})
+            google.assert_called_once()
+            self.assertEqual(google.call_args.kwargs["model"], "gemini-4-hydrogen")
+
+        with patch.object(agy_login, "prompt", side_effect=RuntimeError("unavailable")) as google, \
+                patch.object(account, "prompt") as codex:
+            self.assertIsNone(turn(cid, "Weiter", "Erledigt.")["suggestion"])
+            google.assert_called_once()
+            codex.assert_not_called()
+
+    def test_convenience_acp_no_default_fallback(self):
+        for agent, small in [("antigravity", "gemini-flash"), ("vibe", "devstral-small")]:
+            option = dict(id="model", currentValue="premium", options=[{"value": "premium"}])
+            session = dict(sessionId="s", configOptions=[option])
+            rpc = Mock(return_value=session)
+            with self.assertRaises(RuntimeError):
+                api.convenience.configure_acp(agent, rpc, None, session, 3, model=None, fast=True, strict=True)
+            rpc.assert_not_called()
+            option["options"].append({"value": small})
+            with self.assertRaises(RuntimeError):
+                api.convenience.configure_acp(agent, rpc, None, session, 3, model=None, fast=True, strict=True)
+            self.assertEqual(rpc.call_args.args[3]["value"], small)
+            rpc.side_effect = RuntimeError("unavailable")
+            with self.assertRaises(RuntimeError):
+                api.convenience.configure_acp(agent, rpc, None, session, 3, model=small, fast=False, strict=True)
 
 
 class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
@@ -4169,7 +4181,7 @@ class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
 
         seen_prompts = []
 
-        def fake_codex_prompt(auth, instruction, timeout_seconds=45):
+        def fake_codex_prompt(auth, instruction, timeout_seconds=45, *, model=None):
             seen_prompts.append((auth, instruction))
             return '{"title": "Docker-Build reparieren"}'
 
@@ -4183,7 +4195,7 @@ class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
         self.assertNotIn("AktuellerTitel", seen_prompts[0][1])
 
         # Second regeneration includes AktuellerTitel so the model suggests a fresh alternative.
-        def fake_codex_prompt_2(auth, instruction, timeout_seconds=45):
+        def fake_codex_prompt_2(auth, instruction, timeout_seconds=45, *, model=None):
             seen_prompts.append((auth, instruction))
             return '{"title": "CI-Dockerfile korrigieren"}'
 
@@ -4223,7 +4235,7 @@ class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
         entered = threading.Event()
         release = threading.Event()
 
-        def slow_prompt(auth, instruction, timeout_seconds=45):
+        def slow_prompt(auth, instruction, timeout_seconds=45, *, model=None):
             entered.set()
             release.wait(5)
             return '{"title": "Fertiger Titel"}'
@@ -4250,7 +4262,10 @@ class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
             captured["codex_api_key"] = env.get("CODEX_API_KEY")
             out_idx = cmd.index("-o") + 1
             Path(cmd[out_idx]).write_text('{"title": "Lokal generiert"}', encoding="utf-8")
-            return Mock(returncode=0, stdout="", stderr="")
+            completed = {"type": "turn.completed", "usage": {
+                "input_tokens": 40, "cached_input_tokens": 30, "output_tokens": 5,
+            }}
+            return Mock(returncode=0, stdout=json.dumps(completed), stderr="")
 
         with patch.object(account, "access", return_value='{"auth_mode":"chatgptAuthTokens","tokens":{"access_token":"jwt"}}'), \
                 patch.object(account.subprocess, "run", side_effect=fake_run):
@@ -4259,6 +4274,11 @@ class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
         self.assertEqual(captured["auth_json"]["auth_mode"], "chatgptAuthTokens")
         self.assertIsNone(captured["codex_api_key"])
         self.assertIn("--ephemeral", captured["cmd"])
+        self.assertIn("--json", captured["cmd"])
+        self.assertIn('model_reasoning_effort="low"', captured["cmd"])
+        self.assertEqual(account.last_prompt_result()[0]["usage"], {
+            "inputTokens": 40, "cachedReadTokens": 30, "outputTokens": 5, "totalTokens": 45,
+        })
 
         with patch.object(worker, "secret", return_value="sk-openai-test"), \
                 patch.object(account.subprocess, "run", side_effect=fake_run):
@@ -4414,6 +4434,7 @@ class HistoryOptimizationAndPreviewsTests(unittest.TestCase):
 
 class ChatForkTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(api, "chat_convenience_prompt", return_value="{}"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         for key, value in dict(
@@ -5292,6 +5313,7 @@ class ChatForkTests(unittest.TestCase):
                 "defaultEffort": None,
                 "routerAuth": None,
                 "routerModel": None,
+                "shareChatContext": False,
             },
         )
         self.assertFalse(initial["managedProjects"])
@@ -5345,6 +5367,7 @@ class ChatForkTests(unittest.TestCase):
                 "defaultEffort": "high",
                 "routerAuth": "google",
                 "routerModel": "gemini-4-hydrogen",
+                "shareChatContext": False,
             },
         )
         self.assertEqual(self.call("/account")["newChatSettings"], updated["newChat"])
@@ -5358,6 +5381,11 @@ class ChatForkTests(unittest.TestCase):
         # Invalid settings return 400.
         self.call("/settings", {"defaultAuth": "bogus"}, 400)
         self.call("/settings", {"routerAuth": "auto"}, 400)
+        self.call("/settings", {"shareChatContext": "false"}, 400)
+        self.call("/settings", {"shareChatContext": True})
+        changed = self.call("/settings", {"routerAuth": "chatgpt"})
+        self.assertFalse(changed["newChat"]["shareChatContext"])
+        self.assertIsNone(changed["newChat"]["routerModel"])
 
         # Declarative projects expose managedProjects=True and description.
         api.configure_projects(
@@ -5417,7 +5445,7 @@ class ChatForkTests(unittest.TestCase):
         )
         captured = {}
 
-        def fake_agy_prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None):
+        def fake_agy_prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None, strict=False):
             captured["auth"] = auth
             captured["instruction"] = instruction
             captured["fast"] = fast
