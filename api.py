@@ -1036,6 +1036,131 @@ def project_usage(p, chat_id=None, now=None):
     )
 
 
+def project_prompt_detail(p, seq, chat_id=None):
+    pid = p["id"]
+    with db_lock:
+        sync_usage_index()
+        if chat_id is None:
+            row = db.execute(
+                "SELECT seq, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json "
+                "FROM usage_prompts WHERE project=? AND seq=?",
+                (pid, seq),
+            ).fetchone()
+        else:
+            row = db.execute(
+                "SELECT seq, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json "
+                "FROM usage_prompts WHERE project=? AND chat=? AND seq=?",
+                (pid, chat_id, seq),
+            ).fetchone()
+        if not row:
+            raise KeyError(seq)
+        (
+            prompt_seq,
+            cid,
+            ts,
+            model,
+            row_auth,
+            purpose,
+            tool_calls,
+            compacted,
+            stop_reason,
+            usage_json,
+        ) = row
+
+        next_row = db.execute(
+            "SELECT MIN(seq) FROM events "
+            "WHERE project=? AND COALESCE(chat, 'main')=? AND seq > ? "
+            "AND (json_extract(body, '$.role') = 'user' "
+            "OR (json_extract(body, '$.usageCall') IS NOT NULL AND json_extract(body, '$.stopReason') IS NULL)) "
+            "AND COALESCE(json_extract(body, '$.forked'), 0) = 0",
+            (pid, cid, prompt_seq),
+        ).fetchone()
+        next_seq = next_row[0] if next_row and next_row[0] is not None else None
+
+        ignored = (
+            "agent_thought_chunk",
+            "available_commands_update",
+            "config_option_update",
+            "current_mode_update",
+            "plan",
+        )
+        placeholders = ",".join("?" for _ in ignored)
+        sql = (
+            "SELECT seq, ts, "
+            "CASE WHEN json_extract(body, '$.sessionUpdate') = 'agent_message_chunk' "
+            "     AND json_extract(body, '$.content.type') = 'text' "
+            "     AND COALESCE(json_extract(body, '$.content.text'), '') <> '' "
+            "THEN '{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"x\"}}' "
+            "WHEN json_extract(body, '$.sessionUpdate') = 'agent_message_chunk' "
+            "THEN NULL "
+            "ELSE body END "
+            "FROM events "
+            f"WHERE project=? AND COALESCE(chat, 'main')=? AND seq >= ? "
+            + ("AND seq < ? " if next_seq is not None else "")
+            + f"AND COALESCE(json_extract(body, '$.sessionUpdate'), '') NOT IN ({placeholders}) "
+            "ORDER BY seq"
+        )
+        params = (
+            (pid, cid, prompt_seq, next_seq, *ignored)
+            if next_seq is not None
+            else (pid, cid, prompt_seq, *ignored)
+        )
+        raw_rows = db.execute(sql, params).fetchall()
+
+    turn_events = []
+    for r_seq, r_ts, body in raw_rows:
+        if body is None:
+            continue
+        try:
+            e = json.loads(body)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        if r_seq == prompt_seq:
+            turn_events.append(dict(seq=r_seq, time=r_ts, event=e, chatId=cid))
+            if e.get("usageCall") and "stopReason" in e:
+                break
+            continue
+        if e.get("vmEvent") or e.get("forked"):
+            continue
+        if e.get("usageCall") and "stopReason" in e:
+            continue
+        if e.get("role") == "user" or e.get("usageCall"):
+            break
+        turn_events.append(dict(seq=r_seq, time=r_ts, event=e, chatId=cid))
+        if "stopReason" in e:
+            break
+
+    counts = None
+    if usage_json is not None:
+        try:
+            counts = json.loads(usage_json)
+        except ValueError:
+            counts = None
+    fallback_record = dict(
+        seq=prompt_seq,
+        chatId=cid,
+        time=ts,
+        model=model,
+        auth=row_auth,
+        purpose=purpose,
+        toolCalls=tool_calls,
+        compacted=bool(compacted),
+        stop=stop_reason,
+        usage=counts,
+    )
+    _enrich_legacy_script_runs(pid, turn_events)
+    chat_meta = _project_chat_meta(p)
+    return usage.prompt_detail(
+        turn_events,
+        prompt_seq=prompt_seq,
+        chat_id=cid,
+        chat_meta=chat_meta,
+        fallback_record=fallback_record,
+    )
+
+
 def restore_limits_cache():
     global limits_cache
     saved = _load_persisted_limits()
@@ -7145,15 +7270,81 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         nonlocal progress
         progress = time.monotonic()
 
+    def tracked_mcp(tool_name, fn, *, name=None, args=None):
+        started_at = time.time()
+        try:
+            res = fn()
+        except Exception as exc:
+            finished_at = time.time()
+            info = {
+                "server": mcp_secrets.SERVER_NAME,
+                "tool": tool_name,
+                "status": "failed",
+                "error": str(exc)[:200],
+                "startedAt": started_at,
+                "finishedAt": finished_at,
+                "durationMs": max(0, int(round((finished_at - started_at) * 1000))),
+            }
+            if isinstance(name, str) and name.strip():
+                info["name"] = name.strip()
+            if isinstance(args, list):
+                info["args"] = [str(a) for a in args[:20]]
+            with contextlib.suppress(Exception):
+                event(p, {"mcpCall": info}, chat_id)
+            raise
+        finished_at = time.time()
+        info = {
+            "server": mcp_secrets.SERVER_NAME,
+            "tool": tool_name,
+            "status": (res.get("status") if isinstance(res, dict) else None) or "completed",
+            "startedAt": started_at,
+            "finishedAt": finished_at,
+            "durationMs": max(0, int(round((finished_at - started_at) * 1000))),
+        }
+        if isinstance(res, dict):
+            if tool_name == "list_secrets":
+                info["grantedCount"] = len(res.get("granted") or [])
+                info["availableCount"] = len(res.get("available") or [])
+            elif tool_name == "request_secret":
+                if res.get("name") or name:
+                    info["name"] = res.get("name") or name
+                if res.get("scope"):
+                    info["scope"] = res["scope"]
+            elif tool_name == "list_scripts":
+                info["count"] = len(res.get("scripts") or [])
+            elif tool_name == "run_script":
+                if res.get("name") or name:
+                    info["name"] = res.get("name") or name
+                if isinstance(args, list):
+                    info["args"] = [str(a) for a in args[:20]]
+                if res.get("target"):
+                    info["target"] = res["target"]
+                if "exitCode" in res:
+                    info["exitCode"] = res["exitCode"]
+                if res.get("timedOut"):
+                    info["timedOut"] = True
+                if res.get("runId") is not None:
+                    info["runId"] = res["runId"]
+        with contextlib.suppress(Exception):
+            event(p, {"mcpCall": info}, chat_id)
+        return res
+
     mcp_token, mcp_remote_port, mcp_local_port = mcp_server.register(
         pid,
         chat_id,
-        on_list=lambda: mcp_list_secrets(pid, chat_id),
-        on_request=lambda name, reason: mcp_request_secret(pid, chat_id, forms, name, reason),
+        on_list=lambda: tracked_mcp("list_secrets", lambda: mcp_list_secrets(pid, chat_id)),
+        on_request=lambda name, reason: tracked_mcp(
+            "request_secret",
+            lambda: mcp_request_secret(pid, chat_id, forms, name, reason),
+            name=name,
+        ),
         touch=touch_progress,
-        on_list_scripts=lambda: mcp_list_scripts(pid, chat_id),
-        on_run_script=lambda name, reason, args: mcp_run_script(
-            pid, chat_id, forms, name, reason, args, touch=touch_progress
+        on_list_scripts=lambda: tracked_mcp("list_scripts", lambda: mcp_list_scripts(pid, chat_id)),
+        on_run_script=lambda name, reason, args: tracked_mcp(
+            "run_script",
+            lambda: mcp_run_script(pid, chat_id, forms, name, reason, args, touch=touch_progress),
+            name=name,
+            args=args,
         ),
     )
     try:
@@ -8136,7 +8327,7 @@ class Handler(BaseHTTPRequestHandler):
                     else parts[-1] if len(parts) in (2, 3) else "projects"
                 )
                 if action not in {
-                    "projects", "account", "google", "mistral", "limits", "models", "history", "usage", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
+                    "projects", "account", "google", "mistral", "limits", "models", "history", "usage", "usage-prompt", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
                     "download", "chat", "start", "stop", "model-options", "chats", "fork", "move", "route", "settings", "answer", "read", "later", "quota-resume", "archive", "push", "search", "title",
                 }:
                     action = "unknown"
@@ -8514,6 +8705,18 @@ class Handler(BaseHTTPRequestHandler):
                     if cid is not None and cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
                     return self.reply(200, project_usage(p, chat_id=cid))
+                if action == "usage-prompt":
+                    qs = urllib.parse.parse_qs(url.query)
+                    seq_raw = qs.get("seq", [None])[0]
+                    if not seq_raw or not re.fullmatch(r"\d+", seq_raw):
+                        return self.reply(400, {"error": "Invalid prompt seq"})
+                    cid = qs.get("chatId", [None])[0]
+                    if cid is not None and cid != "main" and cid not in p.get("chats", {}):
+                        return self.reply(404, {"error": "Unknown chat"})
+                    try:
+                        return self.reply(200, project_prompt_detail(p, int(seq_raw), chat_id=cid))
+                    except KeyError:
+                        return self.reply(404, {"error": "Unknown prompt"})
                 if action == "history":
                     qs = urllib.parse.parse_qs(url.query)
                     cid = qs.get("chatId", ["main"])[0]

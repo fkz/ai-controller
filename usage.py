@@ -2,6 +2,7 @@
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+import json
 import math
 import re
 import time
@@ -1781,4 +1782,822 @@ def report_from_records(
         limit_samples=limit_samples,
         spend_series=spend_series,
         window_usage=window_usage,
+    )
+
+
+_CONTROLLER_MCP_SERVERS = {"ai_controller", "secrets"}
+_CONTROLLER_MCP_TOOLS = {
+    "list_scripts": "script",
+    "run_script": "script",
+    "list_secrets": "secret",
+    "request_secret": "secret",
+}
+_CONTROLLER_MCP_TITLE_RE = re.compile(
+    r"(?:^|[\s:/._-])(?:(?:ai_controller|secrets)[\s:/._-]+)?"
+    r"(list_scripts|run_script|list_secrets|request_secret)(?:$|[\s:/._-])",
+    re.IGNORECASE,
+)
+_GENERIC_MCP_TITLE_RE = re.compile(
+    r"^(?:default_api:)?(?:call_mcp_tool|mcp(?:[_ -]?tool)?)\b",
+    re.IGNORECASE,
+)
+_REVIEW_TOOL_RE = re.compile(r"^guardian[ _-]+review\b", re.IGNORECASE)
+_STEPS_TOOL_RE = re.compile(
+    r"^(?:default_api:)?(?:update[_ -]?steps|update[_ -]?plan|todo[_ -]?write)\b",
+    re.IGNORECASE,
+)
+_TERMINAL_TOOL_STATUSES = {"completed", "failed", "cancelled", "denied"}
+_OPEN_TOOL_STATUSES = {"in_progress", "pending", "running"}
+
+
+def _clip_detail(text, max_len=160):
+    if not isinstance(text, str):
+        return None
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max_len - 1].rstrip() + "…"
+
+
+def _parse_raw_input(raw):
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                return None
+    return None
+
+
+def _format_script_args(args):
+    if not isinstance(args, list) or not args:
+        return None
+    parts = []
+    for arg in args:
+        s = str(arg)
+        parts.append(s if re.fullmatch(r"[\w./:@%+=,-]+", s) else json.dumps(s, ensure_ascii=False))
+    return _clip_detail(" ".join(parts), 100)
+
+
+def _controller_tool_title(mcp_tool, target_name=None):
+    if mcp_tool == "list_scripts":
+        return "Skripte abfragen"
+    if mcp_tool == "run_script":
+        return f"Skript „{target_name}“" if target_name else "Skript ausführen"
+    if mcp_tool == "list_secrets":
+        return "Secrets abfragen"
+    if mcp_tool == "request_secret":
+        return f"Secret „{target_name}“ anfragen" if target_name else "Secret anfragen"
+    return mcp_tool or "Werkzeug"
+
+
+def _classify_controller_mcp(title, raw_input, meta):
+    raw = _parse_raw_input(raw_input) or {}
+    meta_dict = meta if isinstance(meta, dict) else {}
+    server = raw.get("ServerName") or raw.get("serverName") or raw.get("server") or meta_dict.get("mcpServer")
+    tool = raw.get("ToolName") or raw.get("toolName") or raw.get("tool") or meta_dict.get("mcpTool")
+    server_norm = server.strip().lower() if isinstance(server, str) and server.strip() else None
+    tool_norm = tool.strip().lower() if isinstance(tool, str) and tool.strip() else None
+
+    if server_norm in _CONTROLLER_MCP_SERVERS and tool_norm in _CONTROLLER_MCP_TOOLS:
+        args_obj = raw.get("Arguments")
+        if not isinstance(args_obj, dict):
+            args_obj = raw.get("arguments")
+        if not isinstance(args_obj, dict):
+            args_obj = {}
+        return tool_norm, _CONTROLLER_MCP_TOOLS[tool_norm], args_obj
+
+    for candidate in (title, meta_dict.get("toolName"), meta_dict.get("name")):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        match = _CONTROLLER_MCP_TITLE_RE.search(candidate.strip())
+        if match:
+            matched = match.group(1).lower()
+            args_obj = raw.get("Arguments") if isinstance(raw.get("Arguments"), dict) else (
+                raw.get("arguments") if isinstance(raw.get("arguments"), dict) else raw
+            )
+            return matched, _CONTROLLER_MCP_TOOLS[matched], args_obj
+
+    return None, None, None
+
+
+def _describe_acp_tool(info):
+    raw_title = (info.get("title") or "").strip() if isinstance(info.get("title"), str) else ""
+    raw_kind = str(info.get("kind") or "").strip().lower()
+    raw = _parse_raw_input(info.get("rawInput")) or {}
+    meta = info.get("_meta") if isinstance(info.get("_meta"), dict) else {}
+
+    mcp_tool, category, mcp_args = _classify_controller_mcp(raw_title, raw, meta)
+    if mcp_tool:
+        target_name = None
+        if isinstance(mcp_args, dict) and isinstance(mcp_args.get("name"), str) and mcp_args["name"].strip():
+            target_name = mcp_args["name"].strip()
+        detail_parts = []
+        if mcp_tool == "run_script" and isinstance(mcp_args, dict):
+            arg_text = _format_script_args(mcp_args.get("args"))
+            if arg_text:
+                detail_parts.append("Args: " + arg_text)
+        if isinstance(mcp_args, dict) and isinstance(mcp_args.get("reason"), str) and mcp_args["reason"].strip():
+            detail_parts.append(_clip_detail(mcp_args["reason"], 90))
+        return dict(
+            category=category,
+            kind="mcp",
+            mcpTool=mcp_tool,
+            targetName=target_name,
+            isGenericMcp=False,
+            title=_controller_tool_title(mcp_tool, target_name),
+            detail=" · ".join(p for p in detail_parts if p) or None,
+        )
+
+    if _REVIEW_TOOL_RE.match(raw_title or raw_kind):
+        return dict(
+            category="review",
+            kind="review",
+            mcpTool=None,
+            targetName=None,
+            isGenericMcp=False,
+            title="Guardian Review",
+            detail=_clip_detail(raw_title, 120) if raw_title and not _REVIEW_TOOL_RE.fullmatch(raw_title) else None,
+        )
+
+    tool_name_candidates = [raw_title, info.get("name"), meta.get("toolName"), meta.get("name")]
+    if any(isinstance(c, str) and _STEPS_TOOL_RE.match(c.strip()) for c in tool_name_candidates):
+        steps = None
+        for key in ("steps", "plan", "todos", "entries"):
+            if isinstance(raw.get(key), list):
+                steps = raw[key]
+                break
+        detail = None
+        if isinstance(steps, list) and steps:
+            done = sum(
+                1 for s in steps
+                if isinstance(s, dict) and str(s.get("status") or "").strip().lower() in ("done", "completed", "complete")
+            )
+            detail = f"{done}/{len(steps)} erledigt"
+        return dict(
+            category="steps",
+            kind="steps",
+            mcpTool=None,
+            targetName=None,
+            isGenericMcp=False,
+            title="Schritte aktualisiert",
+            detail=detail,
+        )
+
+    server = raw.get("ServerName") or raw.get("serverName") or raw.get("server")
+    tname = raw.get("ToolName") or raw.get("toolName")
+    is_generic_mcp = bool(
+        _GENERIC_MCP_TITLE_RE.match(raw_title)
+        or (raw_kind == "mcp" and not (server and tname))
+    )
+
+    summary = None
+    for key in ("toolSummary", "Description", "description"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            summary = _clip_detail(val.splitlines()[0], 110)
+            break
+    if not summary:
+        for key in ("toolSummary", "summary"):
+            val = meta.get(key)
+            if isinstance(val, str) and val.strip():
+                summary = _clip_detail(val.splitlines()[0], 110)
+                break
+
+    command = None
+    for key in ("CommandLine", "command", "cmd"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            command = _clip_detail(val, 140)
+            break
+
+    path_val = None
+    for key in ("Path", "path", "file_path", "filePath", "TargetFile", "AbsolutePath", "SearchPath", "DirectoryPath"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            path_val = _clip_detail(val, 120)
+            break
+    if not path_val and isinstance(info.get("locations"), list):
+        for loc in info["locations"]:
+            if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip():
+                path_val = _clip_detail(loc["path"], 120)
+                break
+
+    query_val = None
+    for key in ("query", "Query", "pattern", "Pattern"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            query_val = _clip_detail(val, 100)
+            break
+
+    url_val = None
+    for key in ("url", "Url", "URL"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            url_val = _clip_detail(val, 120)
+            break
+
+    if isinstance(server, str) and server.strip() and isinstance(tname, str) and tname.strip():
+        title = f"MCP {server.strip()}/{tname.strip()}"
+        kind = "mcp"
+        detail = summary
+    else:
+        title = summary or (_clip_detail(raw_title.splitlines()[0], 110) if raw_title else None)
+        if not title:
+            title = raw_kind or "Werkzeug"
+        kind = raw_kind or ("command" if command else "read" if path_val else "tool")
+        detail_candidates = [command, path_val, query_val, url_val]
+        detail = None
+        for cand in detail_candidates:
+            if cand and cand.lower() not in title.lower():
+                detail = cand
+                break
+
+    return dict(
+        category="tool",
+        kind=kind,
+        mcpTool=None,
+        targetName=None,
+        isGenericMcp=is_generic_mcp,
+        title=title,
+        detail=detail,
+    )
+
+
+def _controller_event_call(seq, ts, e):
+    if isinstance(e.get("scriptRun"), dict):
+        r = e["scriptRun"]
+        name = (r.get("name") or "").strip() or None
+        where = "Worker-VM" if r.get("target") == "worker" else "Controller"
+        timed_out = bool(r.get("timedOut"))
+        exit_code = r.get("exitCode")
+        outcome = "Zeitüberschreitung" if timed_out else (
+            "Exit 0" if exit_code == 0 else (f"Exit {exit_code}" if exit_code is not None else None)
+        )
+        failed = timed_out or (exit_code is not None and exit_code != 0)
+        parts = []
+        arg_text = _format_script_args(r.get("args"))
+        if arg_text:
+            parts.append("Args: " + arg_text)
+        parts.append(where)
+        if outcome:
+            parts.append(outcome)
+        if r.get("approved") == "auto":
+            parts.append("Auto-Freigabe")
+        elif r.get("approved") == "user":
+            parts.append("Manuell freigegeben")
+        dur = r.get("durationMs") if isinstance(r.get("durationMs"), (int, float)) else None
+        started_at = (ts - dur / 1000.0) if (dur is not None and ts is not None and dur > 0) else ts
+        has_output = isinstance(r.get("stdout"), str) or isinstance(r.get("stderr"), str)
+        script_output = (
+            dict(
+                stdout=r.get("stdout") or "",
+                stderr=r.get("stderr") or "",
+                truncated=bool(r.get("truncated")),
+            )
+            if has_output
+            else None
+        )
+        script_args = list(r["args"]) if isinstance(r.get("args"), list) else None
+        return dict(
+            source="scriptRun",
+            id=f"script-run-{seq}",
+            start_seq=seq,
+            end_seq=seq,
+            started_at=started_at,
+            finished_at=ts,
+            durationMs=int(round(dur)) if dur is not None else None,
+            category="script",
+            kind="mcp",
+            mcpTool="run_script",
+            targetName=name,
+            title=_controller_tool_title("run_script", name),
+            detail=" · ".join(parts) or None,
+            status="failed" if failed else "completed",
+            args=script_args,
+            output=script_output,
+        )
+
+    if e.get("scriptDecision"):
+        name = (e.get("scriptName") or "").strip() or None
+        parts = ["Abgelehnt"]
+        if isinstance(e.get("reason"), str) and e["reason"].strip():
+            parts.append(_clip_detail(e["reason"], 90))
+        return dict(
+            source="scriptDecision",
+            id=f"script-decision-{seq}",
+            start_seq=seq,
+            end_seq=seq,
+            started_at=ts,
+            finished_at=ts,
+            durationMs=None,
+            category="script",
+            kind="mcp",
+            mcpTool="run_script",
+            targetName=name,
+            title=_controller_tool_title("run_script", name),
+            detail=" · ".join(parts),
+            status="denied",
+        )
+
+    if e.get("secretDecision"):
+        decision = e.get("secretDecision")
+        name = (e.get("secretName") or "").strip() or None
+        if decision == "granted":
+            scope = e.get("secretScope")
+            detail = (
+                "Für diesen Chat freigegeben"
+                if scope == "chat"
+                else "Für dieses Projekt freigegeben"
+                if scope == "project"
+                else "Freigegeben"
+            )
+            status = "completed"
+        else:
+            parts = ["Abgelehnt"]
+            if isinstance(e.get("reason"), str) and e["reason"].strip():
+                parts.append(_clip_detail(e["reason"], 90))
+            detail = " · ".join(parts)
+            status = "denied"
+        return dict(
+            source="secretDecision",
+            id=f"secret-decision-{seq}",
+            start_seq=seq,
+            end_seq=seq,
+            started_at=ts,
+            finished_at=ts,
+            durationMs=None,
+            category="secret",
+            kind="mcp",
+            mcpTool="request_secret",
+            targetName=name,
+            title=_controller_tool_title("request_secret", name),
+            detail=detail,
+            status=status,
+        )
+
+    if isinstance(e.get("mcpCall"), dict):
+        m = e["mcpCall"]
+        tool = (m.get("tool") or "").strip().lower()
+        if tool not in _CONTROLLER_MCP_TOOLS:
+            return None
+        category = _CONTROLLER_MCP_TOOLS[tool]
+        name = (m.get("name") or "").strip() or None
+        raw_status = (m.get("status") or "completed").strip().lower()
+        started_at = m.get("startedAt") if isinstance(m.get("startedAt"), (int, float)) else ts
+        finished_at = m.get("finishedAt") if isinstance(m.get("finishedAt"), (int, float)) else ts
+        dur = m.get("durationMs") if isinstance(m.get("durationMs"), (int, float)) else None
+        if dur is None and started_at is not None and finished_at is not None and finished_at >= started_at:
+            dur = int(round((finished_at - started_at) * 1000))
+
+        parts = []
+        status = "completed"
+        if tool == "list_scripts":
+            cnt = m.get("count")
+            if isinstance(cnt, int):
+                parts.append("1 aktiviertes Skript" if cnt == 1 else f"{cnt} aktivierte Skripte")
+        elif tool == "list_secrets":
+            gc = m.get("grantedCount")
+            ac = m.get("availableCount")
+            if isinstance(gc, int) and isinstance(ac, int):
+                parts.append(f"{gc} freigegeben · {ac} verfügbar")
+        elif tool == "request_secret":
+            scope = m.get("scope")
+            if raw_status == "already_granted":
+                parts.append(
+                    "Bereits im Projekt freigegeben"
+                    if scope == "project"
+                    else "Bereits für diesen Chat freigegeben"
+                    if scope == "chat"
+                    else "Bereits freigegeben"
+                )
+            elif raw_status == "granted":
+                parts.append(
+                    "Für dieses Projekt freigegeben"
+                    if scope == "project"
+                    else "Für diesen Chat freigegeben"
+                    if scope == "chat"
+                    else "Freigegeben"
+                )
+            elif raw_status == "denied":
+                parts.append("Abgelehnt")
+                status = "denied"
+            elif raw_status == "failed":
+                status = "failed"
+        elif tool == "run_script":
+            arg_text = _format_script_args(m.get("args"))
+            if arg_text:
+                parts.append("Args: " + arg_text)
+            if m.get("target") in ("worker", "controller"):
+                parts.append("Worker-VM" if m["target"] == "worker" else "Controller")
+            if raw_status == "denied":
+                parts.append("Abgelehnt")
+                status = "denied"
+            elif m.get("timedOut"):
+                parts.append("Zeitüberschreitung")
+                status = "failed"
+            elif m.get("exitCode") is not None:
+                parts.append(f"Exit {m['exitCode']}")
+                if m["exitCode"] != 0:
+                    status = "failed"
+            elif raw_status == "failed":
+                status = "failed"
+
+        if raw_status == "failed":
+            status = "failed"
+            if isinstance(m.get("error"), str) and m["error"].strip():
+                parts.append(_clip_detail(m["error"], 90))
+
+        return dict(
+            source="mcpCall",
+            id=f"mcp-call-{seq}",
+            start_seq=seq,
+            end_seq=seq,
+            started_at=started_at,
+            finished_at=finished_at,
+            durationMs=int(round(dur)) if dur is not None else None,
+            category=category,
+            kind="mcp",
+            mcpTool=tool,
+            targetName=name,
+            title=_controller_tool_title(tool, name),
+            detail=" · ".join(parts) or None,
+            status=status,
+        )
+
+    return None
+
+
+def _merge_controller_into_call(target, ce):
+    target["category"] = ce["category"]
+    target["kind"] = "mcp"
+    target["mcpTool"] = ce["mcpTool"]
+    if ce.get("targetName") and not target.get("targetName"):
+        target["targetName"] = ce["targetName"]
+    if ce.get("title") and (ce.get("targetName") or target.get("category") != ce["category"] or target.get("isGenericMcp")):
+        target["title"] = ce["title"]
+    if ce.get("detail"):
+        # Prefer concrete controller decision/outcome over generic rawInput reason.
+        if ce["source"] in ("scriptRun", "scriptDecision", "secretDecision") or not target.get("detail"):
+            target["detail"] = ce["detail"]
+        elif ce["detail"] not in target["detail"]:
+            target["detail"] = ce["detail"]
+    if ce["status"] in ("denied", "failed"):
+        target["status"] = ce["status"]
+    elif not target.get("status"):
+        target["status"] = ce["status"]
+    if ce.get("durationMs") is not None and (ce["source"] == "scriptRun" or target.get("durationMs") is None):
+        target["durationMs"] = ce["durationMs"]
+    if ce.get("started_at") is not None and (target.get("started_at") is None or ce["started_at"] < target["started_at"]):
+        target["started_at"] = ce["started_at"]
+    if ce.get("finished_at") is not None and (target.get("finished_at") is None or ce["finished_at"] > target["finished_at"]):
+        target["finished_at"] = ce["finished_at"]
+    if ce.get("args") is not None:
+        target["args"] = ce["args"]
+    if ce.get("output") is not None:
+        target["output"] = ce["output"]
+
+
+def extract_prompt_tools(turn_events):
+    """Extract ordered tool calls (including script/secret queries) and parallel groups for one turn."""
+    acp_by_id = {}
+    acp_calls = []
+    controller_events = []
+    turn_end_seq = None
+    stop_reason = None
+
+    for idx, row in enumerate(turn_events or ()):
+        if not isinstance(row, dict):
+            continue
+        e = row.get("event")
+        if not isinstance(e, dict) or e.get("vmEvent") or e.get("forked"):
+            continue
+        seq = row.get("seq", idx)
+        ts = row.get("time")
+        turn_end_seq = seq
+        if "stopReason" in e and not e.get("usageCall"):
+            stop_reason = e.get("stopReason")
+
+        update_kind = e.get("sessionUpdate")
+        if update_kind in ("tool_call", "tool_call_update"):
+            tid = e.get("toolCallId") or f"anon-{seq}"
+            call = acp_by_id.get(tid)
+            if call is None:
+                call = dict(
+                    id=str(tid),
+                    start_seq=seq,
+                    end_seq=seq,
+                    started_at=ts,
+                    finished_at=ts,
+                    raw_status=None,
+                    terminal_status=None,
+                    info={},
+                    merged_sources=set(),
+                    standalone=False,
+                )
+                acp_by_id[tid] = call
+                acp_calls.append(call)
+            info = call["info"]
+            for k, v in e.items():
+                if k == "sessionUpdate":
+                    continue
+                if v is None or v == "" or (k == "rawInput" and v == {}):
+                    continue
+                if k == "rawInput" and isinstance(v, dict) and isinstance(info.get("rawInput"), dict):
+                    merged = dict(info["rawInput"])
+                    merged.update(v)
+                    info["rawInput"] = merged
+                elif k == "_meta" and isinstance(v, dict) and isinstance(info.get("_meta"), dict):
+                    merged = dict(info["_meta"])
+                    merged.update(v)
+                    info["_meta"] = merged
+                else:
+                    info[k] = v
+            call["end_seq"] = seq
+            if ts is not None:
+                call["finished_at"] = ts
+                if call["started_at"] is None:
+                    call["started_at"] = ts
+            st = e.get("status")
+            if isinstance(st, str) and st.strip():
+                st_norm = st.strip().lower()
+                call["raw_status"] = st_norm
+                if st_norm in _TERMINAL_TOOL_STATUSES:
+                    call["terminal_status"] = st_norm
+            continue
+
+        ce = _controller_event_call(seq, ts, e)
+        if ce is not None:
+            controller_events.append(ce)
+
+    # Finalize ACP tool call descriptions and open-interval endings.
+    for call in acp_calls:
+        if call["terminal_status"] is None and call["raw_status"] in _OPEN_TOOL_STATUSES:
+            if turn_end_seq is not None and turn_end_seq > call["end_seq"]:
+                call["end_seq"] = turn_end_seq
+        desc = _describe_acp_tool(call["info"])
+        call.update(desc)
+        if call["terminal_status"]:
+            call["status"] = call["terminal_status"]
+        elif call["raw_status"] in _OPEN_TOOL_STATUSES:
+            if stop_reason == "cancelled":
+                call["status"] = "cancelled"
+            elif stop_reason is not None:
+                call["status"] = "completed"
+            else:
+                call["status"] = "in_progress"
+        else:
+            call["status"] = "completed" if stop_reason is not None else "in_progress"
+        if call["started_at"] is not None and call["finished_at"] is not None and call["finished_at"] > call["started_at"]:
+            call["durationMs"] = int(round((call["finished_at"] - call["started_at"]) * 1000))
+        else:
+            call["durationMs"] = None
+
+    # Merge controller events into wrapping ACP calls, or keep standalone entries.
+    standalone_calls = []
+    for ce in controller_events:
+        matched = None
+        for call in acp_calls:
+            if not (call["start_seq"] <= ce["start_seq"] <= call["end_seq"]):
+                continue
+            if ce["source"] in call["merged_sources"]:
+                continue
+            same_tool = call.get("mcpTool") == ce["mcpTool"]
+            generic_match = bool(call.get("isGenericMcp") and not call.get("mcpTool"))
+            if not (same_tool or generic_match):
+                continue
+            if ce.get("targetName") and call.get("targetName") and ce["targetName"] != call["targetName"]:
+                continue
+            matched = call
+            break
+        if matched is not None:
+            _merge_controller_into_call(matched, ce)
+            matched["merged_sources"].add(ce["source"])
+            continue
+
+        # Dedup standalone scriptRun/scriptDecision/secretDecision + mcpCall pair.
+        paired = None
+        for sc in standalone_calls:
+            if ce["source"] in sc["merged_sources"]:
+                continue
+            if sc.get("mcpTool") != ce["mcpTool"]:
+                continue
+            if ce.get("targetName") and sc.get("targetName") and ce["targetName"] != sc["targetName"]:
+                continue
+            is_pair = (
+                (ce["source"] == "mcpCall" and sc["source"] in ("scriptRun", "scriptDecision", "secretDecision"))
+                or (sc["source"] == "mcpCall" and ce["source"] in ("scriptRun", "scriptDecision", "secretDecision"))
+            )
+            if is_pair:
+                paired = sc
+                break
+        if paired is not None:
+            _merge_controller_into_call(paired, ce)
+            paired["end_seq"] = max(paired["end_seq"], ce["end_seq"])
+            paired["merged_sources"].add(ce["source"])
+            continue
+
+        ce["merged_sources"] = {ce["source"]}
+        ce["standalone"] = True
+        standalone_calls.append(ce)
+
+    all_calls = acp_calls + standalone_calls
+    all_calls.sort(key=lambda c: (c["start_seq"], c["end_seq"]))
+
+    raw_groups = []
+    for call in all_calls:
+        has_span = (
+            call.get("started_at") is not None
+            and call.get("finished_at") is not None
+            and call["finished_at"] > call["started_at"]
+        )
+        if raw_groups:
+            prev = raw_groups[-1]
+            overlaps_seq = call["start_seq"] < prev["max_end_seq"]
+            overlaps_ts = (
+                call.get("standalone")
+                and has_span
+                and prev["max_finished_at"] is not None
+                and call["started_at"] < prev["max_finished_at"]
+            )
+            if overlaps_seq or overlaps_ts:
+                prev["calls"].append(call)
+                prev["max_end_seq"] = max(prev["max_end_seq"], call["end_seq"])
+                if has_span:
+                    prev["max_finished_at"] = max(prev["max_finished_at"] or 0.0, call["finished_at"])
+                continue
+        raw_groups.append(
+            dict(
+                calls=[call],
+                max_end_seq=call["end_seq"],
+                max_finished_at=call["finished_at"] if has_span else None,
+            )
+        )
+
+    tool_groups = []
+    parallel_groups = 0
+    parallel_calls = 0
+    for grp in raw_groups:
+        items = grp["calls"]
+        is_parallel = len(items) > 1
+        if is_parallel:
+            parallel_groups += 1
+            parallel_calls += len(items)
+        serialized = []
+        for c in items:
+            entry = dict(
+                id=c["id"],
+                seq=c["start_seq"],
+                endSeq=c["end_seq"],
+                category=c["category"],
+                kind=c["kind"],
+                title=c["title"],
+                detail=c.get("detail"),
+                status=c["status"],
+                startedAt=c.get("started_at"),
+                finishedAt=c.get("finished_at"),
+                durationMs=c.get("durationMs"),
+            )
+            if c.get("mcpTool"):
+                entry["mcpTool"] = c["mcpTool"]
+            if c.get("args") is not None:
+                entry["args"] = c["args"]
+            if c.get("output") is not None:
+                entry["output"] = c["output"]
+            serialized.append(entry)
+        tool_groups.append(
+            dict(
+                parallel=is_parallel,
+                count=len(serialized),
+                calls=serialized,
+            )
+        )
+
+    return dict(
+        toolGroups=tool_groups,
+        toolCallsCount=len(all_calls),
+        parallelGroupsCount=parallel_groups,
+        parallelToolCallsCount=parallel_calls,
+    )
+
+
+def prompt_detail(
+    turn_events,
+    *,
+    prompt_seq,
+    chat_id="main",
+    chat_meta=None,
+    fallback_record=None,
+):
+    """Build detailed breakdown for a single prompt turn, including tool calls and jump target."""
+    chat_meta = chat_meta or {}
+    meta = chat_meta.get(chat_id) or {}
+    opening = None
+    stop_event = None
+    stop_ts = None
+    compacted = False
+    first_agent_seq = None
+    first_ui_seq = None
+
+    for row in turn_events or ():
+        if not isinstance(row, dict):
+            continue
+        e = row.get("event")
+        if not isinstance(e, dict) or e.get("vmEvent") or e.get("forked"):
+            continue
+        seq = row.get("seq")
+        ts = row.get("time")
+        if opening is None and seq == prompt_seq:
+            opening = row
+            if e.get("usageCall") and "stopReason" in e:
+                stop_event = e
+                stop_ts = ts
+        elif opening is not None:
+            uk = e.get("sessionUpdate")
+            if uk in ("compaction_update", "compaction_summary_chunk") or e.get("compaction"):
+                compacted = True
+            if uk == "agent_message_chunk":
+                content = e.get("content")
+                if isinstance(content, dict) and content.get("type") == "text" and content.get("text"):
+                    if first_agent_seq is None:
+                        first_agent_seq = seq
+            elif uk in ("tool_call", "tool_call_update") or any(
+                e.get(k) for k in ("questionAnswers", "permissionGranted", "permission", "secretDecision", "scriptDecision", "scriptRun")
+            ):
+                if first_ui_seq is None:
+                    first_ui_seq = seq
+            if "stopReason" in e and not e.get("usageCall"):
+                stop_event = e
+                stop_ts = ts
+
+    opening_ev = opening["event"] if opening else {}
+    rec = fallback_record or {}
+    is_user_msg = opening_ev.get("role") == "user"
+    is_oneshot_usage = bool(opening_ev.get("usageCall") and "stopReason" in opening_ev)
+
+    if is_user_msg:
+        purpose = _infer_user_purpose(opening_ev)
+        jump_seq = prompt_seq
+        raw_text = opening_ev.get("text")
+        prompt_preview = _clip_detail(raw_text, 240) if isinstance(raw_text, str) and raw_text.strip() else None
+        if prompt_preview is None and opening_ev.get("images"):
+            img_count = len(opening_ev["images"])
+            prompt_preview = "[1 Bild]" if img_count == 1 else f"[{img_count} Bilder]"
+    else:
+        raw_p = opening_ev.get("purpose") or rec.get("purpose")
+        purpose = raw_p if raw_p in PURPOSE_LABELS else "user"
+        jump_seq = None if is_oneshot_usage else (first_agent_seq or first_ui_seq)
+        prompt_preview = None
+
+    if purpose == "compaction":
+        compacted = True
+    elif rec.get("compacted"):
+        compacted = True
+
+    started_at = opening["time"] if opening else rec.get("time")
+    model = opening_ev.get("model") or rec.get("model")
+    auth = opening_ev.get("auth") or rec.get("auth") or meta.get("auth")
+    counts = rec.get("usage")
+    stop_reason = rec.get("stop")
+    if stop_event is not None:
+        stop_reason = stop_event.get("stopReason")
+        extracted, qmodel = _extract_usage_counts(stop_event)
+        if qmodel:
+            model = qmodel
+        if extracted is not None:
+            counts = extracted
+
+    tools_info = extract_prompt_tools([] if is_oneshot_usage else turn_events)
+    tool_count = tools_info["toolCallsCount"]
+    cost = prompt_cost(counts, model=model, auth=auth) if counts is not None else None
+
+    duration_ms = None
+    if started_at is not None and stop_ts is not None and stop_ts >= started_at and not is_oneshot_usage:
+        duration_ms = int(round((stop_ts - started_at) * 1000))
+
+    return dict(
+        seq=prompt_seq,
+        chatId=chat_id,
+        chatName=meta.get("name") or ("Hauptchat" if chat_id == "main" else chat_id),
+        time=started_at,
+        finishedAt=stop_ts if not is_oneshot_usage else None,
+        durationMs=duration_ms,
+        model=model,
+        auth=auth,
+        purpose=purpose,
+        reason=format_reason(purpose, tool_calls=tool_count, compacted=compacted),
+        compacted=compacted,
+        stop=stop_reason,
+        promptPreview=prompt_preview,
+        jumpSeq=jump_seq,
+        usage=counts,
+        cost=cost,
+        **tools_info,
     )

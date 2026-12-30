@@ -261,3 +261,27 @@ test('usageDetailNodes renders multi-week history notes and separate Google mode
   assert.match(text,/Wochenbudget · Antigravity · Claude & GPT/)
   assert.match(text,/Kalibriert aus früherem Wochenfenster \(Google AI Pro · ≈ 36 \$\/Woche\)/)
 })
+
+test('usageDetailNodes makes individual prompts clickable and invokes onPrompt',()=>{
+  const {ctx}=loadUsageHelpers()
+  const clicked=[]
+  const proj={id:'p1',auth:'chatgpt',chats:[{id:'main',name:'Hauptchat',auth:'chatgpt'}]}
+  const entry={
+    seq:42,chatId:'main',chatName:'Hauptchat',time:1766400000,model:'gpt-5.4',auth:'chatgpt',
+    purpose:'user',toolCalls:3,compacted:false,reason:'Nutzereingabe · inkl. 3 Tool-Aufrufe',
+    usage:{totalTokens:10000,inputTokens:8000,outputTokens:2000},
+    cost:{usd:0.05},weeklyBudgetPercent:0.1
+  }
+  const data={
+    scope:'chat',chatId:'main',measured:1,vmSeconds:0,vmHours:0,
+    totals:{totalTokens:10000,inputTokens:8000,outputTokens:2000},
+    cost:{currency:'USD',totalUsd:0.05},
+    weeklyBudget:{providers:[],apiKeyUsd:0,hasSubscriptionUsage:false},
+    prompts:[entry]
+  }
+  const nodes=ctx.usageDetailNodes(data,proj,null,50,null,e=>clicked.push(e))
+  const promptBtns=findAll(nodes,n=>n.tag==='button'&&n.cls==='metric usage-prompt')
+  assert.equal(promptBtns.length,1)
+  promptBtns[0].onclick()
+  assert.deepEqual(clicked,[entry])
+})

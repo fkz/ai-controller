@@ -13,13 +13,15 @@ function syncChatOverview(p,chat){
   const name=chat?.name||p.name
   const model=choices.get(draftKey())?.model||chat?.model||p.model||agentDisplayName(chat?.agent||p.agent)
   const home=state.page==='home'
-  const titles={home:name,usage:'Token & Kosten',history:'Skriptläufe',group:'Einzelläufe',run:'Skriptausführung'}
+  const titles={home:name,usage:'Token & Kosten',history:'Skriptläufe',group:'Einzelläufe',run:'Skriptausführung',prompt:'Anfragedetails'}
   $('sectionHeading').textContent=titles[state.page]
   const scopedChat=state.scope===state.cid?chat:p.chats?.find(c=>c.id===state.scope)
   const scopeName=state.scope===null?p.name:scopedChat?.name||state.scope
-  $('sectionSubtitle').textContent=home?p.name+' · '+model:state.page==='usage'?scopeName:p.name+' · '+name
+  const promptEntry=state.page==='prompt'?state.promptEntry:null
+  const promptChatName=promptEntry?(promptEntry.chatName||p.chats?.find(c=>c.id===promptEntry.chatId)?.name||(promptEntry.chatId==='main'?'Hauptchat':promptEntry.chatId)):''
+  $('sectionSubtitle').textContent=home?p.name+' · '+model:state.page==='usage'?scopeName:state.page==='prompt'?[promptChatName,promptEntry?.model||'Standardmodell'].filter(Boolean).join(' · '):p.name+' · '+name
   if(home||state.page==='usage')loadSectionUsage(state,p)
-  $('sectionSubtitle').title=state.scope===null?'':authLabel(scopedChat?.auth||p.auth)
+  $('sectionSubtitle').title=state.scope===null&&state.page==='usage'?'':authLabel((state.page==='prompt'?p.chats?.find(c=>c.id===promptEntry?.chatId):scopedChat)?.auth||p.auth)
   $('sectionRename').hidden=!home||!chat
   $('sectionVm').hidden=!home
   $('sectionVm').dataset.status=p.status
@@ -38,7 +40,7 @@ function showSectionPage(page,restore){
   $('sectionHome').hidden=page!=='home'
   $('sectionCost').hidden=page!=='home'&&!usage
   $('sectionScope').hidden=!usage
-  if(!usage)state.scope=state.cid
+  if(!usage&&page!=='prompt')state.scope=state.cid
   $('sectionContext').hidden=true
   $('sectionUsage').hidden=!usage
   $('sectionBreakdown').hidden=!usage
@@ -49,8 +51,9 @@ function showSectionPage(page,restore){
   $('sectionHistory').hidden=page!=='history'
   $('sectionGroup').hidden=page!=='group'
   $('sectionRunDetail').hidden=page!=='run'
+  $('sectionPromptDetail').hidden=page!=='prompt'
   const previous=state.stack.at(-1)?.page
-  $('chatTab').querySelector('span').textContent=({history:'Skriptläufe',group:'Einzelläufe',home:'Übersicht'})[previous]||'Zum Chat'
+  $('chatTab').querySelector('span').textContent=({history:'Skriptläufe',group:'Einzelläufe',home:'Übersicht',usage:'Token & Kosten'})[previous]||'Zum Chat'
   syncChatOverview(project(),selectedChat())
   const target=restore?.focus?.isConnected?restore.focus:$('chatTab')
   target.focus({preventScroll:true})
@@ -65,12 +68,14 @@ function backInOverview(){
 
 function openChatOverview(page='home'){
   const dialog=$('sections')
-  const state={pid:current,cid:chatId(),origin:config,metric:'cost',stack:[],scope:chatId(),reports:new Map()}
+  const state={pid:current,cid:chatId(),origin:config,metric:'cost',stack:[],scope:chatId(),reports:new Map(),promptDetails:new Map(),promptEntry:null,promptReqId:0}
   activeOverview=state
   dialog.onclose=()=>{
     if(dialog.open)return
     activeOverview=null
     state.reports.clear()
+    state.promptDetails.clear()
+    state.promptEntry=null
     state.report=null
     $('sectionDetails').replaceChildren()
     $('sectionLimits').open=false
@@ -78,6 +83,7 @@ function openChatOverview(page='home'){
     $('sectionHistoryList').replaceChildren()
     $('sectionGroup').replaceChildren()
     $('sectionRunDetail').replaceChildren()
+    $('sectionPromptDetail').replaceChildren()
   }
   dialog.oncancel=e=>{
     e.preventDefault()
@@ -333,7 +339,7 @@ async function loadSectionUsage(state,p){
       details.replaceChildren(...usageDetailNodes(report.data,p,switchUsageScope,report.limit,()=>{
         report.limit+=100
         renderRequests()
-      }))
+      },entry=>openPromptDetail(state,entry)))
     }
     renderRequests()
   }
@@ -463,5 +469,173 @@ function renderSectionShares(state,metric){
     info.append(el('b',percent(100*top.tokens/sum('tokens'))+' der erfassten Token'),' und ',
       el('b',percent(100*top.cost/sum('cost'))+' der geschätzten Kosten'),' aus.')
     plot.append(info)
+  }
+}
+
+function formatToolDuration(ms){
+  if(!Number.isFinite(ms)||ms<0)return ''
+  if(ms<100)return '< 0,1 s'
+  if(ms<1000)return (ms/1000).toLocaleString('de-DE',{minimumFractionDigits:2,maximumFractionDigits:2})+' s'
+  if(ms<60000)return (ms/1000).toLocaleString('de-DE',{maximumFractionDigits:1})+' s'
+  const totalSec=Math.round(ms/1000)
+  return Math.floor(totalSec/60)+':'+String(totalSec%60).padStart(2,'0')+' min'
+}
+
+function promptToolStatusInfo(status){
+  if(status==='failed')return {cls:'err',text:'Fehlgeschlagen'}
+  if(status==='denied')return {cls:'err',text:'Abgelehnt'}
+  if(status==='cancelled')return {cls:'paused',text:'Abgebrochen'}
+  if(status==='in_progress'||status==='pending'||status==='running')return {cls:'running',text:'Läuft'}
+  return {cls:'ok',text:'Erfolgreich'}
+}
+
+function promptToolCategoryLabel(category){
+  if(category==='script')return 'Skript'
+  if(category==='secret')return 'Secret'
+  if(category==='review')return 'Prüfung'
+  if(category==='steps')return 'Schritte'
+  return ''
+}
+
+function renderPromptToolCall(call){
+  const item=el('div','','prompt-tool-call')
+  const head=el('div','','prompt-tool-head')
+  const catLabel=promptToolCategoryLabel(call.category)
+  if(catLabel)head.append(el('span',catLabel,'prompt-tool-cat cat-'+call.category))
+  head.append(el('b',call.title||'Werkzeug'))
+  item.append(head)
+  if(call.detail)item.append(el('code',call.detail,'prompt-tool-detail'))
+  const status=promptToolStatusInfo(call.status)
+  const meta=el('span','','run-meta')
+  meta.append(el('strong',status.text,'run-'+status.cls))
+  const dur=formatToolDuration(call.durationMs)
+  if(dur)meta.append(' · '+dur)
+  item.append(meta)
+  if(call.output&&typeof call.output==='object'){
+    item.append(sectionRunOutput(call.output))
+  }
+  return item
+}
+
+function renderPromptDetail(state,entry,detail,{loading=false,error=''}={}){
+  const box=$('sectionPromptDetail')
+  const fmt=n=>n==null?'–':fmtDeInt(n)
+  const data=detail||{}
+  const usageCounts=data.usage??entry.usage
+  const cost=data.cost??entry.cost
+  const reasonText=data.reason||promptReasonText(entry)
+  const purpose=data.purpose||entry.purpose
+  const toolCount=Number.isFinite(data.toolCallsCount)?data.toolCallsCount:(entry.toolCalls||0)
+  const reasonCls='usage-reason'+(isMetaPurpose(purpose)?' meta':toolCount>0?' tools':'')
+  const targetCid=data.chatId||entry.chatId||state.cid
+  const jumpSeq=Number.isFinite(data.jumpSeq)?data.jumpSeq:null
+
+  const summaryCard=el('div','','prompt-detail-card')
+  const topRow=el('div','','prompt-detail-top')
+  topRow.append(el('span',reasonText,reasonCls))
+  const metaParts=[fmtDeDateTime(data.time??entry.time)]
+  const durText=formatToolDuration(data.durationMs)
+  if(durText)metaParts.push(durText)
+  topRow.append(el('span',metaParts.filter(Boolean).join(' · '),'metric-sub'))
+  summaryCard.append(topRow)
+
+  if(data.promptPreview){
+    summaryCard.append(el('p',data.promptPreview,'prompt-detail-preview'))
+  }
+
+  if(jumpSeq!=null&&typeof jumpToChatMessage==='function'){
+    const jumpBtn=el('button','Zu Nachricht springen','prompt-jump-btn')
+    jumpBtn.type='button'
+    if(targetCid!==state.cid){
+      const targetName=data.chatName||entry.chatName||targetCid
+      jumpBtn.title='Wechselt zu „'+targetName+'“ und springt zur Nachricht'
+    }
+    jumpBtn.onclick=()=>jumpToChatMessage(state.pid,targetCid,jumpSeq)
+    summaryCard.append(jumpBtn)
+  }
+
+  const metrics=el('dl','','prompt-detail-metrics')
+  function addMetric(label,value){
+    metrics.append(el('dt',label),el('dd',value))
+  }
+  addMetric('Token',usageCounts?fmt(usageCounts.totalTokens)+' Token':'Keine Messung')
+  if(cost?.usd!=null)addMetric('Geschätzte Kosten','≈ '+formatUsd(cost.usd))
+  if(entry.weeklyBudgetPercent!=null)addMetric('Wochenbudget',formatBudgetPercent(entry.weeklyBudgetPercent))
+  const modelName=data.model||entry.model||'Standardmodell'
+  addMetric('Modell',cost?.fallback?modelName+' (Ersatztarif '+cost.rateModel+')':modelName)
+  summaryCard.append(metrics)
+
+  const breakdown=formatPromptTokenBreakdown(usageCounts,cost)
+  if(breakdown.length){
+    const bd=el('div','','usage-breakdown prompt-detail-breakdown')
+    for(const part of breakdown)bd.append(el('span',part,'usage-token-part'))
+    summaryCard.append(bd)
+  }
+
+  const toolsSection=el('div','','prompt-tools-section')
+  const toolsHead=el('div','','prompt-tools-head')
+  toolsHead.append(el('h2','Tool-Aufrufe'))
+  if(!loading&&!error){
+    const pGroups=data.parallelGroupsCount||0
+    const countLabel=toolCount===0?'Keine':(toolCount===1?'1 Aufruf':fmt(toolCount)+' Aufrufe')
+      +(pGroups>0?' · '+(pGroups===1?'1 parallele Gruppe':fmt(pGroups)+' parallele Gruppen'):'')
+    toolsHead.append(el('span',countLabel,'metric-sub'))
+  }
+  toolsSection.append(toolsHead)
+
+  if(loading){
+    toolsSection.append(el('p','Tool-Aufrufe werden geladen …','quota-note'))
+  }else if(error){
+    toolsSection.append(el('p',error,'quota-note'))
+  }else if(!Array.isArray(data.toolGroups)||!data.toolGroups.length){
+    toolsSection.append(el('p','Keine Tool-Aufrufe bei dieser Anfrage.','quota-note'))
+  }else{
+    const list=el('div','','prompt-tool-groups')
+    for(const group of data.toolGroups){
+      const calls=Array.isArray(group.calls)?group.calls:[]
+      if(!calls.length)continue
+      if(group.parallel&&calls.length>1){
+        const grpBox=el('div','','prompt-tool-group parallel')
+        const grpHead=el('div','','prompt-parallel-head')
+        grpHead.append(el('span','⇄ '+calls.length+'× parallel','prompt-parallel-badge'))
+        grpBox.append(grpHead)
+        const grpList=el('div','','prompt-parallel-items')
+        for(const call of calls)grpList.append(renderPromptToolCall(call))
+        grpBox.append(grpList)
+        list.append(grpBox)
+      }else{
+        const grpBox=el('div','','prompt-tool-group single')
+        for(const call of calls)grpBox.append(renderPromptToolCall(call))
+        list.append(grpBox)
+      }
+    }
+    toolsSection.append(list)
+  }
+
+  box.replaceChildren(summaryCard,toolsSection)
+}
+
+async function openPromptDetail(state,entry){
+  if(!entry||!Number.isFinite(entry.seq))return
+  const cid=entry.chatId||state.scope||state.cid
+  const cacheKey=cid+':'+entry.seq
+  const reqId=++state.promptReqId
+  state.promptEntry=entry
+  const cached=entry.stop!=null?state.promptDetails.get(cacheKey):null
+  if(cached){
+    renderPromptDetail(state,entry,cached)
+    showSectionPage('prompt')
+    return
+  }
+  renderPromptDetail(state,entry,null,{loading:true})
+  showSectionPage('prompt')
+  const query='?seq='+encodeURIComponent(entry.seq)+(cid?'&chatId='+encodeURIComponent(cid):'')
+  const detail=await request('/'+state.pid+'/usage-prompt'+query).catch(()=>null)
+  if(!$('sections').open||activeOverview!==state||state.origin!==config||state.promptReqId!==reqId||state.page!=='prompt')return
+  if(detail){
+    if(detail.stop!=null)state.promptDetails.set(cacheKey,detail)
+    renderPromptDetail(state,entry,detail)
+  }else{
+    renderPromptDetail(state,entry,null,{error:'Anfragedetails nicht verfügbar'})
   }
 }

@@ -407,3 +407,61 @@ test('shutdown preview survives a client reload until the matching history entry
   context.show([{event}],p)
   assert.deepEqual(nodes,[event])
 })
+
+test('historyNodes tags messages with seq and jumpToChatMessage scrolls and highlights target across chats',()=>{
+  const rendered=ctx.historyNodes([
+    {seq:5,time:100,event:{role:'user',text:'Erste Nachricht'}},
+    {seq:8,time:105,event:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Antwort 1'}}},
+    {seq:9,time:106,event:{stopReason:'end_turn'}},
+    {seq:12,time:200,event:{role:'user',text:'Zweite Nachricht'}}
+  ],{querySelectorAll:()=>[]})
+  assert.equal(rendered[0].dataset.seq,'5')
+  assert.equal(rendered[2].dataset.seq,'8')
+  assert.equal(rendered[2].dataset.turnSeq,'5')
+  assert.equal(rendered[3].dataset.seq,'12')
+
+  const scrolled=[]
+  const addedClasses=[]
+  const makeMsg=seq=>({
+    tag:'article',tagName:'ARTICLE',dataset:{seq:String(seq)},offsetWidth:10,
+    scrollIntoView(opts){scrolled.push({seq,opts})},
+    classList:{
+      add(c){addedClasses.push({seq,c})},
+      remove(){}
+    }
+  })
+  const feed={
+    children:[makeMsg(5),makeMsg(12)],
+    querySelectorAll:()=>[],
+    replaceChildren(...items){this.children=items}
+  }
+  let closed=false, selected=null
+  const sections={open:true,close(){this.open=false;closed=true}}
+  const jumpCtx=require('vm').createContext({
+    config:{url:'x'},current:'p1',chatId:()=>jumpCtx._cid,_cid:'main',
+    tabName:()=>'history',show:{_unread:true},
+    $:id=>id==='feed'?feed:id==='sections'?sections:{},
+    select:(pid,cid)=>{selected={pid,cid};jumpCtx.current=pid;jumpCtx._cid=cid},
+    selectTab(){},setTimeout:()=>1,clearTimeout(){},
+    matchMedia:()=>({matches:false})
+  })
+  require('vm').runInContext(
+    source.slice(source.indexOf('let pendingMessageJump=null'),source.indexOf('function show(data,p,')),
+    jumpCtx
+  )
+
+  // Immediate jump in same chat
+  jumpCtx.jumpToChatMessage('p1','main',12)
+  assert.equal(closed,true)
+  assert.equal(scrolled.length,1)
+  assert.equal(scrolled[0].seq,12)
+  assert.deepEqual(addedClasses,[{seq:12,c:'message-jump-highlight'}])
+
+  // Cross-chat jump defers until history renders
+  sections.open=true
+  jumpCtx.jumpToChatMessage('p1','c2',5)
+  assert.deepEqual(selected,{pid:'p1',cid:'c2'})
+  assert.equal(jumpCtx.applyPendingMessageJump(feed,false),true)
+  assert.equal(scrolled.length,2)
+  assert.equal(scrolled[1].seq,5)
+})

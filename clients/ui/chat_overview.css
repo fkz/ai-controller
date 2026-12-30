@@ -100,7 +100,7 @@
 @media(prefers-reduced-motion:no-preference){
   .run-toggle::after{transition:transform .2s ease}
   .run-reveal{transition:grid-template-rows .24s cubic-bezier(.2,.8,.2,1),opacity .18s ease}
-  #sectionHistory,#sectionGroup,#sectionRunDetail,#sectionUsage{animation:section-enter .18s ease-out}
+  #sectionHistory,#sectionGroup,#sectionRunDetail,#sectionPromptDetail,#sectionUsage{animation:section-enter .18s ease-out}
 }
 @keyframes section-enter{from{opacity:0;transform:translateY(6px)}}
 #sectionScope{margin:0 0 14px}
@@ -132,7 +132,39 @@
 #sectionDetails .usage-more-btn{color:#17664e}
 #sectionDetails .usage-token-part{white-space:normal}
 #sectionDetails .usage-prompt span{flex:none;max-width:100%}
+#sectionDetails button.usage-prompt{position:relative;width:100%;text-align:left;cursor:pointer;padding-right:28px}
+#sectionDetails button.usage-prompt:hover{background:#eef5f2;border-color:#c9ddd5}
+#sectionDetails button.usage-prompt::after{content:"";position:absolute;right:13px;top:50%;width:6px;height:6px;transform:translateY(-50%) rotate(-45deg);border:solid #81928a;border-width:0 1.5px 1.5px 0}
 #sectionDetails .quota-badge{white-space:nowrap}
+#sectionPromptDetail{display:flex;flex-direction:column;gap:18px}
+.prompt-detail-card{padding:17px;border-radius:18px;background:#fff;border:1px solid #e6eae6;display:flex;flex-direction:column;gap:12px}
+.prompt-detail-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 10px}
+.prompt-detail-preview{margin:0;padding:10px 12px;border-radius:11px;background:#f4f7f5;color:#2c423d;font-size:13px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+#sections .prompt-jump-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;min-height:40px;padding:9px 14px;border-radius:12px;background:#e2f5ee;color:#11533f;font-size:14px;font-weight:620;cursor:pointer}
+#sections .prompt-jump-btn:hover{background:#d1ede2}
+#sections .prompt-jump-btn::after{content:"↗";font-size:14px;line-height:1}
+.prompt-detail-metrics{display:grid;grid-template-columns:auto 1fr;gap:8px 12px;font-size:13px;margin:2px 0 0;padding-top:12px;border-top:1px solid #ebf0ec}
+.prompt-detail-metrics dt{color:#65736e}
+.prompt-detail-metrics dd{margin:0;text-align:right;font-weight:550;color:#172e29}
+.prompt-detail-breakdown{padding-top:10px;border-top:1px solid #ebf0ec}
+.prompt-tools-section{display:flex;flex-direction:column;gap:10px}
+.prompt-tools-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:6px 10px;padding:0 2px}
+.prompt-tool-groups{display:flex;flex-direction:column;gap:10px}
+.prompt-tool-group.single{background:#fff;border:1px solid #e6eae6;border-radius:15px;padding:12px 14px}
+.prompt-tool-group.parallel{background:#f2f7fd;border:1px solid #cfe0f5;border-left:4px solid #2563eb;border-radius:15px;padding:10px 12px 12px;display:flex;flex-direction:column;gap:8px}
+.prompt-parallel-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.prompt-parallel-badge{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:650;padding:2px 9px;border-radius:999px;background:#dbeafe;color:#1d4ed8}
+.prompt-parallel-items{display:flex;flex-direction:column;gap:8px}
+.prompt-tool-group.parallel .prompt-tool-call{background:#fff;border:1px solid #dce6f2;border-radius:11px;padding:10px 12px}
+.prompt-tool-call{display:flex;flex-direction:column;gap:4px;min-width:0}
+.prompt-tool-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+.prompt-tool-head b{font-size:13.5px;font-weight:620;color:#172e29;overflow-wrap:anywhere}
+.prompt-tool-cat{display:inline-flex;align-items:center;font-size:11px;font-weight:650;padding:1.5px 7px;border-radius:999px;flex:none}
+.prompt-tool-cat.cat-script{background:#e2f5ee;color:#146948}
+.prompt-tool-cat.cat-secret{background:#f1eafd;color:#6f3fb0}
+.prompt-tool-cat.cat-review{background:#fef3c7;color:#92400e}
+.prompt-tool-cat.cat-steps{background:#eef2f7;color:#475569}
+.prompt-tool-detail{display:block;font:12px/1.45 monospace;color:#415853;white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f7f5;padding:5px 8px;border-radius:7px;margin:2px 0}
 @media(max-width:420px){
   .model-breakdown{padding:12px 10px}
   .model-breakdown table{font-size:12px}

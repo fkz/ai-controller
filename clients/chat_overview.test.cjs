@@ -293,3 +293,119 @@ test('overview and history show latest output and mixed results, with older logs
   $('chatTab').onclick()
   assert.equal(output.children[0]['aria-expanded'],'true')
 })
+
+test('clicking a prompt opens detail view with parallel tool groups, script/secret badges, jump button and preserves project scope',async()=>{
+  const {ctx,$,requests}=setup()
+  const jumps=[]
+  ctx.jumpToChatMessage=(pid,cid,seq)=>jumps.push({pid,cid,seq})
+  const p={id:'p',name:'Project',status:'running',model:'gpt-5.4',chats:[
+    {id:'c1',name:'Aktuell',lastSeq:5},
+    {id:'c2',name:'Anderer Chat',lastSeq:12}
+  ]}
+  ctx.project=()=>p
+  ctx.openChatOverview('usage')
+  $('scopeProject').onclick()
+  const promptEntry={
+    seq:10,chatId:'c2',chatName:'Anderer Chat',time:1766400000,model:'gpt-5.4',
+    purpose:'user',toolCalls:3,stop:'end_turn',
+    usage:{totalTokens:12000,inputTokens:10000,outputTokens:2000},
+    cost:{usd:0.06},weeklyBudgetPercent:0.1
+  }
+  const bgEntry={
+    seq:11,chatId:'c2',chatName:'Anderer Chat',time:1766400005,model:'gpt-5.4-mini',
+    purpose:'title',toolCalls:0,stop:'end_turn',
+    usage:{totalTokens:200,inputTokens:150,outputTokens:50},cost:{usd:0.001}
+  }
+  requests[1].resolve({
+    scope:'project',chatId:null,measured:2,vmSeconds:0,vmHours:0,
+    totals:{totalTokens:12200,inputTokens:10150,outputTokens:2050},
+    cost:{totalUsd:0.061},weeklyBudget:{providers:[]},
+    chats:[{chatId:'c2',name:'Anderer Chat',prompts:2,measured:2,totalTokens:12200,costUsd:0.061}],
+    prompts:[promptEntry,bgEntry]
+  })
+  await new Promise(resolve=>setImmediate(resolve))
+  const promptBtns=$('sectionDetails').children.filter(n=>n.tag==='button'&&n.className==='metric usage-prompt')
+  assert.equal(promptBtns.length,2)
+  // Latest prompt is bgEntry (index 0), older is promptEntry (index 1).
+  promptBtns[1].onclick()
+  assert.equal($('sectionPromptDetail').hidden,false)
+  assert.equal($('sectionHeading').textContent,'Anfragedetails')
+  assert.equal($('chatTab').textContent,'Token & Kosten')
+  assert.equal(requests[2].path,'/p/usage-prompt?seq=10&chatId=c2')
+
+  requests[2].resolve({
+    seq:10,chatId:'c2',chatName:'Anderer Chat',time:1766400000,durationMs:4200,
+    model:'gpt-5.4',purpose:'user',reason:'Nutzereingabe · inkl. 3 Tool-Aufrufe',stop:'end_turn',
+    promptPreview:'Bitte Skripte prüfen und Secret anfragen',jumpSeq:10,
+    usage:{totalTokens:12000,inputTokens:10000,outputTokens:2000},
+    cost:{usd:0.06},toolCallsCount:3,parallelGroupsCount:1,parallelToolCallsCount:2,
+    toolGroups:[
+      {
+        parallel:true,count:2,calls:[
+          {id:'t1',seq:11,endSeq:14,category:'tool',title:'read_file',detail:'api.py',status:'completed',durationMs:200},
+          {id:'t2',seq:12,endSeq:15,category:'script',title:'Skripte abfragen',detail:'2 aktivierte Skripte',status:'completed',durationMs:180}
+        ]
+      },
+      {
+        parallel:false,count:1,calls:[
+          {id:'t3',seq:16,endSeq:17,category:'secret',title:'Secret „api-key“ anfragen',detail:'Für diesen Chat freigegeben',status:'completed',durationMs:900}
+        ]
+      },
+      {
+        parallel:false,count:1,calls:[
+          {id:'t4',seq:18,endSeq:19,category:'script',title:'Skript „deploy“',detail:'Args: staging · Controller · Exit 0',status:'completed',durationMs:1200,args:['staging'],output:{stdout:'ok staging\n',stderr:'',truncated:false}}
+        ]
+      }
+    ]
+  })
+  await new Promise(resolve=>setImmediate(resolve))
+
+  const allText=(function walk(n){
+    if(!n)return ''
+    return [n.text||'',...(n.children||[]).map(walk)].filter(Boolean).join(' ')
+  })($('sectionPromptDetail'))
+  assert.match(allText,/Bitte Skripte prüfen und Secret anfragen/)
+  assert.match(allText,/Zu Nachricht springen/)
+  assert.match(allText,/2× parallel/)
+  assert.match(allText,/Skript/)
+  assert.match(allText,/Skripte abfragen/)
+  assert.match(allText,/Secret/)
+  assert.match(allText,/Secret „api-key“ anfragen/)
+
+  const findNode=(n,pred)=>{
+    if(!n)return null
+    if(pred(n))return n
+    for(const c of n.children||[]){const r=findNode(c,pred);if(r)return r}
+    return null
+  }
+  const jumpBtn=findNode($('sectionPromptDetail'),n=>n.className==='prompt-jump-btn')
+  assert.ok(jumpBtn)
+  jumpBtn.onclick()
+  assert.deepEqual(jumps,[{pid:'p',cid:'c2',seq:10}])
+
+  const outToggle=findNode($('sectionPromptDetail'),n=>n.className==='run-toggle')
+  assert.ok(outToggle)
+  assert.equal(outToggle.text,'Ausgabe')
+  const outPanel=findNode($('sectionPromptDetail'),n=>n.className==='run-log')
+  outPanel.children[1].getClientRects=()=>[]
+  outToggle.onclick()
+  assert.equal(outPanel.children[1].children[0].children[1].text,'ok staging\n')
+
+  // Back restores usage page with project scope still active, and reopening uses cache.
+  $('chatTab').onclick()
+  assert.equal($('sectionUsage').hidden,false)
+  assert.equal($('scopeProject')['aria-pressed'],'true')
+  promptBtns[1].onclick()
+  assert.equal(requests.length,3)
+
+  // Background title call with jumpSeq:null does not show jump button.
+  $('chatTab').onclick()
+  promptBtns[0].onclick()
+  requests[3].resolve({
+    seq:11,chatId:'c2',chatName:'Anderer Chat',time:1766400005,model:'gpt-5.4-mini',
+    purpose:'title',reason:'Chat-Titel generieren',stop:'end_turn',
+    jumpSeq:null,toolGroups:[],toolCallsCount:0,parallelGroupsCount:0,parallelToolCallsCount:0
+  })
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(findNode($('sectionPromptDetail'),n=>n.className==='prompt-jump-btn'),null)
+})

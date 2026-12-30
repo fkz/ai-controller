@@ -2428,6 +2428,175 @@ class Lifecycle(unittest.TestCase):
             60_000,
         )
 
+    def test_usage_prompt_detail_parallel_tools_scripts_and_secrets(self):
+        p = self.call("", {"name": "prompt-detail", "auth": "chatgpt"}, 201)
+        pid = p["id"]
+        c2 = self.call(f"/{pid}/chats", {"name": "Followup", "auth": "google"}, 201)
+        proj = api.projects()[pid]
+
+        def add_ev(body, cid="main", ts=None):
+            api.event(proj, body, cid)
+            with api.db_lock, api.db:
+                row = api.db.execute("SELECT MAX(seq) FROM events").fetchone()
+                seq = row[0]
+                if ts is not None:
+                    api.db.execute("UPDATE events SET ts=? WHERE seq=?", (ts, seq))
+            return seq
+
+        t0 = 1766400000.0
+        user_seq = add_ev({"role": "user", "text": "Prüfe Skripte und deploye bitte", "model": "gpt-5.4"}, "main", t0)
+        # Parallel group 1: read_file + ai_controller/list_scripts (with nested mcpCall deduplication)
+        add_ev(
+            {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "read_file", "kind": "read", "status": "in_progress",
+             "rawInput": {"Path": "ai-controller/api.py"}},
+            "main",
+            t0 + 1.0,
+        )
+        add_ev(
+            {"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "call_mcp_tool", "kind": "mcp", "status": "in_progress",
+             "rawInput": {"ServerName": "ai_controller", "ToolName": "list_scripts", "Arguments": {}}},
+            "main",
+            t0 + 1.1,
+        )
+        add_ev(
+            {"mcpCall": {"server": "ai_controller", "tool": "list_scripts", "status": "completed", "count": 3,
+                         "startedAt": t0 + 1.15, "finishedAt": t0 + 1.35, "durationMs": 200}},
+            "main",
+            t0 + 1.35,
+        )
+        add_ev({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}, "main", t0 + 1.5)
+        add_ev({"sessionUpdate": "tool_call_update", "toolCallId": "t2", "status": "completed"}, "main", t0 + 1.6)
+
+        # Interleaved one-shot usageCall mid-turn must NOT cut off the user turn.
+        title_seq = add_ev(
+            {"usageCall": True, "purpose": "title", "model": "gpt-5.4-mini", "stopReason": "end_turn",
+             "usage": {"totalTokens": 200, "inputTokens": 150, "outputTokens": 50}},
+            "main",
+            t0 + 2.0,
+        )
+
+        # Sequential run_script wrapped by ACP tool_call + scriptRun + mcpCall -> deduplicated into 1 call.
+        add_ev(
+            {"sessionUpdate": "tool_call", "toolCallId": "t3", "title": "ai_controller/run_script", "status": "in_progress",
+             "rawInput": {"name": "deploy", "args": ["prod"], "reason": "Deploy build"}},
+            "main",
+            t0 + 3.0,
+        )
+        add_ev(
+            {"scriptRun": {"runId": 9, "name": "deploy", "target": "controller", "args": ["prod"],
+                           "exitCode": 0, "timedOut": False, "durationMs": 1400, "approved": "auto",
+                           "stdout": "deployed prod\n", "stderr": "", "truncated": False}},
+            "main",
+            t0 + 4.4,
+        )
+        add_ev(
+            {"mcpCall": {"server": "ai_controller", "tool": "run_script", "name": "deploy", "args": ["prod"],
+                         "status": "completed", "target": "controller", "exitCode": 0,
+                         "startedAt": t0 + 3.0, "finishedAt": t0 + 4.45, "durationMs": 1450}},
+            "main",
+            t0 + 4.45,
+        )
+        add_ev({"sessionUpdate": "tool_call_update", "toolCallId": "t3", "status": "completed"}, "main", t0 + 4.5)
+
+        # Parallel group 2 (standalone controller calls without ACP tool_call wrapper):
+        # secretDecision + mcpCall pair overlapping in time with standalone list_secrets mcpCall.
+        add_ev(
+            {"secretDecision": "granted", "secretName": "github-token", "secretScope": "chat",
+             "secretPath": "/home/runner/.chat-secrets/main/github-token"},
+            "main",
+            t0 + 6.0,
+        )
+        add_ev(
+            {"mcpCall": {"server": "ai_controller", "tool": "request_secret", "name": "github-token",
+                         "status": "granted", "scope": "chat",
+                         "startedAt": t0 + 5.5, "finishedAt": t0 + 6.2, "durationMs": 700}},
+            "main",
+            t0 + 6.2,
+        )
+        add_ev(
+            {"mcpCall": {"server": "ai_controller", "tool": "list_secrets", "status": "completed",
+                         "grantedCount": 1, "availableCount": 2,
+                         "startedAt": t0 + 5.8, "finishedAt": t0 + 6.3, "durationMs": 500}},
+            "main",
+            t0 + 6.3,
+        )
+
+        # Sequential standalone denied scriptDecision.
+        add_ev({"scriptDecision": "denied", "scriptName": "wipe-db", "reason": "Nicht nötig"}, "main", t0 + 8.0)
+
+        add_ev({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Fertig!"}}, "main", t0 + 9.0)
+        add_ev(
+            {"stopReason": "end_turn",
+             "usage": {"totalTokens": 12000, "inputTokens": 9000, "cachedReadTokens": 2000, "outputTokens": 1000}},
+            "main",
+            t0 + 10.0,
+        )
+
+        detail = self.call(f"/{pid}/usage-prompt?seq={user_seq}&chatId=main")
+        self.assertEqual(detail["seq"], user_seq)
+        self.assertEqual(detail["chatId"], "main")
+        self.assertEqual(detail["jumpSeq"], user_seq)
+        self.assertEqual(detail["promptPreview"], "Prüfe Skripte und deploye bitte")
+        self.assertEqual(detail["durationMs"], 10000)
+        self.assertEqual(detail["toolCallsCount"], 6)
+        self.assertEqual(detail["parallelGroupsCount"], 2)
+        self.assertEqual(detail["parallelToolCallsCount"], 4)
+
+        groups = detail["toolGroups"]
+        self.assertEqual(len(groups), 4)
+        # Group 0: parallel [read_file, list_scripts]
+        self.assertTrue(groups[0]["parallel"])
+        self.assertEqual(groups[0]["count"], 2)
+        self.assertEqual(groups[0]["calls"][0]["title"], "read_file")
+        self.assertEqual(groups[0]["calls"][0]["detail"], "ai-controller/api.py")
+        self.assertEqual(groups[0]["calls"][1]["category"], "script")
+        self.assertEqual(groups[0]["calls"][1]["title"], "Skripte abfragen")
+        self.assertEqual(groups[0]["calls"][1]["detail"], "3 aktivierte Skripte")
+        # Group 1: sequential run_script deploy (deduped, with args and output)
+        self.assertFalse(groups[1]["parallel"])
+        self.assertEqual(groups[1]["calls"][0]["category"], "script")
+        self.assertEqual(groups[1]["calls"][0]["title"], "Skript „deploy“")
+        self.assertIn("Exit 0", groups[1]["calls"][0]["detail"])
+        self.assertIn("Auto-Freigabe", groups[1]["calls"][0]["detail"])
+        self.assertEqual(groups[1]["calls"][0]["args"], ["prod"])
+        self.assertEqual(
+            groups[1]["calls"][0]["output"],
+            {"stdout": "deployed prod\n", "stderr": "", "truncated": False},
+        )
+        # Group 2: parallel standalone [request_secret, list_secrets]
+        self.assertTrue(groups[2]["parallel"])
+        self.assertEqual(groups[2]["count"], 2)
+        self.assertEqual(groups[2]["calls"][0]["category"], "secret")
+        self.assertEqual(groups[2]["calls"][0]["title"], "Secret „github-token“ anfragen")
+        self.assertEqual(groups[2]["calls"][0]["detail"], "Für diesen Chat freigegeben")
+        self.assertEqual(groups[2]["calls"][1]["category"], "secret")
+        self.assertEqual(groups[2]["calls"][1]["title"], "Secrets abfragen")
+        self.assertEqual(groups[2]["calls"][1]["detail"], "1 freigegeben · 2 verfügbar")
+        # Group 3: sequential denied scriptDecision
+        self.assertFalse(groups[3]["parallel"])
+        self.assertEqual(groups[3]["calls"][0]["category"], "script")
+        self.assertEqual(groups[3]["calls"][0]["status"], "denied")
+        self.assertIn("Abgelehnt", groups[3]["calls"][0]["detail"])
+        self.assertIn("Nicht nötig", groups[3]["calls"][0]["detail"])
+
+        # One-shot background usageCall has no jumpSeq and no tools.
+        title_detail = self.call(f"/{pid}/usage-prompt?seq={title_seq}&chatId=main")
+        self.assertIsNone(title_detail["jumpSeq"])
+        self.assertEqual(title_detail["toolGroups"], [])
+        self.assertEqual(title_detail["toolCallsCount"], 0)
+
+        # Streaming followup usageCall jumps to its agent reply seq.
+        fu_seq = add_ev({"usageCall": True, "purpose": "followup", "model": "gemini-4-neon"}, c2["id"], t0 + 20.0)
+        reply_seq = add_ev({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Antwort"}}, c2["id"], t0 + 21.0)
+        add_ev({"stopReason": "end_turn", "usage": {"totalTokens": 500, "inputTokens": 400, "outputTokens": 100}}, c2["id"], t0 + 22.0)
+        fu_detail = self.call(f"/{pid}/usage-prompt?seq={fu_seq}&chatId={c2['id']}")
+        self.assertEqual(fu_detail["jumpSeq"], reply_seq)
+
+        # Validation / 404 cases
+        self.call(f"/{pid}/usage-prompt?seq=abc", None, 400)
+        self.call(f"/{pid}/usage-prompt?seq=999999", None, 404)
+        self.call(f"/{pid}/usage-prompt?seq={user_seq}&chatId=nope", None, 404)
+
     def test_vm_hours(self):
         events = [
             {"time": 0, "event": {"vmEvent": "start", "vm": 1, "at": 0}},

@@ -111,7 +111,9 @@ footer{justify-content:flex-end;margin-top:20px}#warning,#login{padding:14px 5%;
 .progress-step.is-failed{color:#b91c1c;font-weight:600}
 .progress-step.is-failed .progress-step-icon{color:#b91c1c}
 @keyframes spin{to{transform:rotate(360deg)}}
-@media(prefers-reduced-motion:reduce){#progress:before,header #regenTitle.spinning svg{animation:none}}
+@keyframes messageJumpFlash{0%{box-shadow:0 0 0 3px #17765988;background-color:#e2f5ee}70%{box-shadow:0 0 0 3px #17765944}100%{box-shadow:0 0 0 0 transparent}}
+.message-jump-highlight{animation:messageJumpFlash 2.2s ease-out;border-radius:14px}
+@media(prefers-reduced-motion:reduce){#progress:before,header #regenTitle.spinning svg{animation:none}.message-jump-highlight{animation:none;outline:2px solid var(--accent);outline-offset:2px}}
 .pending{opacity:.8}
 
 #questionForm{overflow:auto;max-height:60dvh;padding:14px 5%;border-top:1px solid var(--stroke);background:var(--panel)}

@@ -322,7 +322,7 @@ let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFail
 const slowLimit=1000, runningRequests=new Set()
 const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
 const routeNames={
-  history:'Chatverlauf',usage:'Verbrauch',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
+  history:'Chatverlauf',usage:'Verbrauch','usage-prompt':'Anfragedetails',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
   images:'Bilder',secrets:'Secrets',scripts:'Skripte',cron:'Cron-Jobs','script-runs':'Skript-Läufe',account:'Kontostatus',google:'Google-Konto',mistral:'Mistral-Konto',
   models:'Modelle','model-options':'Modelloptionen',chats:'Chats',fork:'Chat forken',move:'Chat verschieben',route:'Projektauswahl',settings:'Einstellungen',answer:'Rückfrage beantworten',
   chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
@@ -2080,8 +2080,9 @@ function historyNodes(data,feed,opts=null){
     }
     nodes.splice(from,to-from,...replaced)
   }
-  function message(text,cls,time,images){
+  function message(text,cls,time,images,msgSeq){
     const node=el('article',text||'',cls)
+    if(msgSeq!=null&&node.dataset)node.dataset.seq=String(msgSeq)
     if(text)renderMessage(node)
     if(cls==='agent'&&typeof showChatImages==='function')showChatImages(node,current,chatId())
     if(images?.length){
@@ -2150,11 +2151,12 @@ function historyNodes(data,feed,opts=null){
     return info.content?.map(item=>item.type==='terminal'?terminal:item.content?.text??toolText(item))
       .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
   }
-  let start,first,answer,answerNode,answerStamp,chunk,previousTool,turnAgent=null
+  let start,first,answer,answerNode,answerStamp,chunk,previousTool,turnAgent=null,turnStartSeq=null
   function flush(){
     if(!chunk)return
-    const created=message(chunk.text,'agent',chunk.time)
-    if(turnAgent)created.node.dataset.agent=turnAgent
+    const created=message(chunk.text,'agent',chunk.time,null,chunk.seq)
+    if(turnAgent&&created.node.dataset)created.node.dataset.agent=turnAgent
+    if(turnStartSeq!=null&&created.node.dataset)created.node.dataset.turnSeq=String(turnStartSeq)
     answer=nodes.length-1
     answerNode=created.node
     answerStamp=created.stampNode
@@ -2181,6 +2183,7 @@ function historyNodes(data,feed,opts=null){
     if(e.contextCompacted){
       flush()
       const box=el('div','','agent-switch-divider compaction-divider')
+      if(seq!=null&&box.dataset)box.dataset.seq=String(seq)
       const label=el('span','↻ Kontext komprimiert')
       box.append(label)
       nodes.push(box)
@@ -2189,7 +2192,7 @@ function historyNodes(data,feed,opts=null){
       continue
     }
     if(e.sessionUpdate==='agent_message_chunk'&&e.content?.type==='text'){
-      chunk??={text:'',time}
+      chunk??={text:'',time,seq}
       chunk.text+=e.content.text
       continue
     }
@@ -2204,8 +2207,9 @@ function historyNodes(data,feed,opts=null){
       else if(e.auth==='google'||e.auth==='gemini-api-key')turnAgent='antigravity'
       else if(e.auth==='mistral'||e.auth==='mistral-api-key')turnAgent='vibe'
       else if(e.auth==='chatgpt'||e.auth==='api-key')turnAgent='codex'
-      message(e.text,'you',time,e.images)
+      message(e.text,'you',time,e.images,seq)
       start=time
+      turnStartSeq=seq
       first=nodes.length
       answer=undefined
       answerNode=answerStamp=null
@@ -2213,8 +2217,8 @@ function historyNodes(data,feed,opts=null){
     }else if(e.questionAnswers){
       flush()
       for(const row of e.questionAnswers){
-        message(row.title,'agent',time)
-        message(row.value,'you',time)
+        message(row.title,'agent',time,null,seq)
+        message(row.value,'you',time,null,seq)
       }
     }else if(['tool_call','tool_call_update'].includes(e.sessionUpdate)){
       flush()
@@ -2387,12 +2391,17 @@ function historyNodes(data,feed,opts=null){
         const title='Für '+Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')+' Minuten gearbeitet'
         const steps=nodes.splice(first,answer-first)
         const header=steps.length?fold('turn'+seq,title,'steps'):el('div',title,'steps')
+        if(header.dataset){
+          if(seq!=null)header.dataset.seq=String(seq)
+          if(turnStartSeq!=null)header.dataset.turnSeq=String(turnStartSeq)
+        }
         header.append(...steps)
         nodes.splice(first,0,header)
       }else if(start!=null){
         collapseToolRuns(first,nodes.length)
       }
       start=undefined
+      turnStartSeq=null
       answer=undefined
       answerNode=answerStamp=null
     }
@@ -2461,6 +2470,73 @@ function historyNodes(data,feed,opts=null){
   return nodes
 }
 
+let pendingMessageJump=null, jumpHighlightTimer=null
+function findFeedMessageBySeq(feed,targetSeq){
+  if(!feed||!Number.isFinite(targetSeq))return null
+  const children=Array.from(feed.children||[])
+  const exact=children.find(n=>Number(n.dataset?.seq)===targetSeq)
+  if(exact)return exact
+  const byTurn=children.find(n=>Number(n.dataset?.turnSeq)===targetSeq&&(n.tagName==='ARTICLE'||n.tag==='article'))
+  if(byTurn)return byTurn
+  const byTurnAny=children.find(n=>Number(n.dataset?.turnSeq)===targetSeq)
+  if(byTurnAny)return byTurnAny
+  let best=null, bestSeq=Infinity
+  for(const n of children){
+    const s=Number(n.dataset?.seq)
+    if(Number.isFinite(s)&&s>=targetSeq&&s<bestSeq){
+      best=n
+      bestSeq=s
+    }
+  }
+  return best
+}
+function scrollToFeedMessage(feed,node){
+  if(!feed||!node)return
+  const reduced=typeof matchMedia==='function'&&matchMedia('(prefers-reduced-motion: reduce)').matches
+  if(typeof node.scrollIntoView==='function'){
+    node.scrollIntoView({behavior:reduced?'instant':'smooth',block:'center'})
+  }else if(typeof node.getBoundingClientRect==='function'&&typeof feed.getBoundingClientRect==='function'){
+    feed.scrollTop+=node.getBoundingClientRect().top-feed.getBoundingClientRect().top-Math.round((feed.clientHeight||0)/3)
+  }
+  if(node.classList){
+    if(jumpHighlightTimer){clearTimeout(jumpHighlightTimer);jumpHighlightTimer=null}
+    for(const prev of feed.querySelectorAll?.('.message-jump-highlight')||[]){
+      prev.classList?.remove('message-jump-highlight')
+    }
+    node.classList.remove('message-jump-highlight')
+    void node.offsetWidth
+    node.classList.add('message-jump-highlight')
+    jumpHighlightTimer=setTimeout(()=>{
+      node.classList.remove('message-jump-highlight')
+      jumpHighlightTimer=null
+    },2200)
+  }
+}
+function applyPendingMessageJump(feed,stale){
+  const jump=pendingMessageJump
+  if(!jump||jump.origin!==config||jump.pid!==current||jump.cid!==chatId()||tabName()!=='history')return false
+  const target=findFeedMessageBySeq(feed,jump.seq)
+  if(target){
+    pendingMessageJump=null
+    show._unread=false
+    scrollToFeedMessage(feed,target)
+    return true
+  }
+  if(!stale)pendingMessageJump=null
+  return false
+}
+function jumpToChatMessage(pid,cid,targetSeq){
+  if(!pid||!cid||!Number.isFinite(targetSeq))return
+  pendingMessageJump={pid,cid,seq:targetSeq,origin:config}
+  if($('sections')?.open)$('sections').close()
+  if(current===pid&&chatId()===cid){
+    if(tabName()!=='history')selectTab('history')
+    else applyPendingMessageJump($('feed'),false)
+  }else{
+    select(pid,cid)
+  }
+}
+
 function show(data,p,stale=false) {
   const started=performance.now()
   const key=draftKey(), localTask=actions.get(key)
@@ -2486,7 +2562,10 @@ function show(data,p,stale=false) {
       if(entry.hadImages&&typeof setDraftImages==='function'){setDraftImages(key,[]);renderAttachments();updateTurnActions()}
     }
     const routeNotice=typeof recentRouteNotices!=='undefined'?(recentRouteNotices.get(key)||null):null
-    if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||'')&&show._forkDisabled===forkDisabled&&show._routeNotice===routeNotice)return
+    if(lastView&&show._ref===data&&show._key===key&&show._task===(task?.requestId||'')&&show._forkDisabled===forkDisabled&&show._routeNotice===routeNotice){
+      if(typeof applyPendingMessageJump==='function')applyPendingMessageJump($('feed'),stale)
+      return
+    }
   }
   const filesChatsSnap=files?(p?.chats||[]).map(c=>[c.id,c.name,!!c.archived]):null
   const signature=isHistory
@@ -2576,6 +2655,10 @@ function show(data,p,stale=false) {
     }
   }
   feed.replaceChildren(...nodes)
+  if(isHistory&&typeof applyPendingMessageJump==='function'&&applyPendingMessageJump(feed,stale)){
+    recordTiming({operation:'Ansicht darstellen',time:Date.now(),ms:performance.now()-started,result:'OK'})
+    return
+  }
   let target
   if(isHistory&&show._unread&&!stale){
     show._unread=false
@@ -3244,7 +3327,7 @@ function budgetSourceNote(provider){
   }
   return 'Heuristik ohne Abo-Abfrage (Annahme ≈ '+weekly+' · Kontingente aktualisieren für Plan)'
 }
-function usageDetailNodes(data,p,onChat,limit,onMore){
+function usageDetailNodes(data,p,onChat,limit,onMore,onPrompt){
   const nodes=[]
   const fmt=n=>n==null?'–':fmtDeInt(n)
   const activeCid=chatId()
@@ -3372,7 +3455,8 @@ function usageDetailNodes(data,p,onChat,limit,onMore){
   const visibleCount=Math.min(allPrompts.length,limit)
   for(let idx=allPrompts.length-1;idx>=allPrompts.length-visibleCount;idx--){
     const entry=allPrompts[idx]
-    const item=el('div','','metric usage-prompt')
+    const item=el('button','','metric usage-prompt')
+    item.type='button'
     const top=el('div','','file usage-prompt-top')
     const left=el('div','','usage-prompt-left')
     const labelParts=[entry.model||'Standardmodell']
@@ -3394,6 +3478,9 @@ function usageDetailNodes(data,p,onChat,limit,onMore){
       const bd=el('div','','usage-breakdown')
       for(const part of breakdown)bd.append(el('span',part,'usage-token-part'))
       item.append(bd)
+    }
+    if(typeof onPrompt==='function'){
+      item.onclick=()=>onPrompt(entry)
     }
     nodes.push(item)
   }
