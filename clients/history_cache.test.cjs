@@ -65,7 +65,7 @@ test('createHistoryCache loads from disk, applies compact deltas, persists and c
 
   // Seed disk before load.
   disk.set(key(url, 'p1', 'main'), {
-    v: 1,
+    v: 2,
     lastSeq: 5,
     events: [{ seq: 5, time: 100, event: { role: 'user', text: 'Cached' } }]
   })

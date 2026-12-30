@@ -1011,3 +1011,11 @@ nav .children button[data-rank="3.5"]>time{grid-column:2/-1;grid-row:auto;text-a
   #editSave{min-width:168px;font-size:14px}
   .edit-tools{padding:2px}
 }
+
+.compaction-divider{text-align:center;line-height:1.7}
+.compaction-counts::before{content:' · '}
+@media(max-width:600px){
+  .compaction-divider{font-size:13px}
+  .compaction-counts{display:block}
+  .compaction-counts::before{content:none}
+}

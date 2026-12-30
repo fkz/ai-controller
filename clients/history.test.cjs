@@ -376,3 +376,14 @@ test('successful session recovery has a timestamped divider',()=>{
   assert.match(bar.children[0].text,/wiederhergestellt/)
   assert.equal(bar.children[1].dataset.seconds,123)
 })
+
+test('compaction divider updates when the next context sample arrives',()=>{
+  const rows=[{event:{contextSample:120000}},{event:{contextCompacted:true}}]
+  const render=()=>ctx.historyNodes(rows,{querySelectorAll:()=>[]})[0].children[0]
+  assert.equal(render().text,'↻ Kontext komprimiert')
+  assert.equal(render().children.length,0)
+  rows.push({event:{contextSample:18000}})
+  assert.equal(render().children[0].text,'120.000 → 18.000 Tokens (≈ −85 %)')
+  rows.splice(2,0,{event:{stopReason:'end_turn'}})
+  assert.equal(render().children.length,0)
+})

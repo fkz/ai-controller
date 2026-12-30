@@ -1991,16 +1991,17 @@ def history(p, chat_id=None, after=None):
     return events
 
 
-IGNORED_SESSION_UPDATES = (
+HISTORY_IGNORED_UPDATES = (
     "agent_thought_chunk",
-    "usage_update",
-    "compaction_update",
     "compaction_summary_chunk",
     "available_commands_update",
     "config_option_update",
     "current_mode_update",
     "plan",
 )
+
+
+IGNORED_SESSION_UPDATES = HISTORY_IGNORED_UPDATES + ("usage_update", "compaction_update")
 
 
 def _is_ui_event(e):
@@ -2053,7 +2054,7 @@ def compact_history(p, chat_id, after=None):
             (p["id"], chat_id),
         ).fetchone()
         max_seq = max(min_seq, max_row[0] or 0)
-        placeholders = ",".join("?" for _ in IGNORED_SESSION_UPDATES)
+        placeholders = ",".join("?" for _ in HISTORY_IGNORED_UPDATES)
         raw_rows = db.execute(
             f"""
             SELECT seq, ts, body, chat FROM events
@@ -2061,12 +2062,22 @@ def compact_history(p, chat_id, after=None):
               AND COALESCE(json_extract(body, '$.sessionUpdate'), '') NOT IN ({placeholders})
             ORDER BY seq
             """,
-            (p["id"], chat_id, min_seq, *IGNORED_SESSION_UPDATES),
+            (p["id"], chat_id, min_seq, *HISTORY_IGNORED_UPDATES),
         ).fetchall()
     events = []
     for seq, ts, body, cid in raw_rows:
         e = json.loads(body)
-        if not _is_ui_event(e):
+        kind = e.get("sessionUpdate")
+        if kind == "usage_update" and not e.get("usageCall"):
+            used = e.get("used")
+            if type(used) is not int or used < 0:
+                continue
+            e = {"contextSample": used}
+        elif kind == "compaction_update" and not e.get("usageCall"):
+            if e.get("status") != "completed":
+                continue
+            e = {"contextCompacted": True}
+        elif not _is_ui_event(e):
             continue
         if (
             e.get("sessionUpdate") == "agent_message_chunk"

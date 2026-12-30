@@ -2051,7 +2051,34 @@ function historyNodes(data,feed,opts=null){
     answerStamp=created.stampNode
     chunk=null
   }
+  let lastContext=null,pendingCompaction=null
   for(const {event:e,time,seq} of data){
+    if(e.agentSwitch||e.sessionRecovered||e.projectMove){
+      lastContext=pendingCompaction=null
+    }
+    if(e.stopReason||e.role==='user')pendingCompaction=null
+    if(Number.isSafeInteger(e.contextSample)){
+      const used=e.contextSample
+      if(pendingCompaction&&lastContext>used){
+        const reduction=Math.round(100*(lastContext-used)/lastContext)
+        const counts=lastContext.toLocaleString('de-DE')+' → '+used.toLocaleString('de-DE')
+        pendingCompaction.append(el('span',counts+' Tokens (≈ −'+reduction+' %)', 'compaction-counts'))
+        pendingCompaction.title='Letzte Kontextmessung vor und erste nach der Komprimierung'
+      }
+      pendingCompaction=null
+      lastContext=used
+      continue
+    }
+    if(e.contextCompacted){
+      flush()
+      const box=el('div','','agent-switch-divider compaction-divider')
+      const label=el('span','↻ Kontext komprimiert')
+      box.append(label)
+      nodes.push(box)
+      if(pendingCompaction)lastContext=null
+      pendingCompaction=label
+      continue
+    }
     if(e.sessionUpdate==='agent_message_chunk'&&e.content?.type==='text'){
       chunk??={text:'',time}
       chunk.text+=e.content.text

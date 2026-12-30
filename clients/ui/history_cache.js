@@ -140,7 +140,7 @@ function createHistoryCache({ transport, getServerUrl, maxMemory = 30 }) {
         url,
         projectId: pid,
         chatId: cid || 'main',
-        data: { v: 1, lastSeq: entry.lastSeq, events: entry.events }
+        data: { v: 2, lastSeq: entry.lastSeq, events: entry.events }
       }).catch(() => {})
     }
     if (immediate) write()
@@ -174,7 +174,7 @@ function createHistoryCache({ transport, getServerUrl, maxMemory = 30 }) {
         existing.diskLoaded = true
         return existing
       }
-      const valid = disk && typeof disk === 'object' && Array.isArray(disk.events)
+      const valid = disk && disk.v === 2 && Array.isArray(disk.events)
       const events = valid ? disk.events : []
       const lastSeq = valid && Number.isFinite(disk.lastSeq)
         ? Math.max(disk.lastSeq, maxEventSeq(events))

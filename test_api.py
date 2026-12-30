@@ -2247,6 +2247,11 @@ class Lifecycle(unittest.TestCase):
             any(row["event"].get("sessionUpdate") == "compaction_update" for row in compact)
         )
 
+        markers = [row["event"] for row in compact if "contextCompacted" in row["event"]
+                   or "contextSample" in row["event"]]
+        self.assertEqual(markers, [{"contextSample": 12000}, {"contextCompacted": True},
+                                   {"contextSample": 210000}])
+
         # Per-chat usage report contains all 4 calls with exact reasons, breakdowns, and context window.
         rep = self.call(f"/{pid}/usage?chatId=main")
         self.assertNotIn("text", json.dumps(rep))
