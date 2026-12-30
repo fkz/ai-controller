@@ -6635,6 +6635,10 @@ notifier=typeof createNotifier==='function'?createNotifier({
   onRefresh:()=>refresh()
 }):null
 notifier?.bindSettings()
+window.openLatestCompletion=()=>{
+  notifier?.requestLatestCompletion()
+  if(config)refreshList()
+}
 window.openChat=(pid,cid)=>{
   if(!notifier?.requestOpenChat(pid,cid,projects)&&config&&pid)refreshList()
 }

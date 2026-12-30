@@ -269,7 +269,23 @@ function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, 
     try { storage.setItem('desktopNotifications', value ? 'on' : 'off') } catch {}
   }
 
-  function tryOpenPending(projects) {
+  function requestLatestCompletion() {
+    pendingOpen = { latestCompletion: true }
+  }
+
+  function tryOpenPending(projects, actions) {
+    if (pendingOpen?.latestCompletion) {
+      // A fallback push has no chat ID. Resolve once against a fresh list.
+      pendingOpen = null
+      let latest = null
+      for (const item of collectAttention(projects, actions).values()) {
+        if (!item.attentionKey.startsWith('c:')) continue
+        if (!latest || Number(item.attentionKey.slice(2)) > Number(latest.attentionKey.slice(2))) latest = item
+      }
+      if (!latest) return false
+      onOpenChat(latest.projectId, latest.chatId)
+      return true
+    }
     if (!pendingOpen) return false
     const { projectId, chatId } = pendingOpen
     const p = (projects || []).find(item => item.id === projectId)
@@ -358,7 +374,7 @@ function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, 
         }
       }).catch(() => {})
     }
-    tryOpenPending(projects)
+    tryOpenPending(projects, actions)
   }
 
   function activeChanged(projectId, chatId, viewingChat) {
@@ -526,5 +542,5 @@ function createNotifier({ $, transport, request, isDesktop, isAndroid, storage, 
     }
   }
 
-  return { sync, activeChanged, reset, requestOpenChat, handleNotificationAction, refreshSettings, bindSettings }
+  return { sync, activeChanged, reset, requestLatestCompletion, requestOpenChat, handleNotificationAction, refreshSettings, bindSettings }
 }

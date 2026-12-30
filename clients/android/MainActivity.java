@@ -30,6 +30,7 @@ public class MainActivity extends Activity {
     private long pendingCode;
     private int pushPermissionRequest;
     private String pendingDistributor;
+    private boolean pendingCompletion;
     private String pendingProjectId;
     private String pendingChatId;
     private ValueCallback<Uri[]> fileChooser;
@@ -65,7 +66,10 @@ public class MainActivity extends Activity {
     private void handleNotificationIntent(Intent intent) {
         if (intent == null) return;
         String pid = intent.getStringExtra("projectId");
-        if (pid == null || pid.isEmpty()) return;
+        boolean completion = intent.getBooleanExtra("openLatestCompletion", false);
+        if (!completion && (pid == null || pid.isEmpty())) return;
+        intent.removeExtra("openLatestCompletion");
+        pendingCompletion = completion;
         String cid = intent.getStringExtra("chatId");
         if (cid == null || cid.isEmpty()) cid = "main";
         intent.removeExtra("projectId");
@@ -76,7 +80,13 @@ public class MainActivity extends Activity {
     }
 
     private void deliverPendingChat() {
-        if (!pageLoaded || pendingProjectId == null || isDestroyed()) return;
+        if (!pageLoaded || isDestroyed()) return;
+        if (pendingCompletion) {
+            pendingCompletion = false;
+            ui.evaluateJavascript("window.openLatestCompletion()", null);
+            return;
+        }
+        if (pendingProjectId == null) return;
         ui.evaluateJavascript("window.openChat(" + JSONObject.quote(pendingProjectId)
             + "," + JSONObject.quote(pendingChatId) + ")", null);
         pendingProjectId = null;

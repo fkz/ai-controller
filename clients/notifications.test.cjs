@@ -354,3 +354,26 @@ test('rich notifications include unread previews, question choices, permission a
   })
   assert.deepEqual(opened,[['p1','q_small']])
 })
+
+test('Android completion fallback resolves once on fresh sync, including cold start',()=>{
+  const {createNotifier}=load()
+  const opened=[]
+  const notifier=createNotifier({isAndroid:true,transport:async()=>{},onOpenChat:(...ids)=>opened.push(ids)})
+  const list=[{id:'p',chats:[
+    {id:'old',completedAt:9},{id:'new',completedAt:10},
+    {id:'read',completedAt:11,readThrough:11},{id:'busy',completedAt:12},
+    {id:'saved',completedAt:13,savedForLater:true}
+  ]}]
+  notifier.requestLatestCompletion()
+  notifier.sync(list,{seed:true,actions:new Set(['p/busy'])})
+  notifier.sync(list)
+  assert.deepEqual(opened,[['p','new']])
+  notifier.requestLatestCompletion()
+  notifier.sync([])
+  notifier.sync(list)
+  assert.equal(opened.length,1)
+  notifier.requestLatestCompletion()
+  notifier.requestOpenChat('p','old',list)
+  notifier.sync(list)
+  assert.deepEqual(opened.at(-1),['p','old'])
+})

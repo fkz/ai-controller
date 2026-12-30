@@ -933,6 +933,9 @@ final class Push {
         if (nm == null) return;
         Intent open = new Intent(context, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (id == FALLBACK_ID && CHANNEL_COMPLETED.equals(channel)) {
+            open.putExtra("openLatestCompletion", true);
+        }
         if (projectId != null) open.putExtra("projectId", projectId);
         if (chatId != null) open.putExtra("chatId", chatId);
         PendingIntent content = PendingIntent.getActivity(context, id, open,
