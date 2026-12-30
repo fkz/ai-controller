@@ -12,6 +12,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.drawable.Icon;
 import android.os.Build;
+import android.util.Base64;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -336,7 +337,10 @@ final class Push {
             JSONObject creds = Vault.load(app);
             if (creds == null) return;
             String url = creds.optString("url", "");
-            if (!url.equals(registeredUrl) || !"registered".equals(state)) {
+            SharedPreferences registration = prefs(app);
+            boolean upgrade = !registration.getBoolean("webPush", false)
+                && registration.getLong("retryUpgrade", 0) <= System.currentTimeMillis();
+            if (upgrade || !url.equals(registeredUrl) || !"registered".equals(state)) {
                 registerEndpointOnController(app, token, endpoint);
             }
         } catch (Exception ignored) {}
@@ -356,11 +360,18 @@ final class Push {
             body.put("action", "register");
             body.put("token", token);
             body.put("endpoint", endpoint);
-            apiRequest(creds, "/projects/push", body);
+            JSONObject keys = Vault.pushKeys(context, creds.getString("url"), token);
+            byte[] pub = Base64.decode(keys.getString("pub"), Base64.NO_WRAP);
+            body.put("subscription", new JSONObject()
+                .put("public", Base64.encodeToString(WebPush.point(pub), Base64.NO_WRAP))
+                .put("auth", keys.getString("auth")));
+            JSONObject response = (JSONObject) apiRequest(creds, "/projects/push", body);
             synchronized (Push.class) {
                 SharedPreferences p = prefs(context);
                 if (token.equals(p.getString("token", "")) && endpoint.equals(p.getString("endpoint", ""))) {
                     p.edit()
+                        .putBoolean("webPush", response.optBoolean("webPush"))
+                        .putLong("retryUpgrade", System.currentTimeMillis() + 300000L)
                         .putString("state", "registered")
                         .putString("registeredUrl", creds.getString("url"))
                         .putString("error", "")
@@ -397,6 +408,40 @@ final class Push {
         if (!hasNotificationPermission(app)) return;
         ensureChannels(app);
 
+        if (p.getBoolean("webPush", false) || (bytes != null && bytes.length >= 103)) {
+            try {
+                JSONObject creds = Vault.load(app);
+                if (creds == null || bytes == null) return;
+                JSONObject keys = Vault.pushKeys(app, creds.getString("url"), token);
+                byte[] plain = WebPush.decrypt(bytes,
+                    Base64.decode(keys.getString("pub"), Base64.NO_WRAP),
+                    Base64.decode(keys.getString("priv"), Base64.NO_WRAP),
+                    Base64.decode(keys.getString("auth"), Base64.NO_WRAP));
+                JSONObject payload = new JSONObject(new String(plain, "UTF-8"));
+                if ("test".equals(payload.getString("event"))) {
+                    postNotification(app, TEST_ID, CHANNEL_COMPLETED, "Controller",
+                        "Verschlüsselte Benachrichtigungen funktionieren.", null, null, null, null);
+                    return;
+                }
+                JSONObject project = payload.getJSONObject("project");
+                JSONArray projects = new JSONArray().put(project);
+                String stampKey = "pushTime:" + token + ":" + project.getString("id") + "/"
+                    + project.getJSONArray("chats").getJSONObject(0).getString("id");
+                long stamp = payload.getLong("sentAt");
+                synchronized (Push.class) {
+                    if (!p.getBoolean("enabled", false) || !token.equals(p.getString("token", ""))) return;
+                    if (stamp <= p.getLong(stampKey, 0)) return;
+                    syncProjects(app, projects, true, true);
+                    p.edit().putLong(stampKey, stamp).apply();
+                }
+                notifyRefresh();
+                prefetchAttentionChats(app, creds, projects, null, true);
+            } catch (Exception invalid) {
+                android.util.Log.w("Controller", "Push konnte nicht entschlüsselt oder verarbeitet werden");
+            }
+            return;
+        }
+
         String event = "attention";
         try {
             String raw = bytes != null ? new String(bytes, "UTF-8") : (text != null ? text : "");
@@ -419,7 +464,7 @@ final class Push {
                 if (result instanceof JSONArray) {
                     JSONArray list = (JSONArray) result;
                     Set<String> newlyAlerted = syncProjects(app, list, true);
-                    prefetchAttentionChats(app, creds, list, newlyAlerted);
+                    prefetchAttentionChats(app, creds, list, newlyAlerted, false);
                     notifyRefresh();
                     return;
                 }
@@ -446,7 +491,7 @@ final class Push {
         }
     }
 
-    private static void prefetchAttentionChats(Context app, JSONObject creds, JSONArray projects, Set<String> priorityKeys) {
+    private static void prefetchAttentionChats(Context app, JSONObject creds, JSONArray projects, Set<String> priorityKeys, boolean fromPush) {
         String url = creds.optString("url", "");
         if (url.isEmpty() || projects == null) return;
         List<JSONObject> targets = new ArrayList<JSONObject>();
@@ -492,7 +537,8 @@ final class Push {
             String cid = item.optString("cid", "main");
             long serverSeq = item.optLong("lastSeq", 0L);
             long cachedSeq = HistoryCache.getLastSeq(app, url, pid, cid);
-            if (cachedSeq == serverSeq) continue;
+            // A queued encrypted push may predate a newer local history.
+            if (cachedSeq == serverSeq || (fromPush && cachedSeq > serverSeq)) continue;
             boolean reset = cachedSeq > serverSeq;
             try {
                 StringBuilder route = new StringBuilder();
@@ -798,6 +844,10 @@ final class Push {
     }
 
     static synchronized Set<String> syncProjects(Context context, JSONArray projects, boolean alertNew) {
+        return syncProjects(context, projects, alertNew, false);
+    }
+
+    private static Set<String> syncProjects(Context context, JSONArray projects, boolean alertNew, boolean partial) {
         Context app = context.getApplicationContext();
         ensureChannels(app);
         NotificationManager nm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -876,7 +926,7 @@ final class Push {
         Iterator<String> keys = notified.keys();
         while (keys.hasNext()) {
             String key = keys.next();
-            if (!currentAttention.containsKey(key)) {
+            if (!partial && !currentAttention.containsKey(key)) {
                 if (nm != null) nm.cancel(notificationId(key));
             } else {
                 try { next.put(key, notified.getString(key)); } catch (Exception ignored) {}

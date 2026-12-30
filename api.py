@@ -1214,7 +1214,7 @@ def resume_after_reset(pid, cid, ticket):
                 with writer(pid):
                     notify = touch(pid, cid)
         if notify:
-            notify_push("completed")
+            notify_push("completed", pid, cid)
     except Conflict:
         _quota_log("deferred", ticket["auth"], pid, cid, reason="busy")
     except KeyError:
@@ -1861,8 +1861,23 @@ def init():
     configure_projects(json.loads(Path(path).read_text()) if path else None)
 
 
-def notify_push(event):
-    push.notify(db, db_lock, event, "AI-Controller/" + VERSION)
+def notify_push(event, pid=None, cid=None, question=None):
+    details = {}
+    if pid:
+        p = projects().get(pid)
+        thread = (p if cid == "main" else p["chats"].get(cid)) if p else None
+        if not thread or thread.get("archived"):
+            return
+        name = p.get("main_name", "Hauptchat") if cid == "main" else thread.get("name")
+        chat = dict(id=cid, name=(name or "Chat")[:80], lastSeq=_chat_max_seq(pid, cid))
+        if question:
+            form = question if len(json.dumps(question)) <= 2100 else {"id": question.get("id")}
+            chat["progress"] = {"question": form}
+        else:
+            chat.update(completedAt=thread.get("completedAt"),
+                        lastReplyPreview=(thread.get("lastReplyPreview") or "")[:280])
+        details = {"project": dict(id=pid, name=p["name"][:80], chats=[chat])}
+    push.notify(db, db_lock, event, "AI-Controller/" + VERSION, details)
 
 
 managed = None
@@ -4199,7 +4214,7 @@ def _trigger_chat_from_script(
                         with writer(pid):
                             notify_completed = touch(pid, cid)
                 if notify_completed:
-                    notify_push("completed")
+                    notify_push("completed", pid, cid)
                 return
             except Conflict:
                 if time.monotonic() >= deadline:
@@ -5623,7 +5638,7 @@ def wait_for_answer(pid, cid, form, seconds):
     p = projects().get(pid)
     thread = (p if cid == "main" else p.get("chats", {}).get(cid)) if p else None
     if thread and not thread.get("archived", False):
-        notify_push("permission" if form.get("permission") else "question")
+        notify_push("permission" if form.get("permission") else "question", pid, cid, form)
     try:
         deadline = time.monotonic() + seconds
         while not ready.wait(min(.2, max(0, deadline - time.monotonic()))):
@@ -8375,8 +8390,8 @@ class Handler(BaseHTTPRequestHandler):
                 action = body.get("action")
                 try:
                     if action == "register":
-                        push.register(db, db_lock, body.get("token"), body.get("endpoint"))
-                        return self.reply(200, {"ok": True, "registered": True})
+                        push.register(db, db_lock, body.get("token"), body.get("endpoint"), body.get("subscription"))
+                        return self.reply(200, {"ok": True, "registered": True, **({"webPush": True} if body.get("subscription") else {})})
                     if action == "unregister":
                         push.unregister(db, db_lock, body.get("token"))
                         return self.reply(200, {"ok": True, "registered": False})
@@ -9294,7 +9309,7 @@ class Handler(BaseHTTPRequestHandler):
                         with writer(pid):
                             if touch(pid, cid if completed else None, failed=failed):
                                 # Push clients must see the chat as idle, even on an RPC error.
-                                after_operation.callback(notify_push, "completed")
+                                after_operation.callback(notify_push, "completed", pid, cid)
                 elif action in ("start", "stop"):
                     try:
                         if action == "stop" and "discardVm" in body:

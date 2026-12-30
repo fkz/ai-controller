@@ -976,7 +976,7 @@ class Lifecycle(unittest.TestCase):
             error = self.call("/"+pid+"/chat", {"prompt": "Hi"}, 502)["error"]
         self.assertIn("Nutzungslimit", error)
         self.assertNotIn("private", error)
-        notify_push.assert_called_once_with("completed")
+        notify_push.assert_called_once_with("completed", pid, "main")
         chat = self.call()[0]["chats"][0]
         self.assertTrue(chat["canQuotaResume"])
         self.assertTrue(chat["quotaFailure"])
@@ -1044,7 +1044,7 @@ class Lifecycle(unittest.TestCase):
                 patch.object(worker, "connect", return_value=quota_proc), \
                 patch.object(api, "notify_push") as notify_push:
             self.call(path + "/chat", {"prompt": "Next task"}, 502)
-        notify_push.assert_called_once_with("completed")
+        notify_push.assert_called_once_with("completed", pid, "main")
         after_quota = self.call()[0]["chats"][0]
         self.assertTrue(after_quota["quotaFailure"])
         self.assertGreater(after_quota["lastSeq"], after_init_err["lastSeq"])
@@ -2584,6 +2584,43 @@ class Lifecycle(unittest.TestCase):
         self.call("/push", {"action": "register", "token": "dev-1", "endpoint": "https://push.example/b"})
         self.call("/push", {"action": "unregister", "token": "dev-1"})
         self.assertEqual(self.call("/push"), {"count": 0})
+
+    def test_encrypted_push(self):
+        import base64
+        import os
+        try:
+            import http_ece
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        except ImportError:
+            self.skipTest("Install http-ece for the independent RFC 8291 check")
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        public = key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+        auth = os.urandom(16)
+        registration = dict(action="register", token="dev", endpoint="https://push.example/device")
+        self.call("/push", registration | {"subscription": {}}, 400)
+        registration["subscription"] = dict(public=base64.b64encode(public).decode(),
+                                             auth=base64.b64encode(auth).decode())
+        self.assertTrue(self.call("/push", registration)["webPush"])
+        pid = self.call("", {"name": "Privates Projekt", "auth": "api-key"}, 201)["id"]
+        api.event(api.projects()[pid], {"sessionUpdate": "agent_message_chunk",
+                                       "content": {"type": "text", "text": "Antwort"}})
+        self.assertTrue(api.touch(pid, "main"))
+        ready = threading.Event()
+        with patch.object(push, "post", side_effect=lambda *_: ready.set()) as post:
+            api.notify_push("completed", pid, "main")
+            self.assertTrue(ready.wait(5))
+        packet = post.call_args.args[1]
+        self.assertLessEqual(len(packet), 4096)
+        self.assertNotIn(b"Privates Projekt", packet)
+        data = json.loads(http_ece.decrypt(packet, private_key=key, auth_secret=auth, version="aes128gcm"))
+        self.assertGreater(data["sentAt"], 0)
+        self.assertEqual(data["project"]["id"], pid)
+        chat, = data["project"]["chats"]
+        self.assertEqual(chat["id"], "main")
+        self.assertGreater(chat["lastSeq"], 0)
+        self.assertEqual(chat["lastReplyPreview"], "Antwort")
 
     def test_push_triggers_on_attention_events(self):
         self.call("/push", {"action": "register", "token": "dev-1", "endpoint": "https://push.example/up"})

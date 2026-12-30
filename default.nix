@@ -528,7 +528,7 @@ in {
       ] ++ lib.optional (cfg.apiKeyFile != null) "openai:${cfg.apiKeyFile}"
         ++ lib.optional (cfg.geminiKeyFile != null) "gemini:${cfg.geminiKeyFile}"
         ++ lib.optional (cfg.mistralKeyFile != null) "mistral:${cfg.mistralKeyFile}";
-      ExecStart = "${pkgs.python3.withPackages (ps: [ ps.paramiko ])}/bin/python3 -B -u ${app}/api.py";
+      ExecStart = "${pkgs.python3.withPackages (ps: [ ps.paramiko ps.cryptography ])}/bin/python3 -B -u ${app}/api.py";
       Restart = "on-failure";
       PrivateTmp = true;
       ProtectHome = true;

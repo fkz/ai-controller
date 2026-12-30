@@ -260,7 +260,7 @@ class SecretsAndFilesTests(unittest.TestCase):
         pid = self.call("", {"name": "web"}, 201)["id"]
         secrets_store.set_secret("token", b"secret")
         ready = threading.Event()
-        with patch.dict(api.active, {(pid, "main"): {}}), patch.object(api, "notify_push", side_effect=lambda _: ready.set()), \
+        with patch.dict(api.active, {(pid, "main"): {}}), patch.object(api, "notify_push", side_effect=lambda *_: ready.set()), \
                 ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(api.mcp_request_secret, pid, "main", True, "token", "test")
             try:

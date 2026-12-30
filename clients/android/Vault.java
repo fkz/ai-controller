@@ -17,18 +17,26 @@ final class Vault {
     private static final String ALIAS = "controller";
 
     static synchronized JSONObject load(Context context) throws Exception {
+        return load(context, "");
+    }
+
+    private static JSONObject load(Context context, String prefix) throws Exception {
         SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        if (!prefs.contains("data")) return null;
+        if (!prefs.contains(prefix + "data")) return null;
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        byte[] iv = Base64.decode(prefs.getString("iv", ""), Base64.NO_WRAP);
+        byte[] iv = Base64.decode(prefs.getString(prefix + "iv", ""), Base64.NO_WRAP);
         cipher.init(Cipher.DECRYPT_MODE, store.getKey(ALIAS, null), new GCMParameterSpec(128, iv));
-        byte[] data = Base64.decode(prefs.getString("data", ""), Base64.NO_WRAP);
+        byte[] data = Base64.decode(prefs.getString(prefix + "data", ""), Base64.NO_WRAP);
         return new JSONObject(new String(cipher.doFinal(data), "UTF-8"));
     }
 
     static synchronized void save(Context context, JSONObject credentials) throws Exception {
+        save(context, credentials, "");
+    }
+
+    private static void save(Context context, JSONObject credentials, String prefix) throws Exception {
         SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
@@ -43,10 +51,24 @@ final class Vault {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, store.getKey(ALIAS, null));
         byte[] data = cipher.doFinal(credentials.toString().getBytes("UTF-8"));
-        if (!prefs.edit().putString("iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
-                .putString("data", Base64.encodeToString(data, Base64.NO_WRAP)).commit()) {
+        if (!prefs.edit().putString(prefix + "iv", Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP))
+                .putString(prefix + "data", Base64.encodeToString(data, Base64.NO_WRAP)).commit()) {
             throw new IOException("Speichern fehlgeschlagen");
         }
+    }
+
+    static synchronized JSONObject pushKeys(Context context, String url, String token) throws Exception {
+        JSONObject keys = load(context, "push");
+        if (keys != null && url.equals(keys.optString("url")) && token.equals(keys.optString("token"))) return keys;
+        java.security.KeyPair pair = WebPush.generate();
+        byte[] auth = new byte[16];
+        new java.security.SecureRandom().nextBytes(auth);
+        keys = new JSONObject().put("url", url).put("token", token)
+            .put("auth", Base64.encodeToString(auth, Base64.NO_WRAP))
+            .put("pub", Base64.encodeToString(pair.getPublic().getEncoded(), Base64.NO_WRAP))
+            .put("priv", Base64.encodeToString(pair.getPrivate().getEncoded(), Base64.NO_WRAP));
+        save(context, keys, "push");
+        return keys;
     }
 
     static synchronized void forget(Context context) throws IOException {
