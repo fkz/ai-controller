@@ -233,7 +233,126 @@ def invalidate_limits(clear_persisted=True, provider=None):
                 db.execute("DELETE FROM usage_limit_samples")
 
 
-def invalidate_models(auth=None):
+def _persist_models_cache():
+    if db is None:
+        return
+    with models_lock:
+        payload = {}
+        if True in codex_models_cache:
+            payload["codex_details"] = {
+                k: list(v) for k, v in codex_models_cache[True][1].items()
+            }
+        if False in codex_models_cache:
+            payload["codex_list"] = list(codex_models_cache[False][1])
+        if antigravity_models_cache:
+            payload["antigravity"] = {
+                a: {k: list(v) for k, v in entry[1].items()}
+                for a, entry in antigravity_models_cache.items()
+                if entry and entry[1]
+            }
+        if vibe_models_cache:
+            payload["vibe"] = {
+                a: {k: list(v) for k, v in entry[1].items()}
+                for a, entry in vibe_models_cache.items()
+                if entry and entry[1]
+            }
+    with contextlib.suppress(sqlite3.Error):
+        with db_lock, db:
+            if payload:
+                db.execute(
+                    "INSERT OR REPLACE INTO controller_meta(key, value) VALUES('models_cache', ?)",
+                    (json.dumps(payload),),
+                )
+            else:
+                db.execute("DELETE FROM controller_meta WHERE key='models_cache'")
+
+
+def _clean_model_map(raw):
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and k and isinstance(v, list):
+            out[k] = [x for x in v if isinstance(x, str)]
+    return out
+
+
+def restore_models_cache():
+    if db is None:
+        return
+    try:
+        with db_lock:
+            row = db.execute(
+                "SELECT value FROM controller_meta WHERE key='models_cache'"
+            ).fetchone()
+    except sqlite3.Error:
+        return
+    if not row or not row[0]:
+        return
+    try:
+        saved = json.loads(row[0])
+    except (TypeError, ValueError):
+        return
+    if not isinstance(saved, dict):
+        return
+    # Mark restored catalogs stale so the first request serves instantly via
+    # stale-while-revalidate while triggering one background refresh.
+    stale_ts = time.monotonic() - MODEL_OPTIONS_TTL - 1.0
+    google_ok = agy_login.status()["state"] == "connected"
+    mistral_ok = vibe_login.status()["state"] == "connected"
+    with models_lock:
+        codex_details = _clean_model_map(saved.get("codex_details"))
+        if codex_details:
+            codex_models_cache[True] = (stale_ts, codex_details)
+            codex_models_cache[False] = (stale_ts, list(codex_details.keys()))
+        else:
+            codex_list = saved.get("codex_list")
+            if isinstance(codex_list, list):
+                cleaned = [m for m in codex_list if isinstance(m, str) and m]
+                if cleaned:
+                    codex_models_cache[False] = (stale_ts, cleaned)
+        agy_saved = saved.get("antigravity")
+        if isinstance(agy_saved, dict):
+            for auth, catalog in agy_saved.items():
+                if AGENTS.get(auth) != "antigravity":
+                    continue
+                if auth == "google" and not google_ok:
+                    continue
+                cleaned = _clean_model_map(catalog)
+                if cleaned:
+                    antigravity_models_cache[auth] = (stale_ts, cleaned)
+        vibe_saved = saved.get("vibe")
+        if isinstance(vibe_saved, dict):
+            for auth, catalog in vibe_saved.items():
+                if AGENTS.get(auth) != "vibe":
+                    continue
+                if auth == "mistral" and not mistral_ok:
+                    continue
+                cleaned = _clean_model_map(catalog)
+                if cleaned:
+                    vibe_models_cache[auth] = (stale_ts, cleaned)
+
+
+def _warm_model_caches():
+    tasks = (
+        lambda: read_codex_models(details=True, refresh=True)
+        if account.status()["state"] == "connected"
+        else None,
+        lambda: read_antigravity_models("google", refresh=True)
+        if agy_login.status()["state"] == "connected"
+        else None,
+        lambda: read_vibe_models("mistral", refresh=True)
+        if vibe_login.status()["state"] == "connected"
+        else None,
+    )
+    for fn in tasks:
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def invalidate_models(auth=None, *, clear_persisted=True):
     with models_lock:
         if auth is None:
             codex_models_cache.clear()
@@ -244,6 +363,8 @@ def invalidate_models(auth=None):
                 codex_models_cache.clear()
             antigravity_models_cache.pop(auth, None)
             vibe_models_cache.pop(auth, None)
+    if clear_persisted:
+        _persist_models_cache()
 
 
 def _copy_codex_models(value, details):
@@ -271,6 +392,7 @@ def _fetch_codex_models(details):
             codex_models_cache[False] = (now, list(live.keys()))
         else:
             codex_models_cache[False] = (now, list(live))
+    _persist_models_cache()
     return _copy_codex_models(live, details)
 
 
@@ -367,6 +489,7 @@ def record_antigravity_models(auth, choices, discovered):
             if isinstance(levels, list):
                 updated[model_id] = list(levels)
         antigravity_models_cache[auth] = (ts, updated)
+    _persist_models_cache()
 
 
 def _fetch_antigravity_models(auth):
@@ -397,6 +520,7 @@ def _fetch_antigravity_models(auth):
         }
         with models_lock:
             antigravity_models_cache[auth] = (time.monotonic(), merged)
+        _persist_models_cache()
         return {k: list(v) for k, v in merged.items()}
     models_list, efforts = cached_antigravity_catalog(auth)
     return {m: list(efforts.get(m, [])) for m in models_list}
@@ -405,6 +529,9 @@ def _fetch_antigravity_models(auth):
 def read_antigravity_models(auth, refresh=False):
     if AGENTS.get(auth) != "antigravity":
         raise ValueError("Invalid Antigravity auth")
+    if auth == "google" and agy_login.status()["state"] != "connected":
+        models_list, efforts = observed_antigravity_models(auth)
+        return {m: list(efforts.get(m, [])) for m in models_list}
     now = time.monotonic()
     stale = None
     with models_lock:
@@ -467,6 +594,7 @@ def record_vibe_models(auth, choices, discovered):
             if isinstance(levels, list):
                 updated[model_id] = list(levels)
         vibe_models_cache[auth] = (ts, updated)
+    _persist_models_cache()
 
 
 def _fetch_vibe_models(auth):
@@ -497,6 +625,7 @@ def _fetch_vibe_models(auth):
         }
         with models_lock:
             vibe_models_cache[auth] = (time.monotonic(), merged)
+        _persist_models_cache()
         return {k: list(v) for k, v in merged.items()}
     models_list, efforts = cached_vibe_catalog(auth)
     return {m: list(efforts.get(m, [])) for m in models_list}
@@ -505,6 +634,9 @@ def _fetch_vibe_models(auth):
 def read_vibe_models(auth, refresh=False):
     if AGENTS.get(auth) != "vibe":
         raise ValueError("Invalid Mistral Vibe auth")
+    if auth == "mistral" and vibe_login.status()["state"] != "connected":
+        models_list, efforts = observed_antigravity_models(auth)
+        return {m: list(efforts.get(m, [])) for m in models_list}
     now = time.monotonic()
     stale = None
     with models_lock:
@@ -2116,7 +2248,7 @@ def init():
     with active_chat_secret_lock:
         active_chat_secret_dirs.clear()
     invalidate_limits(clear_persisted=False)
-    invalidate_models()
+    invalidate_models(clear_persisted=False)
     os.umask(0o077)
     worker.STATE.mkdir(exist_ok=True)
     lock_file = (worker.STATE / "controller.lock").open("a")
@@ -2288,6 +2420,7 @@ def init():
     with db_lock:
         sync_usage_index()
     restore_limits_cache()
+    restore_models_cache()
     push.init(db)
     path = os.getenv("AI_PROJECTS")
     configure_projects(json.loads(Path(path).read_text()) if path else None)
@@ -10254,4 +10387,5 @@ if __name__ == "__main__":
     threading.Thread(target=cron_monitor, daemon=True).start()
     threading.Thread(target=secret_expiry_monitor, daemon=True).start()
     threading.Thread(target=limits_monitor, daemon=True).start()
+    threading.Thread(target=_warm_model_caches, daemon=True).start()
     server.serve_forever()

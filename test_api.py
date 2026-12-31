@@ -6158,3 +6158,77 @@ class PerformanceAndLoggingTests(unittest.TestCase):
         self.assertEqual(agy_login.last_prompt_result()[0]["usage"]["totalTokens"], 58)
         self.assertIn("gemini-2.5-flash:generateContent", uo.call_args.args[0].full_url)
         acp.assert_not_called()
+
+    def test_model_catalogs_persist_across_restarts_and_invalidate_on_logout(self):
+        # Connect google & mistral files so restore_models_cache accepts them.
+        gtok = agy_login.credentials()[0]
+        gtok.parent.mkdir(parents=True, exist_ok=True)
+        gtok.write_text("oauth")
+        vdir = api.vibe_login.home()
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / ".env").write_text("MISTRAL_API_KEY=msk-test\n")
+
+        with patch.object(account, "models", return_value={"gpt-5.4": ["low", "high"]}), \
+                patch.object(agy_login, "models", return_value={"gemini-4-neon": ["low", "high"]}), \
+                patch.object(api.vibe_login, "models", return_value={"devstral-2": []}):
+            self.assertEqual(api.read_codex_models(details=True), {"gpt-5.4": ["low", "high"]})
+            self.assertEqual(api.read_antigravity_models("google"), {"gemini-4-neon": ["low", "high"]})
+            self.assertEqual(api.read_vibe_models("mistral"), {"devstral-2": []})
+
+        # Verify persisted row exists in controller_meta.
+        with api.db_lock:
+            raw = api.db.execute("SELECT value FROM controller_meta WHERE key='models_cache'").fetchone()
+        self.assertIsNotNone(raw)
+        saved = json.loads(raw[0])
+        self.assertEqual(saved["codex_details"], {"gpt-5.4": ["low", "high"]})
+        self.assertEqual(saved["antigravity"]["google"], {"gemini-4-neon": ["low", "high"]})
+        self.assertEqual(saved["vibe"]["mistral"], {"devstral-2": []})
+
+        # Simulate a full controller restart on the same STATE directory.
+        api.lock_file.close()
+        api.db.close()
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+
+        # Restored catalogs are served immediately without waiting on slow CLI calls,
+        # while triggering a background refresh.
+        bg_started = threading.Event()
+        bg_release = threading.Event()
+        bg_done = threading.Event()
+
+        def slow_vibe(_auth):
+            bg_started.set()
+            bg_release.wait(2.0)
+            bg_done.set()
+            return {"devstral-2": [], "devstral-small": []}
+
+        with patch.object(api.vibe_login, "models", side_effect=slow_vibe):
+            t0 = api.time.monotonic()
+            immediate = api.read_vibe_models("mistral")
+            elapsed = api.time.monotonic() - t0
+            self.assertEqual(immediate, {"devstral-2": []})
+            self.assertLess(elapsed, 0.5)
+            self.assertTrue(bg_started.wait(1.0))
+            bg_release.set()
+            self.assertTrue(bg_done.wait(1.0))
+            # Wait briefly for _bg() to store the refreshed result before mock exits.
+            deadline = api.time.monotonic() + 1.0
+            while api.time.monotonic() < deadline:
+                if "devstral-small" in api.read_vibe_models("mistral"):
+                    break
+                api.time.sleep(0.01)
+            self.assertEqual(
+                api.read_vibe_models("mistral"),
+                {"devstral-2": [], "devstral-small": []},
+            )
+
+        # Invalidating one provider removes only that provider from controller_meta.
+        api.invalidate_models("google")
+        with api.db_lock:
+            saved_after = json.loads(
+                api.db.execute("SELECT value FROM controller_meta WHERE key='models_cache'").fetchone()[0]
+            )
+        self.assertNotIn("google", saved_after.get("antigravity", {}))
+        self.assertIn("mistral", saved_after.get("vibe", {}))
+        self.assertIn("codex_details", saved_after)
