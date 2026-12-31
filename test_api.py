@@ -6232,3 +6232,84 @@ class PerformanceAndLoggingTests(unittest.TestCase):
         self.assertNotIn("google", saved_after.get("antigravity", {}))
         self.assertIn("mistral", saved_after.get("vibe", {}))
         self.assertIn("codex_details", saved_after)
+
+    def test_compact_history_caps_oversized_tool_outputs_without_mutating_raw_events(self):
+        p = dict(id="compact-cap", name="CompactCap", chats={})
+        api.save(p, "off")
+        limit = api.COMPACT_TOOL_TEXT_LIMIT
+        huge_prose = "A" * (limit + 5000)
+        huge_out = "HEAD-OUT-" + ("x" * (limit * 2)) + "-TAIL-OUT"
+        huge_in = "HEAD-IN-" + ("y" * (limit * 2)) + "-TAIL-IN"
+        huge_term_chunk = "z" * (limit // 2 + 5000)
+        huge_script_out = "SCRIPT-HEAD-" + ("s" * (limit * 2)) + "-SCRIPT-TAIL"
+
+        api.event(p, {"role": "user", "text": "Run big tools"}, "main")
+        api.event(p, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "big-tool",
+            "rawInput": {"Path": "big.txt", "Content": huge_in},
+        }, "main")
+        api.event(p, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "rawOutput": huge_out,
+            "content": [{"type": "content", "content": {"type": "text", "text": huge_out}}],
+        }, "main")
+        api.event(p, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t2",
+            "_meta": {"terminal_output_delta": {"data": "START-" + huge_term_chunk}},
+        }, "main")
+        api.event(p, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t2",
+            "_meta": {"terminal_output_delta": {"data": huge_term_chunk + "-END"}},
+        }, "main")
+        api.event(p, {
+            "scriptRun": {"name": "logs", "stdout": huge_script_out, "stderr": "", "exitCode": 0},
+        }, "main")
+        api.event(p, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": huge_prose},
+        }, "main")
+
+        comp = api.compact_history(p, "main")
+        evs = [row["event"] for row in comp["events"]]
+        self.assertEqual(len(evs), 6)
+        # Tool rawInput preserves dict structure while trimming huge string fields.
+        self.assertEqual(evs[1]["rawInput"]["Path"], "big.txt")
+        self.assertLessEqual(len(evs[1]["rawInput"]["Content"]), limit)
+        self.assertTrue(evs[1]["rawInput"]["Content"].startswith("HEAD-IN-"))
+        self.assertTrue(evs[1]["rawInput"]["Content"].endswith("-TAIL-IN"))
+        # Tool rawOutput and content.text are capped with ellipsis marker.
+        self.assertLessEqual(len(evs[2]["rawOutput"]), limit)
+        self.assertIn("gekürzt", evs[2]["rawOutput"])
+        self.assertLessEqual(len(evs[2]["content"][0]["content"]["text"]), limit)
+        # Coalesced terminal_output_delta is capped cleanly keeping head and tail.
+        term_data = evs[3]["_meta"]["terminal_output_delta"]["data"]
+        self.assertLessEqual(len(term_data), limit)
+        self.assertTrue(term_data.startswith("START-"))
+        self.assertTrue(term_data.endswith("-END"))
+        # scriptRun stdout is capped cleanly.
+        sr_out = evs[4]["scriptRun"]["stdout"]
+        self.assertLessEqual(len(sr_out), limit)
+        self.assertTrue(sr_out.startswith("SCRIPT-HEAD-"))
+        self.assertTrue(sr_out.endswith("-SCRIPT-TAIL"))
+        # Assistant prose is NEVER truncated.
+        self.assertEqual(evs[5]["content"]["text"], huge_prose)
+
+        # Raw non-compact history retains full un-truncated tool output.
+        raw_evs = [row["event"] for row in api.history(p, "main")]
+        self.assertEqual(raw_evs[2]["rawOutput"], huge_out)
+
+        # Large HTTP responses (>256 KB) compress cleanly via gzip fast level.
+        import gzip as _gzip
+        code, hdrs, body = self.raw_get(
+            f"/{p['id']}/history?chat=main",
+            headers={"Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("Content-Encoding"), "gzip")
+        decoded = json.loads(_gzip.decompress(body))
+        self.assertEqual(decoded[2]["event"]["rawOutput"], huge_out)

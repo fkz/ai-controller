@@ -104,4 +104,6 @@ test('Android HistoryCache.mergeAndPut persists schema v2 matching history_cache
   const javaSrc = fs.readFileSync(__dirname + '/android/HistoryCache.java', 'utf8')
   assert.match(javaSrc, /entry\.put\("v",\s*2\)/)
   assert.doesNotMatch(javaSrc, /entry\.put\("v",\s*1\)/)
+  assert.match(javaSrc, /MAX_ENTRY_BYTES\s*=\s*25\s*\*\s*1024\s*\*\s*1024/)
+  assert.match(javaSrc, /MAX_BYTES\s*=\s*60L\s*\*\s*1024L\s*\*\s*1024L/)
 })

@@ -15,8 +15,8 @@ import org.json.JSONObject;
 
 final class HistoryCache {
     private static final int MAX_FILES = 50;
-    private static final long MAX_BYTES = 30L * 1024L * 1024L;
-    private static final int MAX_ENTRY_BYTES = 10 * 1024 * 1024;
+    private static final long MAX_BYTES = 60L * 1024L * 1024L;
+    private static final int MAX_ENTRY_BYTES = 25 * 1024 * 1024;
 
     private static File cacheDir(Context context) {
         File dir = new File(context.getApplicationContext().getFilesDir(), "history_cache");

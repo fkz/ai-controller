@@ -2699,6 +2699,83 @@ def _pure_terminal_delta(e):
     return e.get("toolCallId"), data
 
 
+COMPACT_TOOL_TEXT_LIMIT = 65536
+COMPACT_TOOL_ELLIPSIS = "\n… [gekürzt für schnelles Laden] …\n"
+
+
+def _trim_compact_text(text, limit=COMPACT_TOOL_TEXT_LIMIT):
+    if not isinstance(text, str) or len(text) <= limit:
+        return text
+    marker = COMPACT_TOOL_ELLIPSIS
+    budget = max(0, limit - len(marker))
+    head = budget // 2
+    tail = budget - head
+    if tail > 0:
+        return text[:head] + marker + text[-tail:]
+    return text[:head] + marker
+
+
+def _trim_compact_value(value, limit=COMPACT_TOOL_TEXT_LIMIT, _depth=0):
+    if isinstance(value, str):
+        return _trim_compact_text(value, limit)
+    if _depth >= 4:
+        return value
+    if isinstance(value, dict):
+        changed = False
+        out = {}
+        for k, v in value.items():
+            nv = _trim_compact_value(v, limit, _depth + 1)
+            if nv is not v:
+                changed = True
+            out[k] = nv
+        return out if changed else value
+    if isinstance(value, list):
+        changed = False
+        out = []
+        for item in value:
+            ni = _trim_compact_value(item, limit, _depth + 1)
+            if ni is not item:
+                changed = True
+            out.append(ni)
+        return out if changed else value
+    return value
+
+
+def _trim_compact_field(value, limit=COMPACT_TOOL_TEXT_LIMIT):
+    trimmed = _trim_compact_value(value, limit)
+    if isinstance(trimmed, (dict, list)):
+        serialized = json.dumps(trimmed, ensure_ascii=False)
+        if len(serialized) > limit * 2:
+            return _trim_compact_text(serialized, limit)
+    return trimmed
+
+
+def _trim_compact_event(e, limit=COMPACT_TOOL_TEXT_LIMIT):
+    update = e.get("sessionUpdate")
+    if update in ("tool_call", "tool_call_update"):
+        if "rawOutput" in e and e["rawOutput"] is not None:
+            e["rawOutput"] = _trim_compact_field(e["rawOutput"], limit)
+        if "rawInput" in e and e["rawInput"] is not None:
+            e["rawInput"] = _trim_compact_field(e["rawInput"], limit)
+        content = e.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                inner = item.get("content")
+                if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+                    inner["text"] = _trim_compact_text(inner["text"], limit)
+                for key in ("text", "oldText", "newText"):
+                    if isinstance(item.get(key), str):
+                        item[key] = _trim_compact_text(item[key], limit)
+        meta = e.get("_meta")
+        if isinstance(meta, dict):
+            for key in ("terminal_output_delta", "terminal_output"):
+                block = meta.get(key)
+                if isinstance(block, dict) and isinstance(block.get("data"), str):
+                    block["data"] = _trim_compact_text(block["data"], limit)
+
+
 def compact_history(p, chat_id, after=None):
     min_seq = 0 if after is None else after
     with db_lock:
@@ -2718,6 +2795,25 @@ def compact_history(p, chat_id, after=None):
             (p["id"], chat_id, min_seq, *HISTORY_IGNORED_UPDATES),
         ).fetchall()
     events = []
+    buf_kind = None
+    buf_tool_id = None
+    buf_parts = []
+
+    def flush_buf():
+        nonlocal buf_kind, buf_tool_id, buf_parts
+        if buf_kind == "text":
+            if len(buf_parts) > 1:
+                events[-1]["event"]["content"]["text"] = "".join(buf_parts)
+        elif buf_kind == "term":
+            if len(buf_parts) > 1:
+                joined = "".join(buf_parts)
+                events[-1]["event"]["_meta"]["terminal_output_delta"]["data"] = _trim_compact_text(joined)
+            elif buf_parts and len(buf_parts[0]) > COMPACT_TOOL_TEXT_LIMIT:
+                events[-1]["event"]["_meta"]["terminal_output_delta"]["data"] = _trim_compact_text(buf_parts[0])
+        buf_kind = None
+        buf_tool_id = None
+        buf_parts = []
+
     for seq, ts, body, cid in raw_rows:
         e = json.loads(body)
         kind = e.get("sessionUpdate")
@@ -2732,25 +2828,41 @@ def compact_history(p, chat_id, after=None):
             e = {"contextCompacted": True}
         elif not _is_ui_event(e):
             continue
-        if (
-            e.get("sessionUpdate") == "agent_message_chunk"
-            and events
-            and events[-1]["event"].get("sessionUpdate") == "agent_message_chunk"
-            and isinstance(events[-1]["event"].get("content"), dict)
-            and events[-1]["event"]["content"].get("type") == "text"
-        ):
-            events[-1]["event"]["content"]["text"] += e["content"].get("text", "")
-            events[-1]["seq"] = seq
-            continue
-        term = _pure_terminal_delta(e)
-        if term is not None and events:
-            prev_term = _pure_terminal_delta(events[-1]["event"])
-            if prev_term is not None and prev_term[0] == term[0]:
-                events[-1]["event"]["_meta"]["terminal_output_delta"]["data"] += term[1]
+        if e.get("sessionUpdate") == "agent_message_chunk":
+            chunk_text = e["content"].get("text", "")
+            if buf_kind == "text":
+                buf_parts.append(chunk_text)
                 events[-1]["seq"] = seq
                 continue
+            flush_buf()
+            events.append(dict(seq=seq, time=ts, event=e, chatId=cid))
+            buf_kind = "text"
+            buf_parts = [chunk_text]
+            continue
+        term = _pure_terminal_delta(e)
+        if term is not None:
+            if buf_kind == "term" and buf_tool_id == term[0]:
+                buf_parts.append(term[1])
+                events[-1]["seq"] = seq
+                continue
+            flush_buf()
+            events.append(dict(seq=seq, time=ts, event=e, chatId=cid))
+            buf_kind = "term"
+            buf_tool_id = term[0]
+            buf_parts = [term[1]]
+            continue
+        flush_buf()
+        if len(body) > COMPACT_TOOL_TEXT_LIMIT:
+            _trim_compact_event(e)
         events.append(dict(seq=seq, time=ts, event=e, chatId=cid))
+    flush_buf()
     _enrich_legacy_script_runs(p["id"], events)
+    for item in events:
+        sr = item["event"].get("scriptRun")
+        if isinstance(sr, dict):
+            for key in ("stdout", "stderr"):
+                if isinstance(sr.get(key), str) and len(sr[key]) > COMPACT_TOOL_TEXT_LIMIT:
+                    sr[key] = _trim_compact_text(sr[key])
     return dict(events=events, lastSeq=max_seq)
 
 
@@ -9228,7 +9340,8 @@ class Handler(BaseHTTPRequestHandler):
         )
         if use_gzip:
             tg0 = time.monotonic()
-            data = gzip.compress(data, compresslevel=5)
+            level = 1 if len(data) >= 262144 else 5
+            data = gzip.compress(data, compresslevel=level)
             if ctx is not None:
                 ctx["gzip_ms"] += (time.monotonic() - tg0) * 1000.0
         if ctx is not None:
