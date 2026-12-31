@@ -15,7 +15,7 @@ let
         environment.systemPackages = [ pkgs.parted pkgs.util-linux pkgs.gzip ]
           ++ lib.optionals (cachix != null) [ pkgs.e2fsprogs pkgs.nixos-install-tools ];
         nix.settings = lib.mkIf (cachix != null) {
-          extra-substituters = [ "https://${cachix.name}.cachix.org" ];
+          extra-substituters = [ (if cachix ? url && cachix.url != null then cachix.url else "https://${cachix.name}.cachix.org") ];
           extra-trusted-public-keys = [ cachix.publicKey ];
         };
         services.openssh = {

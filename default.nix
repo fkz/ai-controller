@@ -18,12 +18,15 @@ let
   network = ./worker-network.nix;
   cache = cfg.worker.cachix;
   cached = cfg.worker.enable && cache != null;
+  cacheUrl = if cache == null then null
+    else if cache.url != null then cache.url
+    else "https://${cache.name}.cachix.org";
   installer = import ./installer.nix {
     inherit pkgs network;
-    cachix = if cached then cache else null;
+    cachix = if cached then cache // { url = cacheUrl; } else null;
   };
   cacheSettings = {
-    extra-substituters = [ "https://${cache.name}.cachix.org" ];
+    extra-substituters = [ cacheUrl ];
     extra-trusted-public-keys = [ cache.publicKey ];
   };
   workerSystem = extra: import ./worker-image.nix {
@@ -148,10 +151,15 @@ in {
     };
     worker.cachix = lib.mkOption {
       default = null;
-      description = "Publicly readable Cachix cache for signed worker systems.";
+      description = "Publicly readable binary cache (Cachix or custom HTTP cache via url) for signed worker systems.";
       type = with lib.types; nullOr (submodule {
         options.name = lib.mkOption { type = strMatching "[a-z0-9][a-z0-9-]*"; };
-        options.publicKey = lib.mkOption { type = strMatching "[A-Za-z0-9.-]+:[A-Za-z0-9+/]{43}="; };
+        options.url = lib.mkOption {
+          type = nullOr (strMatching "https://[A-Za-z0-9._:/-]+");
+          default = null;
+          description = "Optional binary cache base URL. Defaults to https://<name>.cachix.org.";
+        };
+        options.publicKey = lib.mkOption { type = strMatching "[A-Za-z0-9._-]+:[A-Za-z0-9+/]{43}="; };
       });
     };
     worker.snapshots = lib.mkOption {

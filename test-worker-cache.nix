@@ -25,6 +25,25 @@ let
       }
     ];
   };
+  customSystem = import (nixpkgs + "/nixos/lib/eval-config.nix") {
+    system = "x86_64-linux";
+    modules = [
+      ./default.nix
+      {
+        system.stateVersion = "26.05";
+        services.ai-controller = {
+          enable = true;
+          worker.enable = true;
+          worker.cachix = {
+            name = "fkz-server";
+            url = "https://gradient.example.com/cache/fkz-server";
+            publicKey = "gradient.example.com-fkz-server:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+          };
+          projects.one = {};
+        };
+      }
+    ];
+  };
   inherit (system.config.system.build) aiWorkerArtifacts aiWorkerManifest;
   artifacts = aiWorkerArtifacts.entries;
   manifest = builtins.fromJSON (builtins.unsafeDiscardStringContext aiWorkerManifest.text);
@@ -45,4 +64,6 @@ assert manifest.two.snapshots == true;
 assert manifest.one.targetSystem != manifest.two.targetSystem;
 assert builtins.length inputs == 1;
 assert builtins.elem artifacts.installer.drvPath inputs;
+assert customSystem.config.nix.settings.extra-substituters == [ "https://gradient.example.com/cache/fkz-server" ];
+assert customSystem.config.nix.settings.extra-trusted-public-keys == [ "gradient.example.com-fkz-server:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ];
 true
