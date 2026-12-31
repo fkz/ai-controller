@@ -629,11 +629,17 @@ def _normalize_mistral_usage(raw_usage):
     }
 
 
+_LOW_REASONING_MODELS_RE = re.compile(
+    r"^mistral-(?:5(?:[.-]\d+)?-(?:flash|nano)|(?:flash|nano)-5(?:[.-]\d+)?|large-4(?:[.-]\d+)?)\b",
+    re.IGNORECASE,
+)
+
+
 def _prompt_https(bearer, model, instruction, timeout_seconds):
     model_name = model.strip() if isinstance(model, str) else ""
     if not bearer or not model_name:
         return None
-    body = json.dumps({
+    base_payload = {
         "model": model_name,
         "messages": [
             {
@@ -642,28 +648,50 @@ def _prompt_https(bearer, model, instruction, timeout_seconds):
             },
             {"role": "user", "content": instruction},
         ],
-        "temperature": 0.2,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        CHAT_COMPLETIONS_URL,
-        data=body,
-        headers={
-            "Authorization": f"Bearer {bearer}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-        method="POST",
-    )
+    }
+
+    def _send(payload):
+        req = urllib.request.Request(
+            CHAT_COMPLETIONS_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {bearer}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    payload = dict(base_payload)
+    # Mistral 5 & Large 4 pick their own sampling (reject temperature with 400)
+    # and require a valid reasoning_effort level; "low" keeps helper calls fast.
+    if _LOW_REASONING_MODELS_RE.match(model_name):
+        payload["reasoning_effort"] = "low"
+
     t_req = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        data = _send(payload)
     except urllib.error.HTTPError as exc:
         code = exc.code
         with contextlib.suppress(Exception):
             exc.close()
-        _log_cli_timing("vibe_prompt_https", (time.monotonic() - t_req) * 1000.0, False, status=code)
-        return None
+        if code == 400 and "reasoning_effort" in payload:
+            try:
+                data = _send(base_payload)
+            except urllib.error.HTTPError as exc2:
+                code = exc2.code
+                with contextlib.suppress(Exception):
+                    exc2.close()
+                _log_cli_timing("vibe_prompt_https", (time.monotonic() - t_req) * 1000.0, False, status=code)
+                return None
+            except Exception as exc2:
+                _log_cli_timing("vibe_prompt_https", (time.monotonic() - t_req) * 1000.0, False, err=type(exc2).__name__)
+                return None
+        else:
+            _log_cli_timing("vibe_prompt_https", (time.monotonic() - t_req) * 1000.0, False, status=code)
+            return None
     except Exception as exc:
         _log_cli_timing("vibe_prompt_https", (time.monotonic() - t_req) * 1000.0, False, err=type(exc).__name__)
         return None

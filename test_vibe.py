@@ -365,17 +365,55 @@ class VibeLoginTests(unittest.TestCase):
             encoding="utf-8",
         )
         reply = {
-            "model": "mistral-small-latest",
-            "choices": [{"message": {"content": '{"suggestion":"Weiter"}'}}],
+            "model": "mistral-5-0-flash",
+            "choices": [{
+                "message": {
+                    "content": [
+                        {"type": "thinking", "thinking": [{"type": "text", "text": "kurz überlegen"}]},
+                        {"type": "text", "text": '{"suggestion":"Weiter"}'},
+                    ]
+                }
+            }],
             "usage": {"prompt_tokens": 90, "completion_tokens": 12, "total_tokens": 102},
         }
-        with patch.object(vibe_login.urllib.request, "urlopen", return_value=FakeResp(reply)) as uo, \
+        seen_payloads = []
+
+        def fake_open_m5(req, timeout=None):
+            seen_payloads.append(json.loads(req.data.decode("utf-8")))
+            return FakeResp(reply)
+
+        with patch.object(vibe_login.urllib.request, "urlopen", side_effect=fake_open_m5) as uo, \
                 patch.object(vibe_login, "_local_acp") as acp:
-            out = vibe_login.prompt("mistral", "Test?", fast=True, direct_model="mistral-small-latest")
+            out = vibe_login.prompt("mistral", "Test?", fast=True, direct_model="mistral-5-0-flash")
         self.assertEqual(out, '{"suggestion":"Weiter"}')
         self.assertEqual(vibe_login.last_prompt_transport(), "https")
         self.assertEqual(vibe_login.last_prompt_result()[0]["usage"]["totalTokens"], 102)
         self.assertEqual(uo.call_args.args[0].get_header("Authorization"), "Bearer oidc-tok-1")
+        self.assertNotIn("temperature", seen_payloads[0])
+        self.assertEqual(seen_payloads[0].get("reasoning_effort"), "low")
+        acp.assert_not_called()
+
+        # If reasoning_effort causes HTTP 400, retry once cleanly without reasoning_effort.
+        import io as _io
+        retry_payloads = []
+
+        def fake_open_retry(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            retry_payloads.append(payload)
+            if len(retry_payloads) == 1:
+                raise vibe_login.urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {}, _io.BytesIO(b"bad")
+                )
+            return FakeResp(reply)
+
+        with patch.object(vibe_login.urllib.request, "urlopen", side_effect=fake_open_retry), \
+                patch.object(vibe_login, "_local_acp") as acp:
+            out2 = vibe_login.prompt("mistral", "Test?", fast=True, direct_model="mistral-5-0-flash")
+        self.assertEqual(out2, '{"suggestion":"Weiter"}')
+        self.assertEqual(len(retry_payloads), 2)
+        self.assertEqual(retry_payloads[0].get("reasoning_effort"), "low")
+        self.assertNotIn("reasoning_effort", retry_payloads[1])
+        self.assertNotIn("temperature", retry_payloads[1])
         acp.assert_not_called()
 
         # HTTPS-first limits() skips _local_acp when billing API succeeds
