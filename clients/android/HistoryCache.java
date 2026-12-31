@@ -182,7 +182,7 @@ final class HistoryCache {
         if (!changed && nextSeq == prevLastSeq) return;
         try {
             JSONObject entry = new JSONObject();
-            entry.put("v", 1);
+            entry.put("v", 2);
             entry.put("lastSeq", nextSeq);
             entry.put("events", base);
             put(context, url, projectId, chatId, entry);

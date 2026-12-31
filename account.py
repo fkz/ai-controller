@@ -1,5 +1,6 @@
 """One private Codex home per controller. Never expose the auth cache via HTTP."""
 
+import base64
 import contextlib
 from datetime import datetime, timezone
 import json
@@ -9,12 +10,36 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 import worker
 
 lock = threading.RLock()
+state_lock = threading.RLock()
 limits_lock = threading.Lock()
 pending = None
 failure = False
+ACCESS_REFRESH_LEEWAY = 300
+
+
+def _jwt_exp(token):
+    if not isinstance(token, str):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        exp = payload.get("exp")
+        return float(exp) if isinstance(exp, (int, float)) else None
+    except Exception:
+        return None
+
+
+def _log_cli_timing(op, ms, ok):
+    if ms >= 200 or not ok:
+        row = {"kind": "cli_timing", "op": op, "ms": round(ms, 1), "ok": ok}
+        print("perf_timing " + json.dumps(row, separators=(",", ":")), flush=True)
 
 PLAN_NAMES = {
     "free": "Free",
@@ -120,7 +145,7 @@ def rpc(proc, i, method, params):
 
 
 def status():
-    with lock:
+    with state_lock:
         if pending:
             return dict(state="pending", code=pending["code"])
         return dict(
@@ -130,7 +155,7 @@ def status():
 
 def login():
     global pending, failure
-    with lock:
+    with state_lock:
         if pending or (not failure and cached()):
             return status()
         failure = False
@@ -143,7 +168,7 @@ def login():
 
 def authorize():
     global pending, failure
-    with lock:
+    with state_lock:
         request = pending
     ok = False
     try:
@@ -155,7 +180,7 @@ def authorize():
                 "[a-zA-Z0-9-]{4,32}", reply["userCode"]
             ):
                 return
-            with lock:
+            with state_lock:
                 request["code"] = reply["userCode"]
                 request["ready"].set()
             for line in proc.stdout:
@@ -169,7 +194,7 @@ def authorize():
     except Exception as exc:
         print("Codex login failed", type(exc).__name__, flush=True)
     finally:
-        with lock:
+        with state_lock:
             pending = None
             failure = not ok
             request["ready"].set()
@@ -178,20 +203,54 @@ def authorize():
 def logout():
     global failure
     with lock:
-        if pending:
-            raise LoginRequired("Login still pending")
+        with state_lock:
+            if pending:
+                raise LoginRequired("Login still pending")
         if cached():
             with server() as proc:
                 rpc(proc, 2, "account/logout", None)
-        failure = False
+        with state_lock:
+            failure = False
         return status()
 
 
-def access():
+def access(force_refresh=False):
     global failure
-    with lock:
+    with state_lock:
         if pending or not cached():
             raise LoginRequired("ChatGPT login required")
+        has_failure = failure
+    if not force_refresh and not has_failure:
+        tokens = cached_tokens()
+        token = tokens.get("access_token")
+        account_id = tokens.get("account_id")
+        exp = _jwt_exp(token)
+        if (
+            token
+            and account_id
+            and "\n" not in token
+            and "\r" not in token
+            and exp is not None
+            and exp > time.time() + ACCESS_REFRESH_LEEWAY
+        ):
+            return json.dumps(
+                {
+                    "auth_mode": "chatgptAuthTokens",
+                    "tokens": {
+                        "access_token": token,
+                        "account_id": account_id,
+                        "id_token": token,
+                        "refresh_token": "",
+                    },
+                    "last_refresh": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+    with lock:
+        with state_lock:
+            if pending or not cached():
+                raise LoginRequired("ChatGPT login required")
+        t0 = time.monotonic()
+        ok = False
         try:
             with server() as proc:
                 result = rpc(proc, 2, "account/read", {"refreshToken": True})
@@ -204,10 +263,15 @@ def access():
                 raise LoginRequired("ChatGPT account missing")
             if not token or "\n" in token or "\r" in token:
                 raise LoginRequired("ChatGPT login required")
+            ok = True
         except Exception:
-            failure = True
+            with state_lock:
+                failure = True
             raise LoginRequired("Check ChatGPT login") from None
-        failure = False
+        finally:
+            _log_cli_timing("codex_access_refresh", (time.monotonic() - t0) * 1000.0, ok)
+        with state_lock:
+            failure = False
         # External ChatGPT auth uses the access JWT for its account claims.
         # Never forward the managed ID token or refresh token.
         return json.dumps(

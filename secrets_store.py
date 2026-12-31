@@ -84,18 +84,39 @@ def _readonly_dir():
     return path if path.is_dir() else None
 
 
+_meta_cache_key = None
+_meta_cache_val = None
+
+
 def _load_meta():
+    global _meta_cache_key, _meta_cache_val
     # A missing entry is a legacy secret. Unreadable policies must never
     # silently turn restricted secrets into globally visible ones.
+    path = _meta_file()
     try:
-        data = json.loads(_meta_file().read_text("utf-8"))
+        st = path.stat()
     except FileNotFoundError:
+        _meta_cache_key = None
+        _meta_cache_val = None
+        return {}
+    except OSError as exc:
+        raise ValueError("Secret-Metadaten nicht lesbar.") from exc
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    if cache_key == _meta_cache_key and _meta_cache_val is not None:
+        return {k: dict(v) for k, v in _meta_cache_val.items()}
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except FileNotFoundError:
+        _meta_cache_key = None
+        _meta_cache_val = None
         return {}
     except (OSError, ValueError) as exc:
         raise ValueError("Secret-Metadaten nicht lesbar.") from exc
     if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
         raise ValueError("Ungültige Secret-Metadaten.")
-    return data
+    _meta_cache_key = cache_key
+    _meta_cache_val = {k: dict(v) for k, v in data.items()}
+    return {k: dict(v) for k, v in data.items()}
 
 
 def validate_access(access):
@@ -154,6 +175,14 @@ def _save_meta(meta):
         raise
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+    global _meta_cache_key, _meta_cache_val
+    try:
+        st = path.stat()
+        _meta_cache_key = (str(path), st.st_mtime_ns, st.st_size)
+        _meta_cache_val = {k: dict(v) for k, v in meta.items()}
+    except OSError:
+        _meta_cache_key = None
+        _meta_cache_val = None
 
 
 def _readonly_entries():

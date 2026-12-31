@@ -307,15 +307,26 @@ def next_run_after(expr, after_ts=None, tz_name=None):
     return schedule.next_after(time.time() if after_ts is None else after_ts, tz_name=tz_name)
 
 
+_entries_cache_key = None
+_entries_cache_val = None
+
+
 def _all_entries():
+    global _entries_cache_key, _entries_cache_val
     raw_path = os.getenv("AI_CRON_JOBS", "").strip()
     if not raw_path:
         return {}
     path = Path(raw_path)
-    if not path.is_file():
-        return {}
     try:
         st = path.stat()
+    except OSError:
+        return {}
+    if not path.is_file():
+        return {}
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    if cache_key == _entries_cache_key and _entries_cache_val is not None:
+        return dict(_entries_cache_val)
+    try:
         data = json.loads(path.read_text("utf-8"))
     except (OSError, ValueError):
         return {}
@@ -355,7 +366,9 @@ def _all_entries():
             "readonly": True,
             "_schedule": sched,
         }
-    return entries
+    _entries_cache_key = cache_key
+    _entries_cache_val = entries
+    return dict(entries)
 
 
 def _public_entry(entry):

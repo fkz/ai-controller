@@ -6,12 +6,14 @@ markdown.core.ruler.push('worker_files',state=>{
   for(const block of state.tokens){
     if(block.type!=='inline')continue
     let file=false
-    for(const token of block.children){
+    const children=block.children
+    for(let i=0;i<children.length;i++){
+      const token=children[i]
       if(token.type==='link_open'){
         const href=token.attrGet('href')||''
         file=!/^https?:/i.test(href)
         if(file){
-          const prev=block.children[block.children.indexOf(token)-1]
+          const prev=i>0?children[i-1]:null
           if(prev?.type==='text'&&prev.content.endsWith('!'))prev.content=prev.content.slice(0,-1)
           token.type='worker_file_open'
           token.tag='span'
@@ -44,6 +46,21 @@ function chatFilePath(href,cid,extension){
   return cid==='main'?path:'worktrees/'+cid+'/'+path
 }
 
+const worktreeImageCache=new Map()
+const worktreeImageInflight=new Map()
+const MAX_WORKTREE_IMAGES=64
+function clearWorktreeImageCache(){
+  worktreeImageCache.clear()
+  worktreeImageInflight.clear()
+}
+function touchWorktreeImage(key,src){
+  worktreeImageCache.delete(key)
+  worktreeImageCache.set(key,src)
+  if(worktreeImageCache.size>MAX_WORKTREE_IMAGES){
+    worktreeImageCache.delete(worktreeImageCache.keys().next().value)
+  }
+}
+
 function showChatImages(article,pid,cid){
   for(const label of article.querySelectorAll('.worker-file[data-path]')){
     const html=chatFilePath(label.dataset.path,cid,htmlPath)
@@ -73,6 +90,19 @@ function showChatImages(article,pid,cid){
     button.type='button'
     button.className='worktree-image'
     button.title=name
+    const cacheKey=pid+'\0'+path
+    const cachedSrc=worktreeImageCache.get(cacheKey)
+    if(cachedSrc){
+      touchWorktreeImage(cacheKey,cachedSrc)
+      const img=document.createElement('img')
+      img.alt=name
+      img.src=cachedSrc
+      button.replaceChildren(img)
+      button.disabled=false
+      button.onclick=()=>openImageLightbox(cachedSrc,name)
+      label.replaceWith(button)
+      continue
+    }
     button.textContent=name
     button.disabled=true
     label.replaceWith(button)
@@ -80,11 +110,22 @@ function showChatImages(article,pid,cid){
       if(!entries.some(entry=>entry.isIntersecting))return
       observer.disconnect()
       try{
-        const data=await request('/'+pid+'/file?path='+encodeURIComponent(path))
-        if(data.kind!=='image'||!/^image\/(png|jpeg|gif|webp|bmp|x-icon)$/.test(data.mime))throw Error()
+        let pending=worktreeImageInflight.get(cacheKey)
+        if(!pending){
+          pending=(async()=>{
+            const data=await request('/'+pid+'/file?path='+encodeURIComponent(path))
+            if(data.kind!=='image'||!/^image\/(png|jpeg|gif|webp|bmp|x-icon)$/.test(data.mime))throw Error()
+            const src='data:'+data.mime+';base64,'+data.content
+            touchWorktreeImage(cacheKey,src)
+            return src
+          })()
+          worktreeImageInflight.set(cacheKey,pending)
+          pending.finally(()=>{if(worktreeImageInflight.get(cacheKey)===pending)worktreeImageInflight.delete(cacheKey)})
+        }
+        const src=await pending
         const img=document.createElement('img')
         img.alt=name
-        img.src='data:'+data.mime+';base64,'+data.content
+        img.src=src
         await img.decode()
         button.replaceChildren(img)
         button.disabled=false
@@ -107,13 +148,20 @@ function showChatImages(article,pid,cid){
 }
 
 const markdownCache=new Map()
-function renderMessage(article){
+function renderMessage(article,options){
   const text=article.textContent
+  const useCache=options?.cache!==false
   let html=markdownCache.get(text)
-  if(html===undefined){
-    html=markdown.render(text)
-    if(markdownCache.size>=500)markdownCache.delete(markdownCache.keys().next().value)
+  if(html!==undefined){
+    // LRU touch so active messages are not evicted.
+    markdownCache.delete(text)
     markdownCache.set(text,html)
+  }else{
+    html=markdown.render(text)
+    if(useCache){
+      if(markdownCache.size>=500)markdownCache.delete(markdownCache.keys().next().value)
+      markdownCache.set(text,html)
+    }
   }
   article.innerHTML=html
 }

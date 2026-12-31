@@ -99,3 +99,9 @@ test('createHistoryCache loads from disk, applies compact deltas, persists and c
   assert.equal(disk.size, 0)
   assert.deepEqual(plain(calls.at(-1)), { historyCache: 'clear' })
 })
+
+test('Android HistoryCache.mergeAndPut persists schema v2 matching history_cache.js', () => {
+  const javaSrc = fs.readFileSync(__dirname + '/android/HistoryCache.java', 'utf8')
+  assert.match(javaSrc, /entry\.put\("v",\s*2\)/)
+  assert.doesNotMatch(javaSrc, /entry\.put\("v",\s*1\)/)
+})

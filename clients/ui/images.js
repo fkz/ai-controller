@@ -82,17 +82,24 @@ function renderAttachments(){
 
 async function uploadDraftImages(pid,items){
   if(!items?.length)return []
-  const ids=[]
-  for(const item of items){
-    const cacheKey=(config?.url||'')+'|'+pid+'|'+item.id
-    let remoteId=uploadedImages.get(cacheKey)
-    if(!remoteId){
-      const res=await request('/'+pid+'/images',null,'',config,{uploadImage:item.id})
-      remoteId=res.id
-      uploadedImages.set(cacheKey,remoteId)
+  const ids=new Array(items.length)
+  const concurrency=Math.min(4,items.length)
+  let next=0
+  async function worker(){
+    while(next<items.length){
+      const idx=next++
+      const item=items[idx]
+      const cacheKey=(config?.url||'')+'|'+pid+'|'+item.id
+      let remoteId=uploadedImages.get(cacheKey)
+      if(!remoteId){
+        const res=await request('/'+pid+'/images',null,'',config,{uploadImage:item.id})
+        remoteId=res.id
+        uploadedImages.set(cacheKey,remoteId)
+      }
+      ids[idx]=remoteId
     }
-    ids.push(remoteId)
   }
+  await Promise.all(Array.from({length:concurrency},worker))
   return ids
 }
 

@@ -75,17 +75,115 @@ def end_vm_transition(pid, lock):
         lock.release()
 
 turn = threading.local()
+_req_timing = threading.local()
+SLOW_API_MS = float(os.getenv("SLOW_API_MS", "250"))
+SLOW_LOCK_WAIT_MS = float(os.getenv("SLOW_LOCK_WAIT_MS", "100"))
+SLOW_LOCK_HOLD_MS = float(os.getenv("SLOW_LOCK_HOLD_MS", "250"))
+
+
+def _quota_chat_tag(pid, cid):
+    return hashlib.sha256(f"{pid}/{cid}".encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _perf_log(kind, **fields):
+    row = {"kind": kind}
+    for key, value in fields.items():
+        if value is not None:
+            row[key] = round(value, 1) if isinstance(value, float) else value
+    print("perf_timing " + json.dumps(row, separators=(",", ":")), flush=True)
+
+
+class _TimedLock:
+    """Lock wrapper tracking wait/hold durations for request & contention telemetry."""
+
+    def __init__(self, name):
+        self.name = name
+        self._lock = threading.Lock()
+        self._local = threading.local()
+
+    def acquire(self, blocking=True, timeout=-1):
+        t0 = time.monotonic()
+        ok = self._lock.acquire(blocking) if timeout == -1 else self._lock.acquire(blocking, timeout)
+        if ok:
+            t1 = time.monotonic()
+            wait_ms = (t1 - t0) * 1000.0
+            self._local.acquired_at = t1
+            self._local.wait_ms = wait_ms
+            ctx = getattr(_req_timing, "ctx", None)
+            if ctx is not None and self.name == "db":
+                ctx["db_wait_ms"] += wait_ms
+                ctx["db_ops"] += 1
+        return ok
+
+    def release(self):
+        acquired_at = getattr(self._local, "acquired_at", None)
+        wait_ms = getattr(self._local, "wait_ms", 0.0)
+        self._local.acquired_at = None
+        hold_ms = (time.monotonic() - acquired_at) * 1000.0 if acquired_at is not None else 0.0
+        ctx = getattr(_req_timing, "ctx", None)
+        if ctx is not None and self.name == "db":
+            ctx["db_hold_ms"] += hold_ms
+        self._lock.release()
+        if wait_ms >= SLOW_LOCK_WAIT_MS or hold_ms >= SLOW_LOCK_HOLD_MS:
+            op = ctx["action"] if ctx is not None else threading.current_thread().name
+            _perf_log("lock_wait", lock=self.name, op=op, wait_ms=wait_ms, hold_ms=hold_ms)
+
+    def locked(self):
+        return self._lock.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+
+
 LIMITS_INTERVAL = 15 * 60
 QUOTA_RESUME_PERCENT = 50
 LIMIT_PROVIDERS = ("chatgpt", "antigravity", "vibe")
-limits_lock = threading.Lock()
+limits_lock = _TimedLock("limits")
 limits_cache = None
 last_known_limits = None
 weekly_spend_cache = None
-MODEL_OPTIONS_TTL = 300
+MODEL_OPTIONS_TTL = 1800
 models_lock = threading.Lock()
+codex_models_cache = {}
 antigravity_models_cache = {}
 vibe_models_cache = {}
+_model_fetch_locks = {}
+_model_refreshing = set()
+_usage_synced_seq = 0
+_new_chat_settings_cache = None
+_secret_expiry_wake = threading.Event()
+_turn_meta_lock = threading.Lock()
+_turn_meta_threads = set()
+ASYNC_TURN_META = os.getenv("AI_ASYNC_TURN_META", "1") != "0"
+
+
+def _model_fetch_lock(key):
+    with models_lock:
+        lock = _model_fetch_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _model_fetch_locks[key] = lock
+        return lock
+
+
+def wait_turn_meta(timeout=5.0):
+    """Wait for pending background turn-metadata threads (primarily for tests/shutdown)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with _turn_meta_lock:
+            threads = list(_turn_meta_threads)
+        if not threads:
+            return True
+        for t in threads:
+            rem = max(0.01, deadline - time.monotonic())
+            t.join(timeout=rem)
+            if time.monotonic() >= deadline:
+                with _turn_meta_lock:
+                    return not _turn_meta_threads
 
 
 def invalidate_weekly_spend_cache():
@@ -95,7 +193,8 @@ def invalidate_weekly_spend_cache():
 
 
 def invalidate_limits(clear_persisted=True, provider=None):
-    global limits_cache, last_known_limits, weekly_spend_cache
+    global limits_cache, last_known_limits, weekly_spend_cache, _limits_generation
+    _limits_generation += 1
     limits_cache = None
     weekly_spend_cache = None
     if provider in ("chatgpt", "google", "mistral"):
@@ -137,11 +236,79 @@ def invalidate_limits(clear_persisted=True, provider=None):
 def invalidate_models(auth=None):
     with models_lock:
         if auth is None:
+            codex_models_cache.clear()
             antigravity_models_cache.clear()
             vibe_models_cache.clear()
         else:
+            if AGENTS.get(auth) == "codex":
+                codex_models_cache.clear()
             antigravity_models_cache.pop(auth, None)
             vibe_models_cache.pop(auth, None)
+
+
+def _copy_codex_models(value, details):
+    if details and isinstance(value, dict):
+        return {k: list(v) for k, v in value.items()}
+    if not details and isinstance(value, dict):
+        return list(value.keys())
+    return list(value)
+
+
+def _fetch_codex_models(details):
+    t0 = time.monotonic()
+    ok = False
+    try:
+        live = account.models(details=details)
+        ok = True
+    finally:
+        ms = (time.monotonic() - t0) * 1000.0
+        if ms >= 200 or not ok:
+            _perf_log("cli_timing", op="codex_models", details=details, ms=ms, ok=ok)
+    now = time.monotonic()
+    with models_lock:
+        if isinstance(live, dict):
+            codex_models_cache[True] = (now, {k: list(v) for k, v in live.items()})
+            codex_models_cache[False] = (now, list(live.keys()))
+        else:
+            codex_models_cache[False] = (now, list(live))
+    return _copy_codex_models(live, details)
+
+
+def read_codex_models(details=False, refresh=False):
+    now = time.monotonic()
+    stale = None
+    with models_lock:
+        cached = codex_models_cache.get(bool(details))
+        if not refresh and cached:
+            if now - cached[0] < MODEL_OPTIONS_TTL:
+                return _copy_codex_models(cached[1], details)
+            stale = _copy_codex_models(cached[1], details)
+    if stale is not None and not refresh:
+        key = ("codex", bool(details))
+        with models_lock:
+            already = key in _model_refreshing
+            if not already:
+                _model_refreshing.add(key)
+        if not already:
+            def _bg():
+                try:
+                    with _model_fetch_lock(key):
+                        _fetch_codex_models(details)
+                except Exception:
+                    pass
+                finally:
+                    with models_lock:
+                        _model_refreshing.discard(key)
+            threading.Thread(target=_bg, daemon=True).start()
+        return stale
+    fetch_lock = _model_fetch_lock(("codex", bool(details)))
+    with fetch_lock:
+        now = time.monotonic()
+        with models_lock:
+            cached = codex_models_cache.get(bool(details))
+            if not refresh and cached and now - cached[0] < MODEL_OPTIONS_TTL:
+                return _copy_codex_models(cached[1], details)
+        return _fetch_codex_models(details)
 
 
 def _merge_effort_maps(base, extra):
@@ -202,19 +369,15 @@ def record_antigravity_models(auth, choices, discovered):
         antigravity_models_cache[auth] = (ts, updated)
 
 
-def read_antigravity_models(auth, refresh=False):
-    if AGENTS.get(auth) != "antigravity":
-        raise ValueError("Invalid Antigravity auth")
-    now = time.monotonic()
-    with models_lock:
-        cached = antigravity_models_cache.get(auth)
-        if not refresh and cached and now - cached[0] < MODEL_OPTIONS_TTL:
-            return {k: list(v) for k, v in cached[1].items()}
+def _fetch_antigravity_models(auth):
     if auth == "google" and agy_login.status()["state"] != "connected":
         models_list, efforts = observed_antigravity_models(auth)
         return {m: list(efforts.get(m, [])) for m in models_list}
+    t0 = time.monotonic()
+    ok = False
     try:
         live = agy_login.models(auth)
+        ok = True
     except (account.LoginRequired, FileNotFoundError):
         models_list, efforts = observed_antigravity_models(auth)
         return {m: list(efforts.get(m, [])) for m in models_list}
@@ -222,6 +385,10 @@ def read_antigravity_models(auth, refresh=False):
         print("Antigravity models failed", type(exc).__name__, flush=True)
         models_list, efforts = cached_antigravity_catalog(auth)
         return {m: list(efforts.get(m, [])) for m in models_list}
+    finally:
+        ms = (time.monotonic() - t0) * 1000.0
+        if ms >= 200 or not ok:
+            _perf_log("cli_timing", op="agy_models", auth=auth, ms=ms, ok=ok)
     if live:
         obs_models, obs_efforts = observed_antigravity_models(auth)
         merged = {
@@ -233,6 +400,42 @@ def read_antigravity_models(auth, refresh=False):
         return {k: list(v) for k, v in merged.items()}
     models_list, efforts = cached_antigravity_catalog(auth)
     return {m: list(efforts.get(m, [])) for m in models_list}
+
+
+def read_antigravity_models(auth, refresh=False):
+    if AGENTS.get(auth) != "antigravity":
+        raise ValueError("Invalid Antigravity auth")
+    now = time.monotonic()
+    stale = None
+    with models_lock:
+        cached = antigravity_models_cache.get(auth)
+        if not refresh and cached:
+            if now - cached[0] < MODEL_OPTIONS_TTL:
+                return {k: list(v) for k, v in cached[1].items()}
+            stale = {k: list(v) for k, v in cached[1].items()}
+    if stale is not None and not refresh:
+        key = ("agy", auth)
+        with models_lock:
+            already = key in _model_refreshing
+            if not already:
+                _model_refreshing.add(key)
+        if not already:
+            def _bg():
+                try:
+                    with _model_fetch_lock(key):
+                        _fetch_antigravity_models(auth)
+                finally:
+                    with models_lock:
+                        _model_refreshing.discard(key)
+            threading.Thread(target=_bg, daemon=True).start()
+        return stale
+    with _model_fetch_lock(("agy", auth)):
+        now = time.monotonic()
+        with models_lock:
+            cached = antigravity_models_cache.get(auth)
+            if not refresh and cached and now - cached[0] < MODEL_OPTIONS_TTL:
+                return {k: list(v) for k, v in cached[1].items()}
+        return _fetch_antigravity_models(auth)
 
 
 def cached_vibe_catalog(auth, all_projects=None):
@@ -266,19 +469,15 @@ def record_vibe_models(auth, choices, discovered):
         vibe_models_cache[auth] = (ts, updated)
 
 
-def read_vibe_models(auth, refresh=False):
-    if AGENTS.get(auth) != "vibe":
-        raise ValueError("Invalid Mistral Vibe auth")
-    now = time.monotonic()
-    with models_lock:
-        cached = vibe_models_cache.get(auth)
-        if not refresh and cached and now - cached[0] < MODEL_OPTIONS_TTL:
-            return {k: list(v) for k, v in cached[1].items()}
+def _fetch_vibe_models(auth):
     if auth == "mistral" and vibe_login.status()["state"] != "connected":
         models_list, efforts = observed_antigravity_models(auth)
         return {m: list(efforts.get(m, [])) for m in models_list}
+    t0 = time.monotonic()
+    ok = False
     try:
         live = vibe_login.models(auth)
+        ok = True
     except (account.LoginRequired, FileNotFoundError):
         models_list, efforts = observed_antigravity_models(auth)
         return {m: list(efforts.get(m, [])) for m in models_list}
@@ -286,6 +485,10 @@ def read_vibe_models(auth, refresh=False):
         print("Mistral Vibe models failed", type(exc).__name__, flush=True)
         models_list, efforts = cached_vibe_catalog(auth)
         return {m: list(efforts.get(m, [])) for m in models_list}
+    finally:
+        ms = (time.monotonic() - t0) * 1000.0
+        if ms >= 200 or not ok:
+            _perf_log("cli_timing", op="vibe_models", auth=auth, ms=ms, ok=ok)
     if live:
         obs_models, obs_efforts = observed_antigravity_models(auth)
         merged = {
@@ -297,6 +500,42 @@ def read_vibe_models(auth, refresh=False):
         return {k: list(v) for k, v in merged.items()}
     models_list, efforts = cached_vibe_catalog(auth)
     return {m: list(efforts.get(m, [])) for m in models_list}
+
+
+def read_vibe_models(auth, refresh=False):
+    if AGENTS.get(auth) != "vibe":
+        raise ValueError("Invalid Mistral Vibe auth")
+    now = time.monotonic()
+    stale = None
+    with models_lock:
+        cached = vibe_models_cache.get(auth)
+        if not refresh and cached:
+            if now - cached[0] < MODEL_OPTIONS_TTL:
+                return {k: list(v) for k, v in cached[1].items()}
+            stale = {k: list(v) for k, v in cached[1].items()}
+    if stale is not None and not refresh:
+        key = ("vibe", auth)
+        with models_lock:
+            already = key in _model_refreshing
+            if not already:
+                _model_refreshing.add(key)
+        if not already:
+            def _bg():
+                try:
+                    with _model_fetch_lock(key):
+                        _fetch_vibe_models(auth)
+                finally:
+                    with models_lock:
+                        _model_refreshing.discard(key)
+            threading.Thread(target=_bg, daemon=True).start()
+        return stale
+    with _model_fetch_lock(("vibe", auth)):
+        now = time.monotonic()
+        with models_lock:
+            cached = vibe_models_cache.get(auth)
+            if not refresh and cached and now - cached[0] < MODEL_OPTIONS_TTL:
+                return {k: list(v) for k, v in cached[1].items()}
+        return _fetch_vibe_models(auth)
 
 
 LIMIT_SAMPLES_RETENTION_DAYS = 180
@@ -563,6 +802,7 @@ def _context_usage_from_row(row, model=None, auth=None):
 
 def sync_usage_index():
     """Incrementally materialize prompt, VM, and context usage from events. Caller holds db_lock."""
+    global _usage_synced_seq
     meta_rows = dict(db.execute("SELECT key, value FROM usage_meta").fetchall())
     ver = meta_rows.get("version")
     last_seq_raw = meta_rows.get("last_seq")
@@ -577,6 +817,7 @@ def sync_usage_index():
         last_seq = 0
         ver = None
     if max_seq == last_seq and ver == USAGE_INDEX_VERSION:
+        _usage_synced_seq = max_seq
         return max_seq
 
     open_prompts = {}
@@ -861,6 +1102,7 @@ def sync_usage_index():
             "INSERT OR REPLACE INTO usage_meta(key, value) VALUES('last_seq', ?)",
             (str(max_seq),),
         )
+    _usage_synced_seq = max_seq
     return max_seq
 
 
@@ -1069,7 +1311,7 @@ def project_prompt_detail(p, seq, chat_id=None):
 
         next_row = db.execute(
             "SELECT MIN(seq) FROM events "
-            "WHERE project=? AND COALESCE(chat, 'main')=? AND seq > ? "
+            "WHERE project=? AND chat=? AND seq > ? "
             "AND (json_extract(body, '$.role') = 'user' "
             "OR (json_extract(body, '$.usageCall') IS NOT NULL AND json_extract(body, '$.stopReason') IS NULL)) "
             "AND COALESCE(json_extract(body, '$.forked'), 0) = 0",
@@ -1095,7 +1337,7 @@ def project_prompt_detail(p, seq, chat_id=None):
             "THEN NULL "
             "ELSE body END "
             "FROM events "
-            f"WHERE project=? AND COALESCE(chat, 'main')=? AND seq >= ? "
+            f"WHERE project=? AND chat=? AND seq >= ? "
             + ("AND seq < ? " if next_seq is not None else "")
             + f"AND COALESCE(json_extract(body, '$.sessionUpdate'), '') NOT IN ({placeholders}) "
             "ORDER BY seq"
@@ -1182,7 +1424,7 @@ def _quota_log(event, auth, pid=None, cid=None, *, windows=None, blocked=(), **d
     """One bounded journal entry. Callers pass only local labels and numeric diagnostics."""
     row = dict(event=event, provider=auth if auth in usage.SUBSCRIPTION_PROVIDERS else "unknown", **details)
     if pid is not None:
-        row["chat"] = hashlib.sha256(f"{pid}/{cid}".encode("utf-8", "replace")).hexdigest()[:12]
+        row["chat"] = _quota_chat_tag(pid, cid)
     if windows is not None:
         # Group IDs, model names and labels are provider-controlled.
         row["windows"] = [
@@ -1385,22 +1627,35 @@ def check_quota_resumes(payload):
                 threading.Thread(target=resume_after_reset, args=(pid, cid, ticket), daemon=True).start()
 
 
+_limits_fetch_lock = threading.Lock()
+_limits_generation = 0
+
+
 def read_limits(refresh=False):
     global limits_cache
     # Snapshots are replaced atomically. Readers never wait on a warm cache.
     cached = limits_cache
     if not refresh and cached is not None:
         return cached
-    with limits_lock:
+    with _limits_fetch_lock:
         if not refresh and limits_cache is not None:
             return limits_cache
+        with limits_lock:
+            gen = _limits_generation
+        t0 = time.monotonic()
+
+        def _timed_provider(fn):
+            pt0 = time.monotonic()
+            res = fn()
+            return res, (time.monotonic() - pt0) * 1000.0
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            chatgpt = pool.submit(account.limits)
-            antigravity = pool.submit(agy_login.limits)
-            vibe = pool.submit(vibe_login.limits)
-            cg_res = chatgpt.result()
-            ag_res = antigravity.result()
-            vb_res = vibe.result()
+            chatgpt = pool.submit(_timed_provider, account.limits)
+            antigravity = pool.submit(_timed_provider, agy_login.limits)
+            vibe = pool.submit(_timed_provider, vibe_login.limits)
+            cg_res, cg_ms = chatgpt.result()
+            ag_res, ag_ms = antigravity.result()
+            vb_res, vb_ms = vibe.result()
             sampled_at = time.time()
             payload = dict(
                 fetchedAt=int(sampled_at),
@@ -1408,21 +1663,33 @@ def read_limits(refresh=False):
                 antigravity=ag_res,
                 vibe=vb_res,
             )
-        _log_exhausted_windows(payload, last_known_limits)
-        _persist_limits(payload, sampled_at=sampled_at)
-        check_quota_resumes(payload)
-        snapshot = dict(payload)
-        for key in LIMIT_PROVIDERS:
-            previous = last_known_limits.get(key, {})
-            if payload[key].get("state") == "error" and previous.get("state") == "connected":
-                snapshot[key] = previous
-        snapshot["fetchedAt"] = last_known_limits["fetchedAt"]
-        # Pending logins must be checked again on the next visit.
-        if any(snapshot[k].get("state") == "pending" for k in LIMIT_PROVIDERS):
-            limits_cache = None
-        else:
-            limits_cache = snapshot
-        return snapshot
+        total_ms = (time.monotonic() - t0) * 1000.0
+        if total_ms >= 500:
+            _perf_log(
+                "limits_refresh",
+                total_ms=total_ms,
+                chatgpt_ms=cg_ms,
+                antigravity_ms=ag_ms,
+                vibe_ms=vb_ms,
+            )
+        with limits_lock:
+            if _limits_generation != gen:
+                return dict(payload)
+            _log_exhausted_windows(payload, last_known_limits)
+            _persist_limits(payload, sampled_at=sampled_at)
+            check_quota_resumes(payload)
+            snapshot = dict(payload)
+            for key in LIMIT_PROVIDERS:
+                previous = last_known_limits.get(key, {})
+                if payload[key].get("state") == "error" and previous.get("state") == "connected":
+                    snapshot[key] = previous
+            snapshot["fetchedAt"] = last_known_limits["fetchedAt"]
+            # Pending logins must be checked again on the next visit.
+            if any(snapshot[k].get("state") == "pending" for k in LIMIT_PROVIDERS):
+                limits_cache = None
+            else:
+                limits_cache = snapshot
+            return snapshot
 
 
 secret_sync_locks = {}
@@ -1771,7 +2038,7 @@ def phase(p, step, detail=None):
                 proj_state.pop("detail", None)
 
 
-db_lock = threading.Lock()
+db_lock = _TimedLock("db")
 
 
 REPLY_FILTER = """
@@ -1817,8 +2084,35 @@ def _migrate_mcp_server_grants():
                 db.execute("UPDATE projects SET body=? WHERE id=?", (json.dumps(p), pid))
 
 
+def _migrate_snapshot_files():
+    """Move inline snapshot.files dicts out of projects.body into project_snapshot_files."""
+    with db_lock, db:
+        rows = db.execute("SELECT id, body FROM projects").fetchall()
+        for pid, body in rows:
+            try:
+                p = json.loads(body)
+            except ValueError:
+                continue
+            if not isinstance(p, dict):
+                continue
+            snap = p.get("snapshot")
+            if isinstance(snap, dict) and "files" in snap:
+                files = snap.get("files") if isinstance(snap.get("files"), dict) else {}
+                slim_snap = {k: v for k, v in snap.items() if k != "files"}
+                slim_snap["fileCount"] = len(files)
+                p["snapshot"] = slim_snap
+                db.execute(
+                    "INSERT OR REPLACE INTO project_snapshot_files(project, files) VALUES(?, ?)",
+                    (pid, json.dumps(files)),
+                )
+                db.execute("UPDATE projects SET body=? WHERE id=?", (json.dumps(p), pid))
+
+
 def init():
-    global db, token, lock_file
+    global db, token, lock_file, _usage_synced_seq, _new_chat_settings_cache
+    _usage_synced_seq = 0
+    _new_chat_settings_cache = None
+    _secret_expiry_wake.clear()
     with active_chat_secret_lock:
         active_chat_secret_dirs.clear()
     invalidate_limits(clear_persisted=False)
@@ -1839,9 +2133,15 @@ def init():
     if not token:
         raise ValueError("Empty API token")
     db = sqlite3.connect(worker.STATE / "projects.sqlite", check_same_thread=False)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.execute("PRAGMA cache_size=-32000")
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.execute("PRAGMA busy_timeout=10000")
     db.executescript(
         """
         CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, body TEXT);
+        CREATE TABLE IF NOT EXISTS project_snapshot_files(project TEXT PRIMARY KEY, files TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, project TEXT, ts REAL, body TEXT);
         CREATE INDEX IF NOT EXISTS by_project ON events(project,seq);
         CREATE TABLE IF NOT EXISTS images(
@@ -1975,10 +2275,16 @@ def init():
         db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
     if "auth" not in {row[1] for row in db.execute("PRAGMA table_info(usage_prompts)")}:
         db.execute("ALTER TABLE usage_prompts ADD COLUMN auth TEXT")
+    with db:
+        if db.execute("SELECT 1 FROM events WHERE chat IS NULL LIMIT 1").fetchone():
+            db.execute("UPDATE events SET chat='main' WHERE chat IS NULL")
     db.execute("CREATE INDEX IF NOT EXISTS by_project_chat_seq ON events(project, chat, seq)")
-    db.execute("CREATE INDEX IF NOT EXISTS events_by_ts ON events(ts)")
+    db.execute("DROP INDEX IF EXISTS events_by_ts")
+    db.execute("CREATE INDEX IF NOT EXISTS usage_limit_samples_sampled_at ON usage_limit_samples(sampled_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS search_messages_open ON search_messages(id) WHERE open = 1")
     db.execute(f"CREATE INDEX IF NOT EXISTS replies ON events(project, chat, ts) WHERE {REPLY_FILTER}")
     _migrate_mcp_server_grants()
+    _migrate_snapshot_files()
     with db_lock:
         sync_usage_index()
     restore_limits_cache()
@@ -2038,15 +2344,62 @@ def configure_projects(specs):
 
 def save(p, status):
     p["status"] = status
+    pid = p["id"]
+    snap = p.get("snapshot")
+    snap_files_json = None
+    delete_snap_files = False
+    if isinstance(snap, dict) and "files" in snap:
+        files = snap.get("files") if isinstance(snap.get("files"), dict) else {}
+        snap_files_json = json.dumps(files)
+        slim_snap = {k: v for k, v in snap.items() if k != "files"}
+        slim_snap["fileCount"] = len(files)
+        to_store = dict(p)
+        to_store["snapshot"] = slim_snap
+    else:
+        to_store = p
+        if not snap:
+            delete_snap_files = True
+    body_json = json.dumps(to_store)
     with db_lock, db:
-        db.execute(
-            "INSERT OR REPLACE INTO projects VALUES (?,?)", (p["id"], json.dumps(p))
-        )
+        db.execute("INSERT OR REPLACE INTO projects VALUES (?,?)", (pid, body_json))
+        if snap_files_json is not None:
+            db.execute(
+                "INSERT OR REPLACE INTO project_snapshot_files(project, files) VALUES(?, ?)",
+                (pid, snap_files_json),
+            )
+        elif delete_snap_files:
+            db.execute("DELETE FROM project_snapshot_files WHERE project=?", (pid,))
 
 
 def projects():
     with db_lock:
-        return {k: json.loads(v) for k, v in db.execute("SELECT id,body FROM projects")}
+        rows = db.execute("SELECT id, body FROM projects").fetchall()
+    return {k: json.loads(v) for k, v in rows}
+
+
+def snapshot_files(pid, snap=None):
+    if isinstance(snap, dict) and isinstance(snap.get("files"), dict):
+        return snap["files"]
+    with db_lock:
+        row = db.execute(
+            "SELECT files FROM project_snapshot_files WHERE project=?", (pid,)
+        ).fetchone()
+    if not row or not row[0]:
+        return {}
+    try:
+        data = json.loads(row[0])
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def snapshot_with_files(p):
+    snap = p.get("snapshot")
+    if not isinstance(snap, dict):
+        return snap
+    if "files" in snap:
+        return snap
+    return {**snap, "files": snapshot_files(p["id"], snap)}
 
 
 def visible(p):
@@ -2055,10 +2408,24 @@ def visible(p):
 
 
 def event(p, body, chat_id="main"):
+    payload = json.dumps(body)
+    now = time.time()
     with db_lock, db:
         db.execute(
             "INSERT INTO events(project,ts,body,chat) VALUES(?,?,?,?)",
-            (p["id"], time.time(), json.dumps(body), chat_id),
+            (p["id"], now, payload, chat_id),
+        )
+
+
+def events_batch(p, items, chat_id="main"):
+    if not items:
+        return
+    pid = p["id"]
+    rows = [(pid, ts, json.dumps(body), chat_id) for ts, body in items]
+    with db_lock, db:
+        db.executemany(
+            "INSERT INTO events(project,ts,body,chat) VALUES(?,?,?,?)",
+            rows,
         )
 
 
@@ -2114,20 +2481,32 @@ def _enrich_legacy_script_runs(pid, events):
 
 def history(p, chat_id=None, after=None):
     with db_lock:
-        if after is None:
-            rows = db.execute(
-                "SELECT seq,ts,body,chat FROM events WHERE project=? AND (? IS NULL OR chat=?) ORDER BY seq",
-                (p["id"], chat_id, chat_id),
-            )
+        if chat_id is None:
+            if after is None:
+                rows = db.execute(
+                    "SELECT seq,ts,body,chat FROM events WHERE project=? ORDER BY seq",
+                    (p["id"],),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT seq,ts,body,chat FROM events WHERE project=? AND seq>? ORDER BY seq",
+                    (p["id"], after),
+                ).fetchall()
         else:
-            rows = db.execute(
-                "SELECT seq,ts,body,chat FROM events WHERE project=? AND (? IS NULL OR chat=?) AND seq>? ORDER BY seq",
-                (p["id"], chat_id, chat_id, after),
-            )
-        events = [
-            dict(seq=i, time=t, event=json.loads(b), chatId=cid)
-            for i, t, b, cid in rows
-        ]
+            if after is None:
+                rows = db.execute(
+                    "SELECT seq,ts,body,chat FROM events WHERE project=? AND chat=? ORDER BY seq",
+                    (p["id"], chat_id),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT seq,ts,body,chat FROM events WHERE project=? AND chat=? AND seq>? ORDER BY seq",
+                    (p["id"], chat_id, after),
+                ).fetchall()
+    events = [
+        dict(seq=i, time=t, event=json.loads(b), chatId=cid)
+        for i, t, b, cid in rows
+    ]
     _enrich_legacy_script_runs(p["id"], events)
     return events
 
@@ -2851,6 +3230,8 @@ def start(p):
     def checkpoint(status):
         save_vm(p, status)
 
+    t_start = time.monotonic()
+    t_create = t_address = t_install = t_ready = t_secrets = None
     storage.check_config()
     worker.secret("hcloud")
     phase(p, "start")
@@ -2859,7 +3240,9 @@ def start(p):
         p.update(instance=uuid.uuid4().hex, vm=None)
         checkpoint("starting")
         try:
+            tc0 = time.monotonic()
             server = worker.create(p)
+            t_create = (time.monotonic() - tc0) * 1000.0
         except Exception as exc:
             if (
                 isinstance(exc, ValueError)
@@ -2885,16 +3268,22 @@ def start(p):
     nixos = worker.is_nixos(worker.specs.get(p["id"]))
     from_snapshot = bool(p.get("from_snapshot"))
     try:
+        ta0 = time.monotonic()
         p["ip"] = worker.address(p, server)
+        t_address = (time.monotonic() - ta0) * 1000.0
         checkpoint("starting")
         _log_vm_start(p, server, fresh=fresh, from_snapshot=from_snapshot)
         need_install = nixos and fresh and not from_snapshot
         phase(p, "bootstrap" if need_install else ("boot" if nixos else "setup"))
         with worker.track_progress(lambda step: phase(p, step)):
             if need_install:
+                ti0 = time.monotonic()
                 worker.install(p)
+                t_install = (time.monotonic() - ti0) * 1000.0
             archive = storage.restore(p["snapshot"]) if p.get("snapshot") else None
+            tr0 = time.monotonic()
             worker.ready(p, archive)
+            t_ready = (time.monotonic() - tr0) * 1000.0
     except Exception:
         # Never repeat a disk write on a recovered or existing server.
         if nixos and fresh:
@@ -2904,7 +3293,23 @@ def start(p):
     checkpoint("running")
     if p.get("secrets"):
         phase(p, "secrets")
+        ts0 = time.monotonic()
         sync_project_secrets(p)
+        t_secrets = (time.monotonic() - ts0) * 1000.0
+    total_ms = (time.monotonic() - t_start) * 1000.0
+    if total_ms >= 200:
+        _perf_log(
+            "vm_start",
+            mode="snapshot" if from_snapshot else ("fresh" if fresh else "recovered"),
+            nixos=nixos,
+            has_snapshot=bool(p.get("snapshot")),
+            create_ms=t_create,
+            address_ms=t_address,
+            install_ms=t_install,
+            ready_ms=t_ready,
+            secrets_ms=t_secrets,
+            total_ms=total_ms,
+        )
 
 
 def reconcile_missing_vm(p):
@@ -2942,6 +3347,9 @@ def stop(p):
 def _stop(p, report):
     if p["status"] == "off" or reconcile_missing_vm(p):
         return
+    t_stop = time.monotonic()
+    t_backup = t_remove = None
+    file_count = None
     if p["status"] == "starting":
         # No prompt can run before restore completes. Keep the previous snapshot.
         server = worker.find(p)
@@ -2957,8 +3365,12 @@ def _stop(p, report):
         snapshot = None
         try:
             report("prepare")
+            tb0 = time.monotonic()
             with worker.backup(p) as source:
                 snapshot = storage.publish(source, p, history(p), report=report)
+            t_backup = (time.monotonic() - tb0) * 1000.0
+            if isinstance(snapshot, dict) and isinstance(snapshot.get("files"), dict):
+                file_count = len(snapshot["files"])
         except Exception:
             # SSH can fail on exit even after the uploaded bytes verified.
             if snapshot and snapshot.get("path"):
@@ -2968,8 +3380,19 @@ def _stop(p, report):
         p["snapshot"] = snapshot
         save_vm(p, "deleting")
     report("remove")
+    tr0 = time.monotonic()
     worker.remove(p)
+    t_remove = (time.monotonic() - tr0) * 1000.0
     finish_stop(p)
+    total_ms = (time.monotonic() - t_stop) * 1000.0
+    if total_ms >= 200:
+        _perf_log(
+            "vm_stop",
+            backup_ms=t_backup,
+            remove_ms=t_remove,
+            file_count=file_count,
+            total_ms=total_ms,
+        )
 
 
 def finish_stop(p):
@@ -3146,6 +3569,7 @@ def _set_expiry(p, scope, name, minutes=0):
     entries = deadlines.setdefault(scope, {})
     if minutes:
         entries[name] = time.time() + minutes * 60
+        _secret_expiry_wake.set()
     else:
         entries.pop(name, None)
     if not entries:
@@ -3221,10 +3645,18 @@ def project_secret_names(p):
 
 
 def expire_secrets():
+    next_deadline = None
+
+    def _note(ts):
+        nonlocal next_deadline
+        if next_deadline is None or ts < next_deadline:
+            next_deadline = ts
+
     for pid, p in projects().items():
         # Script checks enforce the deadline independently. Discard old arguments on disk too.
         now = time.time()
-        if any(g["expiresAt"] <= now for cfg in p.get("scripts", {}).values() for g in cfg.get("timedGrants", [])):
+        timed_grants = [g["expiresAt"] for cfg in p.get("scripts", {}).values() for g in cfg.get("timedGrants", [])]
+        if any(ts <= now for ts in timed_grants):
             with writer(pid):
                 latest = projects().get(pid)
                 if latest:
@@ -3232,8 +3664,18 @@ def expire_secrets():
                         if "timedGrants" in cfg:
                             _prune_script_grants(cfg, now)
                     save(latest, latest["status"])
+                    for cfg in latest.get("scripts", {}).values():
+                        for g in cfg.get("timedGrants", []):
+                            _note(g["expiresAt"])
+        else:
+            for ts in timed_grants:
+                _note(ts)
         for scope, entries in p.get("secretExpiries", {}).items():
-            due = {n: t for n, t in entries.items() if t <= time.time()}
+            now = time.time()
+            due = {n: t for n, t in entries.items() if t <= now}
+            for t in entries.values():
+                if t > now:
+                    _note(t)
             if not due:
                 continue
             # Keep deadlines until VM cleanup succeeds so failed syncs retry.
@@ -3246,6 +3688,7 @@ def expire_secrets():
                         sync_chat_secrets(p, cid, clear=not _is_chat_active(pid, cid))
             except Exception:
                 print("Secret cleanup failed", pid, scope, flush=True)
+                _note(time.time() + 2.0)
                 continue
             with writer(pid):
                 latest = projects().get(pid)
@@ -3260,15 +3703,21 @@ def expire_secrets():
                     if name in grants.get(key, []):
                         grants[key].remove(name)
                 save(latest, latest["status"])
+    return next_deadline
 
 
 def secret_expiry_monitor():
     while True:
+        _secret_expiry_wake.clear()
+        wait_seconds = 60.0
         try:
-            expire_secrets()
+            next_deadline = expire_secrets()
+            if next_deadline is not None:
+                wait_seconds = min(60.0, max(0.5, next_deadline - time.time()))
         except Exception as exc:
             print("Secret expiry check failed", type(exc).__name__, flush=True)
-        time.sleep(2)
+            wait_seconds = 5.0
+        _secret_expiry_wake.wait(wait_seconds)
 
 
 def _chat_secrets_map(p):
@@ -3762,6 +4211,7 @@ def _change_script_grant(p, cid, name, kind, args, minutes, *, remove=False, edi
         raise ValueError("Freigabe ist bereits abgelaufen oder entzogen.")
     if minutes and not remove:
         remaining.append(dict(chatId=cid, kind=kind, args=args, expiresAt=now + minutes * 60))
+        _secret_expiry_wake.set()
     if remaining:
         cfg["timedGrants"] = remaining
     else:
@@ -4289,7 +4739,7 @@ def _trigger_chat_from_script(
         chosen_model
         and AGENTS[chat_auth(p, cid)] == "codex"
         and chosen_model not in settings.get("models", [])
-        and chosen_model not in account.models()
+        and chosen_model not in read_codex_models(details=False)
     ):
         raise RuntimeError("Modell nicht verfügbar")
 
@@ -4785,11 +5235,6 @@ def cron_tick(now=None, *, wait=False):
                 )
             continue
         if not enabled:
-            with db_lock, db:
-                db.execute(
-                    "UPDATE cron_state SET last_scheduled_for=? WHERE job=?",
-                    (now, name),
-                )
             continue
         due = job["_schedule"].next_after(last_sched, tz_name=job["timezone"])
         if due is not None and due <= now:
@@ -4985,7 +5430,7 @@ def preview_file(p, rel_path, source):
     else:
         if not p.get("snapshot"):
             raise KeyError(rel_path)
-        data, size = storage.read_file(p["snapshot"], rel_path, max_bytes=PREVIEW_IMAGE_MAX + 1)
+        data, size = storage.read_file(snapshot_with_files(p), rel_path, max_bytes=PREVIEW_IMAGE_MAX + 1)
     mime = mimetypes.guess_type(rel_path)[0] or "application/octet-stream"
     if mime in IMAGE_MIMES:
         if size > PREVIEW_IMAGE_MAX:
@@ -6570,16 +7015,23 @@ def _normalize_new_chat_settings(raw):
 
 
 def get_new_chat_settings():
+    global _new_chat_settings_cache
+    cached = _new_chat_settings_cache
+    if cached is not None:
+        return dict(cached)
     with db_lock:
         row = db.execute(
             "SELECT value FROM controller_meta WHERE key='new_chat_settings'"
         ).fetchone()
     if not row:
-        return dict(DEFAULT_NEW_CHAT_SETTINGS)
-    try:
-        return _normalize_new_chat_settings(json.loads(row[0]))
-    except (ValueError, TypeError):
-        return dict(DEFAULT_NEW_CHAT_SETTINGS)
+        res = dict(DEFAULT_NEW_CHAT_SETTINGS)
+    else:
+        try:
+            res = _normalize_new_chat_settings(json.loads(row[0]))
+        except (ValueError, TypeError):
+            res = dict(DEFAULT_NEW_CHAT_SETTINGS)
+    _new_chat_settings_cache = dict(res)
+    return res
 
 
 def save_new_chat_settings(payload):
@@ -6632,6 +7084,8 @@ def save_new_chat_settings(payload):
             "INSERT OR REPLACE INTO controller_meta(key, value) VALUES('new_chat_settings', ?)",
             (json.dumps(normalized, ensure_ascii=False),),
         )
+    global _new_chat_settings_cache
+    _new_chat_settings_cache = dict(normalized)
     return normalized
 
 
@@ -6803,7 +7257,7 @@ def _available_models_for_routing(all_projects, ready_auths):
             out[auth] = list(choices)[:12]
         else:
             try:
-                out[auth] = list(account.models())[:12]
+                out[auth] = list(read_codex_models(details=False))[:12]
             except Exception:
                 out[auth] = []
     return out
@@ -7207,10 +7661,113 @@ def configure_mode(session, session_id, preference, rpc, *, agent="antigravity")
     return target
 
 
-def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None, mode="auto", images=None, recover_session=None):
+def _schedule_turn_meta(p, pid, chat_id, last_prompt, answer_text, want_name):
+    instruction = turn_meta_instruction(last_prompt, answer_text, want_name=want_name)
+    purpose = "title_and_suggestion" if want_name else "suggestion"
+    proj_snap = copy.deepcopy(p)
 
-    def record(body):
+    def _run():
+        t0 = time.monotonic()
+        ok = False
+        try:
+            try:
+                raw = chat_convenience_prompt(proj_snap, chat_id, instruction, purpose)
+                name, suggestion = parse_turn_meta(raw, want_name=want_name)
+                ok = True
+            except Exception:
+                name, suggestion = None, None  # Keep the completed turn even if metadata generation fails.
+            ms = (time.monotonic() - t0) * 1000.0
+            if ms >= 200 or not ok:
+                _perf_log(
+                    "turn_meta",
+                    chat=_quota_chat_tag(pid, chat_id),
+                    purpose=purpose,
+                    ms=ms,
+                    ok=ok,
+                )
+            with writer(pid):
+                latest = projects().get(pid)
+                if not latest:
+                    return
+                if chat_id != "main" and chat_id not in (latest.get("chats") or {}):
+                    return
+                target = latest if chat_id == "main" else latest["chats"][chat_id]
+                changed = False
+                if chat_id != "main" and target.pop("auto_name", False):
+                    if name:
+                        target["name"] = name
+                    changed = True
+                if suggestion:
+                    target["suggestion"] = suggestion
+                    changed = True
+                elif "suggestion" in target:
+                    target.pop("suggestion", None)
+                    changed = True
+                if changed:
+                    save(latest, latest["status"])
+        except Exception:
+            pass
+
+    if not ASYNC_TURN_META:
+        _run()
+        return
+
+    def _runner():
+        cur = threading.current_thread()
+        try:
+            _run()
+        finally:
+            with _turn_meta_lock:
+                _turn_meta_threads.discard(cur)
+
+    t = threading.Thread(target=_runner, daemon=True)
+    with _turn_meta_lock:
+        _turn_meta_threads.add(t)
+    t.start()
+
+
+def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, effort=None, mode="auto", images=None, recover_session=None):
+    turn_started = time.monotonic()
+    timing = {
+        "auth_refresh_ms": None,
+        "vm_boot_ms": None,
+        "chat_secrets_ms": None,
+        "connect_ms": None,
+        "acp_init_ms": None,
+        "acp_session_ms": None,
+        "acp_config_ms": None,
+        "ttft_ms": None,
+        "prompt_ms": 0.0,
+        "chunks": 0,
+        "db_write_ms": 0.0,
+        "guardian_count": 0,
+        "guardian_ms": 0.0,
+    }
+    chunk_buf = []
+    last_flush = time.monotonic()
+
+    def flush_chunks():
+        nonlocal last_flush
+        if not chunk_buf:
+            return
+        batch = list(chunk_buf)
+        chunk_buf.clear()
+        last_flush = time.monotonic()
+        tw0 = time.monotonic()
+        events_batch(p, batch, chat_id)
+        timing["db_write_ms"] += (time.monotonic() - tw0) * 1000.0
+
+    def record(body, *, buffered=False):
+        if buffered:
+            chunk_buf.append((time.time(), body))
+            timing["chunks"] += 1
+            if len(chunk_buf) >= 16 or (time.monotonic() - last_flush) >= 0.10:
+                flush_chunks()
+            return
+        flush_chunks()
+        tw0 = time.monotonic()
         event(p, body, chat_id)
+        timing["db_write_ms"] += (time.monotonic() - tw0) * 1000.0
 
     pid = p["id"]
     thread = p if chat_id == "main" else p["chats"][chat_id]
@@ -7245,6 +7802,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
 
     auth = chat_auth(p, chat_id)
     subscription = auth in ("chatgpt", "google", "mistral")
+    ta0 = time.monotonic()
     if auth == "google":
         access = agy_login.access()
     elif auth == "chatgpt":
@@ -7258,12 +7816,15 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             else "mistral" if auth == "mistral-api-key"
             else "openai"
         )
+    timing["auth_refresh_ms"] = (time.monotonic() - ta0) * 1000.0
     pid = p["id"]
     with boot_locks.setdefault(pid, threading.Lock()):
         if state and state.get("interrupt") == "stop":
             return {"stopped": True}
         p = projects()[pid]
+        tb0 = time.monotonic()
         start(p)
+        timing["vm_boot_ms"] = (time.monotonic() - tb0) * 1000.0
     with admission:
         if state is not None:
             state.pop("_booting", None)
@@ -7394,7 +7955,10 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         latest_for_secrets = projects().get(pid) or p
         if chat_secret_names(latest_for_secrets, chat_id):
             phase(p, "secrets")
+            tcs0 = time.monotonic()
             sync_chat_secrets(latest_for_secrets, chat_id)
+            timing["chat_secrets_ms"] = (time.monotonic() - tcs0) * 1000.0
+        tconn0 = time.monotonic()
         proc = worker.connect(
             dict(
                 p,
@@ -7407,6 +7971,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             access,
             chat_id,
         )
+        timing["connect_ms"] = (time.monotonic() - tconn0) * 1000.0
     except Exception:
         mcp_server.unregister(mcp_token)
         if _chat_has_vm_secrets(pid, chat_id):
@@ -7456,6 +8021,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         "thought_buf": [],
         "thought_len": 0,
         "thought_detail": None,
+        "thought_parsed_at": 0.0,
         "active_tools": {},
         "tool_calls": {},
         "step_tool_ids": set(),
@@ -7468,6 +8034,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         progress_ctx["thought_buf"].clear()
         progress_ctx["thought_len"] = 0
         progress_ctx["thought_detail"] = None
+        progress_ctx["thought_parsed_at"] = 0.0
 
     def reset_prompt_progress():
         reset_thought_progress()
@@ -7698,6 +8265,8 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                         reset_thought_progress()
                         piece = update.get("content", {}).get("text", "")
                         if piece:
+                            if timing["ttft_ms"] is None and prompt_sent_at is not None:
+                                timing["ttft_ms"] = (time.monotonic() - prompt_sent_at) * 1000.0
                             turn_answer.append(piece)
                         phase(p, "answer")
                     elif kind == "agent_thought_chunk":
@@ -7719,9 +8288,16 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                             else:
                                 progress_ctx["thought_buf"].append(piece)
                                 progress_ctx["thought_len"] += len(piece)
-                            extracted = _extract_thought_detail("".join(progress_ctx["thought_buf"]))
-                            if extracted:
-                                progress_ctx["thought_detail"] = extracted
+                            now_t = time.monotonic()
+                            if (
+                                "\n" in piece
+                                or progress_ctx["thought_detail"] is None
+                                or now_t - progress_ctx["thought_parsed_at"] >= 0.15
+                            ):
+                                progress_ctx["thought_parsed_at"] = now_t
+                                extracted = _extract_thought_detail("".join(progress_ctx["thought_buf"]))
+                                if extracted:
+                                    progress_ctx["thought_detail"] = extracted
                         phase(p, "thinking", progress_ctx["thought_detail"] or progress_ctx["plan_detail"])
                     elif kind in ("plan", "plan_update", "plan_removed"):
                         if kind == "plan_removed":
@@ -7730,9 +8306,10 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                             extracted_steps = _extract_plan_steps(update)
                             if extracted_steps is not None:
                                 apply_plan_steps(extracted_steps)
-                    record(update)
+                    record(update, buffered=kind in ("agent_message_chunk", "agent_thought_chunk"))
                 continue
             if msg.get("id") == i:
+                flush_chunks()
                 if "error" in msg:
                     error = msg["error"] if isinstance(msg["error"], dict) else {}
                     code = error.get("code")
@@ -7760,13 +8337,17 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 return msg["result"]
         raise AgentError(f"{AGENTS[auth]} · Verbindung bei {method} unterbrochen")
 
+    prompt_sent_at = None
+    final_stop_reason = None
     try:
         if state.get("interrupt") == "stop":
             return {"stopped": True}
         capabilities = {"elicitation": {"form": {}}} if forms else {}
+        t_init0 = time.monotonic()
         init_result = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
         if auth in ("api-key", "gemini-api-key"):
             rpc(4, "authenticate", {"methodId": auth})
+        timing["acp_init_ms"] = (time.monotonic() - t_init0) * 1000.0
         agent_caps = (init_result or {}).get("agentCapabilities") or {}
         prompt_caps = agent_caps.get("promptCapabilities") or agent_caps.get("prompt_capabilities") or {}
         supports_images = prompt_caps.get("image") is not False
@@ -8011,8 +8592,11 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     "verwende Markdown wie ![Beschreibung](bilder/plot.png) mit dem echten "
                     "Pfad relativ zum Arbeitsverzeichnis des Chats. Kodiere Leerzeichen als %20."
                 )))
+            prompt_sent_at = time.monotonic()
             result = rpc(turn_id, "session/prompt", dict(
                 sessionId=thread["session"], prompt=blocks))
+            timing["prompt_ms"] += (time.monotonic() - prompt_sent_at) * 1000.0
+            final_stop_reason = result.get("stopReason") if isinstance(result, dict) else None
             record(result)
             if subscription:
                 reason = result.get("stopReason")
@@ -8091,45 +8675,67 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 state.pop("_request_id", None)
         if not stopped and turn_answer and result.get("stopReason") == "end_turn":
             want_name = chat_id != "main" and bool(thread.get("auto_name"))
-
-            try:
-                instruction = turn_meta_instruction(last_prompt, "".join(turn_answer), want_name=want_name)
-                purpose = "title_and_suggestion" if want_name else "suggestion"
-                raw = chat_convenience_prompt(p, chat_id, instruction, purpose)
-                name, suggestion = parse_turn_meta(raw, want_name=want_name)
-            except Exception:
-                name, suggestion = None, None  # Keep the completed turn even if metadata generation fails.
-            with writer(pid):
-                latest = projects()[pid]
-                target = latest if chat_id == "main" else latest["chats"][chat_id]
-                changed = False
-                if chat_id != "main" and target.pop("auto_name", False):
-                    if name:
-                        target["name"] = name
-                    changed = True
-                if suggestion:
-                    target["suggestion"] = suggestion
-                    changed = True
-                elif "suggestion" in target:
-                    target.pop("suggestion", None)
-                    changed = True
-                if changed:
-                    save(latest, latest["status"])
+            _schedule_turn_meta(p, pid, chat_id, last_prompt, "".join(turn_answer), want_name)
         return result
     finally:
+        with contextlib.suppress(Exception):
+            flush_chunks()
         finished.set()
         mcp_server.unregister(mcp_token)
         with contextlib.suppress(BrokenPipeError):
             proc.stdin.close()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        proc.stdout.close()
-        if _chat_has_vm_secrets(pid, chat_id):
+        has_chat_secrets = _chat_has_vm_secrets(pid, chat_id)
+        if has_chat_secrets:
+            t_tear0 = time.monotonic()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            teardown_ms = (time.monotonic() - t_tear0) * 1000.0
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
             with contextlib.suppress(Exception):
                 sync_chat_secrets(p, chat_id, clear=True)
+        else:
+            teardown_ms = 0.0
+            def _reap(p_ref, agent_name):
+                t0 = time.monotonic()
+                try:
+                    p_ref.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(Exception):
+                        p_ref.kill()
+                        p_ref.wait()
+                except Exception:
+                    pass
+                finally:
+                    with contextlib.suppress(Exception):
+                        p_ref.stdout.close()
+                ms = (time.monotonic() - t0) * 1000.0
+                if ms >= 500:
+                    _perf_log("acp_teardown", agent=agent_name, ms=ms)
+            threading.Thread(target=_reap, args=(proc, AGENTS[auth]), daemon=True).start()
+        total_ms = (time.monotonic() - turn_started) * 1000.0
+        if total_ms >= 200:
+            _perf_log(
+                "turn_timing",
+                chat=_quota_chat_tag(pid, chat_id),
+                agent=AGENTS[auth],
+                auth=auth,
+                auth_refresh_ms=timing["auth_refresh_ms"],
+                vm_boot_ms=timing["vm_boot_ms"],
+                chat_secrets_ms=timing["chat_secrets_ms"],
+                connect_ms=timing["connect_ms"],
+                acp_init_ms=timing["acp_init_ms"],
+                ttft_ms=timing["ttft_ms"],
+                prompt_ms=timing["prompt_ms"],
+                chunks=timing["chunks"],
+                db_write_ms=timing["db_write_ms"],
+                teardown_ms=teardown_ms,
+                total_ms=total_ms,
+                stop_reason=final_stop_reason,
+            )
 
 
 def touch(pid, completed_chat=None, *, failed=False):
@@ -8270,26 +8876,29 @@ def public(p, catalog_cache=None, all_projects=None):
                           forkedFrom=item.get("forkedFrom"),
                           movedFrom=item.get("movedFrom")))
     with db_lock:
-        last_seqs = dict(
-            db.execute(
-                "SELECT chat, MAX(seq) FROM events WHERE project=? GROUP BY chat",
-                (pid,),
-            ).fetchall()
-        )
-        need_ctx = False
+        need_ctx_rows = False
+        need_usage_sync = False
         for chat_info in chats:
+            cid = chat_info["id"]
+            last_seq_row = db.execute(
+                "SELECT MAX(seq) FROM events WHERE project=? AND chat=?",
+                (pid, cid),
+            ).fetchone()
+            chat_info["lastSeq"] = (last_seq_row[0] if last_seq_row else 0) or 0
             chat_info["lastReplyAt"], = db.execute(
                 f"SELECT MAX(ts) FROM events WHERE project=? AND chat=? AND {REPLY_FILTER}",
-                (pid, chat_info["id"]),
+                (pid, cid),
             ).fetchone()
-            chat_info["lastSeq"] = last_seqs.get(chat_info["id"], 0) or 0
             if chat_info["lastSeq"] > 0:
-                thread = p if chat_info["id"] == "main" else p["chats"][chat_info["id"]]
-                if not ((running.get(chat_info["id"]) or {}).get("contextUsage") or thread.get("contextUsage")):
-                    need_ctx = True
+                thread = p if cid == "main" else p["chats"][cid]
+                if not ((running.get(cid) or {}).get("contextUsage") or thread.get("contextUsage")):
+                    need_ctx_rows = True
+                    if chat_info["lastSeq"] > _usage_synced_seq:
+                        need_usage_sync = True
         ctx_rows = {}
-        if need_ctx:
-            sync_usage_index()
+        if need_ctx_rows:
+            if need_usage_sync:
+                sync_usage_index()
             for row in db.execute(
                 "SELECT chat, last_model, latest_update_used, latest_update_size, latest_update_seq, "
                 "latest_single_turn_tokens, latest_single_turn_seq "
@@ -8373,70 +8982,142 @@ def public(p, catalog_cache=None, all_projects=None):
     }
 
 
+class ControllerServer(ThreadingHTTPServer):
+    request_queue_size = 64
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
         self.response_status = code
 
+    def _endpoint_label(self):
+        parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
+        # Log only known endpoint names, never IDs, query strings or bodies.
+        if parts == ["projects", "limits", "history"]:
+            return "limits-history"
+        action = (
+            parts[2] if len(parts) == 4 and parts[2] == "images"
+            else parts[-1] if len(parts) in (2, 3) else "projects"
+        )
+        if action not in {
+            "projects", "account", "google", "mistral", "limits", "models", "history", "usage", "usage-prompt", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
+            "download", "chat", "start", "stop", "model-options", "chats", "fork", "move", "route", "settings", "answer", "read", "later", "quota-resume", "archive", "push", "search", "title", "transcribe", "permissions",
+        }:
+            return "unknown"
+        return action
+
     def timed_request(self):
         start = time.monotonic()
         self.response_status = "-"
+        action = self._endpoint_label()
+        ctx = {
+            "action": action,
+            "db_wait_ms": 0.0,
+            "db_hold_ms": 0.0,
+            "db_ops": 0,
+            "serialize_ms": 0.0,
+            "gzip_ms": 0.0,
+            "raw_bytes": 0,
+            "wire_bytes": 0,
+        }
+        _req_timing.ctx = ctx
         try:
             self.handle_api()
         finally:
+            _req_timing.ctx = None
             elapsed = time.monotonic() - start
+            elapsed_ms = elapsed * 1000.0
             if elapsed >= 1:
-                parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
-                # Log only known endpoint names, never IDs, query strings or bodies.
-                action = (
-                    parts[2] if len(parts) == 4 and parts[2] == "images"
-                    else parts[-1] if len(parts) in (2, 3) else "projects"
-                )
-                if action not in {
-                    "projects", "account", "google", "mistral", "limits", "models", "history", "usage", "usage-prompt", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
-                    "download", "chat", "start", "stop", "model-options", "chats", "fork", "move", "route", "settings", "answer", "read", "later", "quota-resume", "archive", "push", "search", "title",
-                }:
-                    action = "unknown"
                 print(
                     f"Slow API request: {self.command} {action} "
                     f"{self.response_status} {elapsed:.3f}s",
                     flush=True,
                 )
+            if elapsed_ms >= SLOW_API_MS:
+                _perf_log(
+                    "api_timing",
+                    method=self.command,
+                    action=action,
+                    status=self.response_status,
+                    total_ms=elapsed_ms,
+                    db_wait_ms=ctx["db_wait_ms"],
+                    db_hold_ms=ctx["db_hold_ms"],
+                    db_ops=ctx["db_ops"],
+                    serialize_ms=ctx["serialize_ms"],
+                    gzip_ms=ctx["gzip_ms"],
+                    raw_bytes=ctx["raw_bytes"],
+                    wire_bytes=ctx["wire_bytes"],
+                )
 
-    def reply(self, status, body):
+    def reply(self, status, body, *, etag=False):
+        ctx = getattr(_req_timing, "ctx", None)
+        ts0 = time.monotonic()
         data = json.dumps(body).encode()
+        if ctx is not None:
+            ctx["serialize_ms"] += (time.monotonic() - ts0) * 1000.0
+            ctx["raw_bytes"] = len(data)
+        etag_val = None
+        if etag and status == 200:
+            etag_val = '"' + hashlib.blake2b(data, digest_size=16).hexdigest() + '"'
+            if self.headers.get("If-None-Match", "").strip() == etag_val:
+                try:
+                    self.send_response(304)
+                    self.send_header("ETag", etag_val)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    self.response_status = "closed"
+                return
         use_gzip = (
             len(data) >= 1024
             and "gzip" in self.headers.get("Accept-Encoding", "").lower()
         )
         if use_gzip:
+            tg0 = time.monotonic()
             data = gzip.compress(data, compresslevel=5)
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        if use_gzip:
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+            if ctx is not None:
+                ctx["gzip_ms"] += (time.monotonic() - tg0) * 1000.0
+        if ctx is not None:
+            ctx["wire_bytes"] = len(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            if etag_val:
+                self.send_header("ETag", etag_val)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            self.response_status = "closed"
 
     def file(self, src, size):
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Disposition", "attachment")
-        self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        shutil.copyfileobj(src, self.wfile)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", "attachment")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            shutil.copyfileobj(src, self.wfile)
+        except (BrokenPipeError, ConnectionResetError):
+            self.response_status = "closed"
 
     def image(self, src, mime, size):
-        self.send_response(200)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        shutil.copyfileobj(src, self.wfile)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            shutil.copyfileobj(src, self.wfile)
+        except (BrokenPipeError, ConnectionResetError):
+            self.response_status = "closed"
 
     def handle_api(self):
         if not hmac.compare_digest(
@@ -8519,7 +9200,7 @@ class Handler(BaseHTTPRequestHandler):
                 auth = qs.get("auth", [None])[0]
                 refresh = qs.get("refresh", [""])[0] in ("1", "true")
                 if auth is None or AGENTS.get(auth) == "codex":
-                    return self.reply(200, account.models(details=True))
+                    return self.reply(200, read_codex_models(details=True, refresh=refresh))
                 if AGENTS.get(auth) == "antigravity":
                     return self.reply(200, read_antigravity_models(auth, refresh=refresh))
                 if AGENTS.get(auth) == "vibe":
@@ -8530,7 +9211,7 @@ class Handler(BaseHTTPRequestHandler):
                 auth = qs.get("auth", [None])[0]
                 refresh = qs.get("refresh", [""])[0] in ("1", "true")
                 if auth is None or AGENTS.get(auth) == "codex":
-                    return self.reply(200, account.models())
+                    return self.reply(200, read_codex_models(details=False, refresh=refresh))
                 if AGENTS.get(auth) == "antigravity":
                     return self.reply(200, list(read_antigravity_models(auth, refresh=refresh).keys()))
                 if AGENTS.get(auth) == "vibe":
@@ -8598,7 +9279,7 @@ class Handler(BaseHTTPRequestHandler):
                         name = secrets_store.validate_name(body.get("name"))
                         with secret_policy_lock:
                             secrets_store.delete_secret(name)
-                            sync_running_projects_for_secret(name, deleted=True)
+                        sync_running_projects_for_secret(name, deleted=True)
                         return self.reply(200, {"ok": True})
                     return self.reply(400, {"error": "Unknown action"})
                 except ValueError as exc:
@@ -8721,6 +9402,7 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("action") == "login":
                     with limits_lock:
                         invalidate_limits(provider="chatgpt")
+                        invalidate_models("chatgpt")
                         result = account.login()
                     return self.reply(200, result)
                 if body.get("action") == "logout":
@@ -8728,6 +9410,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise Conflict("Project busy")
                     with limits_lock:
                         invalidate_limits(provider="chatgpt")
+                        invalidate_models("chatgpt")
                         result = account.logout()
                     return self.reply(200, result)
                 return self.reply(400, {"error": "Unknown action"})
@@ -8735,7 +9418,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not post:
                     all_projects = projects()
                     catalog_cache = {}
-                    return self.reply(200, [public(p, catalog_cache, all_projects) for p in all_projects.values() if visible(p)])
+                    return self.reply(200, [public(p, catalog_cache, all_projects) for p in all_projects.values() if visible(p)], etag=True)
                 if managed is not None:
                     return self.reply(403, {"error": "Projects are managed by Nix"})
                 name = body.get("name")
@@ -8823,7 +9506,7 @@ class Handler(BaseHTTPRequestHandler):
                             if scope is not None:
                                 payload["scope"] = scope
                             return self.reply(200, payload)
-                        snap_files = p.get("snapshot", {}).get("files", {})
+                        snap_files = snapshot_files(pid, p.get("snapshot"))
                         payload = {
                             "source": "snapshot",
                             "files": filter_files_for_scope(snap_files, scope),
@@ -8834,7 +9517,7 @@ class Handler(BaseHTTPRequestHandler):
                         if scope is not None:
                             payload["scope"] = scope
                         return self.reply(200, payload)
-                    return self.reply(200, p.get("snapshot", {}).get("files", {}))
+                    return self.reply(200, snapshot_files(pid, p.get("snapshot")))
                 if action == "file":
                     qs = urllib.parse.parse_qs(url.query)
                     name = qs["path"][0]
@@ -8962,7 +9645,7 @@ class Handler(BaseHTTPRequestHandler):
                             return worker.download_workspace_file(p, name, self.file)
                         except ValueError as exc:
                             return self.reply(400, {"error": str(exc)})
-                    return storage.download(p["snapshot"], name, self.file)
+                    return storage.download(snapshot_with_files(p), name, self.file)
                 return self.reply(404, {})
             if action == "permissions":
                 act = body.get("action")
@@ -9061,7 +9744,6 @@ class Handler(BaseHTTPRequestHandler):
                         del data
                         if use_chat:
                             chat_granted = grant_chat_secret(pid, target_cid, name, minutes=minutes)
-                            sync_running_projects_for_secret(name)
                             latest_p = projects()[pid]
                             return self.reply(
                                 201,
@@ -9075,7 +9757,6 @@ class Handler(BaseHTTPRequestHandler):
                                 },
                             )
                         granted = grant_project_secret(pid, name, minutes=minutes)
-                        sync_running_projects_for_secret(name)
                         latest_p = projects()[pid]
                         return self.reply(
                             201,
@@ -9462,7 +10143,7 @@ class Handler(BaseHTTPRequestHandler):
                         model
                         and AGENTS[chat_auth(p, cid)] == "codex"
                         and model not in settings.get("models", [])
-                        and model not in account.models()
+                        and model not in read_codex_models(details=False)
                     ):
                         return self.reply(409, {"error": "Modell nicht verfügbar"})
                     failed = True
@@ -9547,7 +10228,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init()
-    server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+    server = ControllerServer(("127.0.0.1", 8765), Handler)
     threading.Thread(target=monitor, daemon=True).start()
     threading.Thread(target=retention_monitor, daemon=True).start()
     threading.Thread(target=cron_monitor, daemon=True).start()

@@ -26,6 +26,7 @@ const steps={
   review:'Freigabe wird geprüft',tool:'Agent führt ein Werkzeug aus',answer:'Agent antwortet'
 }
 function tick(){
+  if(typeof document!=='undefined'&&document.hidden)return
   for(const node of document.querySelectorAll("time[data-stop-start]"))shutdownClock(node)
   const p=project()
   const start=selectedChat()?.progress?.started||((p?.exclusive||p?.status==='starting'&&!p.chats?.some(c=>c.progress))?p.progress?.started:null)||actions.get(draftKey())?.started
@@ -319,18 +320,18 @@ let composingNewChat=false, quickNewChat={projectId:'auto',auth:null,model:'',ef
 let quickNewChats=[], quickNewChatSeq=0
 const recentRouteNotices=new Map()
 let listRequest, accountRequest, viewRequests=new Map(), loadedView='', viewFailed=false
-const slowLimit=1000, runningRequests=new Set()
+const slowLimit=500, runningRequests=new Set()
 const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
 const routeNames={
-  history:'Chatverlauf',usage:'Verbrauch','usage-prompt':'Anfragedetails',limits:'Kontingente',files:'Dateien',file:'Dateivorschau',
+  history:'Chatverlauf',usage:'Verbrauch','usage-prompt':'Anfragedetails',limits:'Kontingente','limits-history':'Kontingentverlauf',files:'Dateien',file:'Dateivorschau',
   images:'Bilder',secrets:'Secrets',scripts:'Skripte',cron:'Cron-Jobs','script-runs':'Skript-Läufe',account:'Kontostatus',google:'Google-Konto',mistral:'Mistral-Konto',
   models:'Modelle','model-options':'Modelloptionen',chats:'Chats',fork:'Chat forken',move:'Chat verschieben',route:'Projektauswahl',settings:'Einstellungen',answer:'Rückfrage beantworten',
   chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
-  archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken',
+  archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken','quota-resume':'Kontingent-Fortsetzung',permissions:'Freigaben',
   steer:'Steer',queue:'Queue',interrupt:'Auftrag stoppen',transcribe:'Transkribieren',
   title:'Titel generieren',search:'Suche'
 }
-let timings=[], errorLogs=[]
+let timings=[], timingsVersion=0, lastRenderedTimingsVersion=-1, errorLogs=[]
 try{timings=JSON.parse(localStorage.getItem('slowRequests')||'[]').slice(0,100)}catch{}
 try{errorLogs=JSON.parse(localStorage.getItem('errorLog')||'[]').slice(0,errorLimit)}catch{}
 const duration=ms=>ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(1)+' s'
@@ -424,12 +425,15 @@ function recordTiming(entry){
   if(entry.ms<slowLimit)return
   timings.unshift(entry)
   timings=timings.slice(0,100)
+  timingsVersion++
   try{localStorage.setItem('slowRequests',JSON.stringify(timings))}catch{}
   console.info('Langsame Anfrage',entry.operation,duration(entry.ms),entry.result)
-  showDiagnostics()
+  showDiagnostics(true)
 }
-function showDiagnostics(){
+function showDiagnostics(force=false){
   if(!$('connection').open||$('diagnostics').hidden)return
+  if(!force&&!runningRequests.size&&lastRenderedTimingsVersion===timingsVersion)return
+  lastRenderedTimingsVersion=timingsVersion
   const rows=[...Array.from(runningRequests,r=>({...r,ms:performance.now()-r.started,result:'Läuft'})),...timings]
   $('timings').replaceChildren(...rows.map(r=>{
     const row=el('div','','timing')
@@ -438,12 +442,12 @@ function showDiagnostics(){
   }))
   $('noTimings').hidden=rows.length>0
 }
-$('clearTimings').onclick=()=>{timings=[];try{localStorage.removeItem('slowRequests')}catch{};showDiagnostics()}
+$('clearTimings').onclick=()=>{timings=[];timingsVersion++;try{localStorage.removeItem('slowRequests')}catch{};showDiagnostics(true)}
 $('clearErrors').onclick=()=>{errorLogs=[];try{localStorage.removeItem('errorLog')}catch{};updateErrorTab();showErrors()}
 updateErrorTab()
 window.addEventListener?.('error',e=>recordError({operation:'App-Fehler',error:e.error||e.message,detail:e.filename?e.filename+':'+e.lineno+':'+e.colno:''}))
 window.addEventListener?.('unhandledrejection',e=>recordError({operation:'Unbehandelter Fehler',error:e.reason}))
-setInterval(()=>{updateLoading();showDiagnostics()},250)
+setInterval(()=>{if(typeof document!=='undefined'&&document.hidden)return;updateLoading();showDiagnostics()},250)
 window.receive = (id, result, failure) => {
   const callback = pending.get(id)
   pending.delete(id)
@@ -471,12 +475,13 @@ function requestContext(route,queryString,body){
 async function request(path='',body=null,download='',credentials=config,extra=null) {
   const [cleanPath,queryString='']=path.split('?')
   const route=cleanPath.split('/').filter(Boolean)
-  const labelKey=route[1]==='images'?'images':route.at(-1)
+  const labelKey=(route[0]==='limits'&&route[1]==='history')?'limits-history':(route[1]==='images'?'images':route.at(-1))
   const method=(body||extra?.uploadImage)?'POST':'GET'
   const operation=method+' '+(routeNames[labelKey]||(body&&!route.length?'Projekt anlegen':'Projekte'))
   const fullPath='/projects'+path
   const url=(credentials?.url||'')+fullPath
   const entry={operation,time:Date.now(),started:performance.now()}
+  const isTurnRequest=method==='POST'&&labelKey==='chat'
   if(!download&&!extra?.binaryDataUrl)runningRequests.add(entry)
   let result='OK'
   try{return await transport({...credentials,path:fullPath,body,download,...(extra||{})})}
@@ -492,8 +497,8 @@ async function request(path='',body=null,download='',credentials=config,extra=nu
   }
   finally{
     runningRequests.delete(entry)
-    if(!download&&!extra?.binaryDataUrl)recordTiming({operation,time:entry.time,ms:performance.now()-entry.started,result})
-    showDiagnostics()
+    if(!download&&!extra?.binaryDataUrl&&(!isTurnRequest||result!=='OK'))recordTiming({operation,time:entry.time,ms:performance.now()-entry.started,result})
+    showDiagnostics(true)
   }
 }
 if(window.Android){
@@ -1371,8 +1376,8 @@ function renderTree(){
     .map(quickNewChatRow)
   const matchFor=(p,c)=>activeMatches?.get(p.id+'/'+c.id)||null
   const signature=JSON.stringify([projectFilter,groupMore,$('newVoiceChat')?.hidden,query,showArchived,showOlder,searching,current,chatId(),activeQuickId,[...expanded],[...actions.keys()],
-    quickRows.map(({p,c,rank,label,draft,active,draftAt,quickDraft})=>[
-      c.id,p.id,p.name,c.name,quickNewChatMeta(quickDraft,p,!selected),rank,label,draft,active,draftAt,Boolean(quickDraft.routing)
+    quickRows.map(({p,c,rank,label,draft,active,quickDraft})=>[
+      c.id,p.id,p.name,c.name,quickNewChatMeta(quickDraft,p,!selected),rank,label,draft,active,Boolean(quickDraft.routing)
     ]),
     ordered.map((p,i)=>[p.id,p.name,p.status,p.exclusive,p.hiddenOlder||0,p.olderCount||0,groups[i].map(({c,rank,label,draft,attention,active})=>{
       const m=matchFor(p,c)
@@ -1986,21 +1991,32 @@ function messageTime(seconds,now=new Date()){
   if(minutes<60)return minutes===1?'vor 1 Minute':'vor '+minutes+' Minuten'
   const day=d=>Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())
   const days=(day(now)-day(date))/86400000
-  const clock=date.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})
+  if(!messageTime._fmtClock&&typeof Intl!=='undefined'&&Intl.DateTimeFormat){
+    messageTime._fmtClock=new Intl.DateTimeFormat('de-DE',{hour:'2-digit',minute:'2-digit'})
+    messageTime._fmtWeekday=new Intl.DateTimeFormat('de-DE',{weekday:'long'})
+    messageTime._fmtShortDate=new Intl.DateTimeFormat('de-DE',{dateStyle:'short'})
+    messageTime._fmtFull=new Intl.DateTimeFormat('de-DE',{dateStyle:'short',timeStyle:'medium'})
+  }
+  const clock=messageTime._fmtClock?messageTime._fmtClock.format(date):date.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})
   if(!days)return clock
-  return date.toLocaleDateString('de-DE',days<7?{weekday:'long'}:{dateStyle:'short'})+', '+clock
+  const dayStr=days<7
+    ?(messageTime._fmtWeekday?messageTime._fmtWeekday.format(date):date.toLocaleDateString('de-DE',{weekday:'long'}))
+    :(messageTime._fmtShortDate?messageTime._fmtShortDate.format(date):date.toLocaleDateString('de-DE',{dateStyle:'short'}))
+  return dayStr+', '+clock
 }
 
 function stamp(node,time){
   if(!Number.isFinite(time))return null
   const label=el('time',messageTime(time))
   label.dataset.seconds=time
-  label.dateTime=new Date(time*1000).toISOString()
-  label.title=new Date(time*1000).toLocaleString('de-DE')
+  const d=new Date(time*1000)
+  label.dateTime=d.toISOString()
+  label.title=messageTime._fmtFull?messageTime._fmtFull.format(d):d.toLocaleString('de-DE')
   node.append(label)
   return label
 }
 setInterval(()=>{
+  if(typeof document!=='undefined'&&document.hidden)return
   for(const label of document.querySelectorAll('time[data-seconds]')){
     const value=messageTime(Number(label.dataset.seconds))
     if(label.textContent!==value)label.textContent=value
@@ -2082,10 +2098,10 @@ function historyNodes(data,feed,opts=null){
     }
     nodes.splice(from,to-from,...replaced)
   }
-  function message(text,cls,time,images,msgSeq){
+  function message(text,cls,time,images,msgSeq,streaming=false){
     const node=el('article',text||'',cls)
     if(msgSeq!=null&&node.dataset)node.dataset.seq=String(msgSeq)
-    if(text)renderMessage(node)
+    if(text)renderMessage(node,streaming?{cache:false}:undefined)
     if(cls==='agent'&&typeof showChatImages==='function')showChatImages(node,current,chatId())
     if(images?.length){
       const strip=el('div','','message-images')
@@ -2154,9 +2170,9 @@ function historyNodes(data,feed,opts=null){
       .filter(Boolean).join('\n')||terminal||toolText(info.rawOutput)
   }
   let start,first,answer,answerNode,answerStamp,chunk,previousTool,turnAgent=null,turnStartSeq=null
-  function flush(){
+  function flush(streaming=false){
     if(!chunk)return
-    const created=message(chunk.text,'agent',chunk.time,null,chunk.seq)
+    const created=message(chunk.text,'agent',chunk.time,null,chunk.seq,streaming)
     if(turnAgent&&created.node.dataset)created.node.dataset.agent=turnAgent
     if(turnStartSeq!=null&&created.node.dataset)created.node.dataset.turnSeq=String(turnStartSeq)
     answer=nodes.length-1
@@ -2408,7 +2424,7 @@ function historyNodes(data,feed,opts=null){
       answerNode=answerStamp=null
     }
   }
-  flush()
+  flush(true)
   if(start!=null)collapseToolRuns(first,nodes.length)
   for(const call of tools){
     const {info,node,seq,reviews}=call
@@ -2757,13 +2773,20 @@ function schedulePrefetches(list){
   }
   drainPrefetches()
 }
+let skipNextListRefresh=false, pollErrorStreak=0, lastAccountRefreshAt=0
+const ACCOUNT_POLL_INTERVAL_MS=60000
 async function refreshList(){
   if(!config||listRequest)return
+  if(skipNextListRefresh){
+    skipNextListRefresh=false
+    return
+  }
   const origin=config, task={}
   listRequest=task
   try{
     const list=await request()
     if(config===origin&&listRequest===task){
+      pollErrorStreak=0
       for(const [key,pendingAuth] of pendingAuthSwitches){
         const [pid,cid]=key.split('/')
         const proj=list.find(item=>item.id===pid)
@@ -2780,16 +2803,18 @@ async function refreshList(){
       syncAntigravityModels(projects)
       render()
     }
-  }catch{}
+  }catch{if(config===origin&&listRequest===task)pollErrorStreak=Math.min(pollErrorStreak+1,4)}
   finally{if(listRequest===task)listRequest=null}
 }
-async function refreshAccount(){
+async function refreshAccount(force=false){
   if(!config||accountRequest)return
+  if(!force&&account.state==='connected'&&Date.now()-lastAccountRefreshAt<ACCOUNT_POLL_INTERVAL_MS)return
   const origin=config, task={}
   accountRequest=task
   try{
     const info=await request('/account')
     if(config!==origin||accountRequest!==task)return
+    lastAccountRefreshAt=Date.now()
     if(account.state==='checking'||(info.state==='connected'&&account.state!=='connected'))loadModels()
     if(Array.isArray(info.authMethods))setAvailableAuths(info.authMethods)
     if(typeof info.managedProjects==='boolean')managedProjects=info.managedProjects
@@ -2834,7 +2859,8 @@ async function refreshView(){
       if(!forceReset&&cached.lastSeq>0)params.set('after',String(cached.lastSeq))
       const data=await request('/'+pid+'/history?'+params.toString())
       if(config===origin&&viewRequests===requests&&viewKey()===key){
-        const {entry}=historyCache.apply(pid,cid,data,{reset:forceReset})
+        const activeStreaming=Boolean((project()||p)?.chats?.find(c=>c.id===cid)?.progress||actions.has(chatKey))
+        const {entry}=historyCache.apply(pid,cid,data,{reset:forceReset,streaming:activeStreaming})
         show(entry?entry.events:[],project()||p)
         loadedView=key
         viewFailed=false
@@ -5989,6 +6015,7 @@ async function connect(credentials){
     if(typeof draftImages!=='undefined')draftImages.clear()
     if(typeof uploadedImages!=='undefined')uploadedImages.clear()
     if(typeof remoteImageCache!=='undefined')remoteImageCache.clear()
+    if(typeof clearWorktreeImageCache==='function')clearWorktreeImageCache()
     if(typeof historyCache!=='undefined'&&historyCache)historyCache.reset()
     if(typeof resetPrefetch==='function')resetPrefetch()
     expanded.clear()
@@ -6009,7 +6036,11 @@ async function connect(credentials){
     models=[]
     if(typeof resetAntigravityModels==='function')resetAntigravityModels()
     if(typeof resetAvailableAuths==='function')resetAvailableAuths()
+    if(typeof lastAccountRefreshAt!=='undefined')lastAccountRefreshAt=0
+    if(typeof pollErrorStreak!=='undefined')pollErrorStreak=0
+    if(typeof skipNextListRefresh!=='undefined')skipNextListRefresh=true
     select()
+    if(typeof skipNextListRefresh!=='undefined')skipNextListRefresh=false
     if(typeof syncAntigravityModels==='function')syncAntigravityModels(projects)
     if(typeof notifier!=='undefined'&&notifier)notifier.sync(projects,{seed:true,current,chatId:current?chatId():null,viewingChat:false,actions})
     if(typeof schedulePrefetches==='function')schedulePrefetches(projects)
@@ -6342,7 +6373,7 @@ async function submitQuickNewChat(prompt,attached){
     const targetProj=projects.find(pr=>pr.id===targetPid)
     if(!targetProj)throw Error('Zielprojekt wurde nicht gefunden.')
     if(!chosenAuth||chosenAuth==='auto')chosenAuth=defaultAuthFor(targetProj)
-    if(chosenAuth==='google'){
+    if(chosenAuth==='google'&&googleState!=='connected'){
       await googleAccount()
       if(config!==origin)return
       if(googleState!=='connected'){
@@ -6353,7 +6384,7 @@ async function submitQuickNewChat(prompt,attached){
         return
       }
     }
-    if(chosenAuth==='mistral'){
+    if(chosenAuth==='mistral'&&mistralState!=='connected'){
       await mistralAccount()
       if(config!==origin)return
       if(mistralState!=='connected'){
@@ -6807,6 +6838,10 @@ async function action(method,body={},localImages=[],{retry=false,quickStart=fals
   }
   catch(error){
     if(task.moving&&await task.moving)return
+    if(isChat&&/\bHTTP 409\b/.test(error?.message||'')){
+      if(typeof googleState!=='undefined'&&googleState==='connected')googleState='unknown'
+      if(typeof mistralState!=='undefined'&&mistralState==='connected')mistralState='unknown'
+    }
     if(isChat&&!task.accepted){
       const match=/codex · session\/load · ACP-Fehler .+? · Sitzung \(SHA-256\) ([a-f0-9]{12})(?: · ([^\n]+))?/i.exec(error.message)
       if(match&&!draftTextFor(key)&&!hasDraftImagesFor(key)){
@@ -6871,7 +6906,7 @@ $('composer').onsubmit=async e=>{
   if((prompt||attached.length)&&!$('send').disabled){
     if(composingNewChat)return submitQuickNewChat(prompt,attached)
     const chat=selectedChat(), auth=chat?.auth||project().auth
-    if(auth==='google'){
+    if(auth==='google'&&googleState!=='connected'){
       const key=draftKey()
       await googleAccount()
       if(key!==draftKey()||prompt!==$('prompt').value.trim()||$('send').disabled)return
@@ -6881,7 +6916,7 @@ $('composer').onsubmit=async e=>{
       $('accountTab').click()
       return
     }
-    if(auth==='mistral'){
+    if(auth==='mistral'&&mistralState!=='connected'){
       const key=draftKey()
       await mistralAccount()
       if(key!==draftKey()||prompt!==$('prompt').value.trim()||$('send').disabled)return
@@ -6922,11 +6957,32 @@ async function restore(){
   if(!config)$('connection').showModal()
 }
 restore()
-function poll(){
-  refresh()
-  setTimeout(poll,actions.size||projects.some(p=>p.busy)?850:2500)
+let pollTimer=null
+function pollDelay(){
+  if(pollErrorStreak>0)return Math.min(15000,2500*Math.pow(2,pollErrorStreak-1))
+  return actions.size||projects.some(p=>p.busy)?850:2500
 }
-setTimeout(poll,2500)
+function schedulePoll(delay){
+  if(pollTimer){clearTimeout(pollTimer);pollTimer=null}
+  pollTimer=setTimeout(poll,delay??pollDelay())
+}
+function poll(){
+  pollTimer=null
+  if(typeof document!=='undefined'&&document.hidden){
+    schedulePoll(5000)
+    return
+  }
+  refresh()
+  schedulePoll()
+}
+schedulePoll(2500)
+document.addEventListener?.('visibilitychange',()=>{
+  if(!document.hidden&&config){
+    pollErrorStreak=0
+    refresh()
+    schedulePoll()
+  }
+})
 
 historyCache=typeof createHistoryCache==='function'?createHistoryCache({
   transport,
@@ -6953,7 +7009,7 @@ window.openLatestCompletion=()=>{
 window.openChat=(pid,cid)=>{
   if(!notifier?.requestOpenChat(pid,cid,projects)&&config&&pid)refreshList()
 }
-window.refreshNow=()=>{if(config)refresh()}
+window.refreshNow=()=>{if(config){refreshView();refreshList();refreshAccount(true)}}
 window.pushStatusChanged=()=>{
   if($('connection').open&&!$('notificationsSettings').hidden)notifier?.refreshSettings()
 }

@@ -17,7 +17,10 @@ let
       ({ modulesPath, pkgs, ... }: {
         imports = [ (modulesPath + "/profiles/qemu-guest.nix") ];
         boot.loader.grub.device = "/dev/sda";
+        boot.loader.timeout = 0;
         boot.growPartition = true;
+        documentation.enable = false;
+        hardware.enableRedistributableFirmware = false;
         fileSystems."/" = {
           device = "/dev/disk/by-label/nixos";
           fsType = "ext4";

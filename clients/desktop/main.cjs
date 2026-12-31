@@ -144,15 +144,18 @@ function historyCacheFile(url,projectId,chatId){
   const hash=crypto.createHash('sha256').update(String(url||'')+'\0'+String(projectId||'')+'\0'+String(chatId||'main')).digest('hex')
   return path.join(historyCacheDir(),hash+'.json')
 }
-function pruneHistoryCache(dir){
+let lastHistoryPruneAt=0
+const HISTORY_PRUNE_INTERVAL_MS=60000
+async function pruneHistoryCacheAsync(dir){
   try{
+    const names=await fs.promises.readdir(dir)
     const entries=[]
     let total=0
-    for(const name of fs.readdirSync(dir)){
+    for(const name of names){
       if(!name.endsWith('.json'))continue
       const file=path.join(dir,name)
       try{
-        const st=fs.statSync(file)
+        const st=await fs.promises.stat(file)
         entries.push({file,mtime:st.mtimeMs,size:st.size})
         total+=st.size
       }catch{}
@@ -162,7 +165,7 @@ function pruneHistoryCache(dir){
     while(entries.length&&(entries.length>HISTORY_CACHE_MAX_FILES||total>HISTORY_CACHE_MAX_BYTES)){
       const oldest=entries.shift()
       total-=oldest.size
-      fs.rmSync(oldest.file,{force:true})
+      await fs.promises.rm(oldest.file,{force:true})
     }
   }catch{}
 }
@@ -175,31 +178,36 @@ function clearHistoryCache(){
     }
   }catch{}
 }
-function manageHistoryCache(input){
+async function manageHistoryCache(input){
   const action=input.historyCache
   if(action==='clear'){clearHistoryCache();return {ok:true}}
   if(!input.url||!input.projectId)return null
   const file=historyCacheFile(input.url,input.projectId,input.chatId||'main')
   if(action==='get'){
-    if(!fs.existsSync(file))return null
     try{
+      const raw=await fs.promises.readFile(file,'utf8')
       const now=new Date()
-      try{fs.utimesSync(file,now,now)}catch{}
-      return JSON.parse(fs.readFileSync(file,'utf8'))
+      fs.promises.utimes(file,now,now).catch(()=>{})
+      return JSON.parse(raw)
     }catch{return null}
   }
   if(action==='put'){
     const dir=historyCacheDir()
     const payload=JSON.stringify(input.data||{})
     if(Buffer.byteLength(payload,'utf8')>15*1024*1024)return {ok:false}
+    const existed=fs.existsSync(file)
     const tmp=file+'.'+process.pid+'.'+crypto.randomBytes(4).toString('hex')
-    fs.writeFileSync(tmp,payload,{mode:0o600})
-    fs.renameSync(tmp,file)
-    pruneHistoryCache(dir)
+    await fs.promises.writeFile(tmp,payload,{mode:0o600})
+    await fs.promises.rename(tmp,file)
+    const now=Date.now()
+    if(!existed||now-lastHistoryPruneAt>=HISTORY_PRUNE_INTERVAL_MS){
+      lastHistoryPruneAt=now
+      pruneHistoryCacheAsync(dir).catch(()=>{})
+    }
     return {ok:true}
   }
   if(action==='delete'){
-    fs.rmSync(file,{force:true})
+    await fs.promises.rm(file,{force:true})
     return {ok:true}
   }
   return null

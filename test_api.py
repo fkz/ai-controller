@@ -240,6 +240,7 @@ class Lifecycle(unittest.TestCase):
         proc.stdout = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
         with patch.object(api, "start"), patch.object(account, "access", return_value="token"), patch.object(worker, "connect", return_value=proc):
             self.call(path + "/chat", dict(chatId=cid, prompt="Hauptstadt?"))
+            self.assertTrue(api.wait_turn_meta())
         project = api.projects()[pid]
         self.assertEqual(project["chats"][cid]["name"], "Frankreichs Hauptstadt")
         self.assertNotIn("Frankreichs Hauptstadt", str(api.history(project, cid)))
@@ -2626,7 +2627,7 @@ class Lifecycle(unittest.TestCase):
             remove.assert_called_once()
             backup.assert_not_called()
             publish.assert_not_called()
-        self.assertEqual(api.projects()[pid]["snapshot"], p["snapshot"])
+        self.assertEqual(api.snapshot_with_files(api.projects()[pid])["files"], p["snapshot"]["files"])
 
     def test_missing_vm(self):
         pid = self.call("", {"name": "missing"}, 201)["id"]
@@ -2647,7 +2648,7 @@ class Lifecycle(unittest.TestCase):
             backup.assert_not_called()
         current = api.projects()[pid]
         self.assertEqual(current["status"], "off")
-        self.assertEqual(current["snapshot"], p["snapshot"])
+        self.assertEqual(api.snapshot_with_files(current)["files"], p["snapshot"]["files"])
         for key in ("vm", "instance", "ip", "idle_error"):
             self.assertNotIn(key, current)
 
@@ -4120,6 +4121,7 @@ class SuggestionTests(unittest.TestCase):
             with patch.object(api, "start"), patch.object(account, "access", return_value="token"), \
                     patch.object(worker, "connect", return_value=proc):
                 self.call(path + "/chat", dict(chatId=sid, prompt=question))
+                self.assertTrue(api.wait_turn_meta())
             methods = [json.loads(line)["method"] for line in proc.stdin.getvalue().splitlines()]
             self.assertEqual(methods.count("session/prompt"), 1)
             return next(c for c in self.call()[0]["chats"] if c["id"] == sid)
@@ -5884,3 +5886,200 @@ class ChatForkTests(unittest.TestCase):
             ("session/set_config_option", {"sessionId": "s-agy", "configId": "model", "value": "gemini-4-hydrogen"}),
             rpc_calls,
         )
+
+
+class PerformanceAndLoggingTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(api, "chat_convenience_prompt", return_value="{}"))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        for key, value in dict(
+            STATE=self.tmp, SSH_KEY=self.tmp / "worker"
+        ).items():
+            self.enterContext(patch.object(worker, key, value))
+        self.enterContext(patch.object(storage, "BOX", "test@host"))
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        server = api.ControllerServer(("127.0.0.1", 0), api.Handler)
+        self.port = server.server_port
+        self.url = f"http://127.0.0.1:{self.port}/projects"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def raw_get(self, path="", headers=None):
+        hdrs = {"Authorization": "Bearer " + api.token}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(self.url + path, headers=hdrs)
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+            with resp:
+                return resp.code, dict(resp.headers.items()), resp.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, dict(e.headers.items()), e.read()
+
+    def test_sqlite_pragmas_indexes_and_snapshot_files_split(self):
+        with api.db_lock:
+            jm = api.db.execute("PRAGMA journal_mode").fetchone()[0].lower()
+            sync = api.db.execute("PRAGMA synchronous").fetchone()[0]
+            idxs = {r[0] for r in api.db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        self.assertEqual(jm, "wal")
+        self.assertEqual(sync, 1)
+        self.assertNotIn("events_by_ts", idxs)
+        self.assertIn("usage_limit_samples_sampled_at", idxs)
+        self.assertIn("search_messages_open", idxs)
+
+        # Save project with snapshot.files -> stored in project_snapshot_files, not projects.body
+        req = urllib.request.Request(
+            self.url, json.dumps({"name": "snap-proj"}).encode(),
+            headers={"Authorization": "Bearer " + api.token},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            pid = json.load(resp)["id"]
+        p = api.projects()[pid]
+        p["snapshot"] = {"path": "ai-projects/p/s1", "files": {"README.md": {"size": 42, "sha256": "a" * 64}}}
+        api.save(p, "off")
+        with api.db_lock:
+            raw_body = api.db.execute("SELECT body FROM projects WHERE id=?", (pid,)).fetchone()[0]
+        parsed_body = json.loads(raw_body)
+        self.assertNotIn("files", parsed_body["snapshot"])
+        self.assertEqual(parsed_body["snapshot"]["fileCount"], 1)
+        self.assertEqual(api.snapshot_files(pid), {"README.md": {"size": 42, "sha256": "a" * 64}})
+        # GET /files still returns the files transparently
+        code, _, raw = self.raw_get(f"/{pid}/files")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw), {"README.md": {"size": 42, "sha256": "a" * 64}})
+        # Subsequent metadata save preserves project_snapshot_files without rewriting it
+        slim = api.projects()[pid]
+        slim["last_activity"] = 12345.0
+        api.save(slim, "off")
+        self.assertEqual(api.snapshot_files(pid), {"README.md": {"size": 42, "sha256": "a" * 64}})
+
+    def test_etag_on_projects_and_perf_timing_log(self):
+        buf = io.StringIO()
+        with patch.object(api, "SLOW_API_MS", 0.0), patch("sys.stdout", buf):
+            code, hdrs, raw = self.raw_get("")
+            deadline = api.time.monotonic() + 1.0
+            while "api_timing" not in buf.getvalue() and api.time.monotonic() < deadline:
+                api.time.sleep(0.01)
+        self.assertEqual(code, 200)
+        etag = hdrs.get("ETag")
+        self.assertTrue(etag)
+        # Matching If-None-Match returns 304 Not Modified with empty body
+        code304, _, raw304 = self.raw_get("", headers={"If-None-Match": etag})
+        self.assertEqual(code304, 304)
+        self.assertEqual(raw304, b"")
+        # Verify structured perf_timing line emitted
+        perf_lines = [
+            json.loads(line.removeprefix("perf_timing "))
+            for line in buf.getvalue().splitlines()
+            if line.startswith("perf_timing ")
+        ]
+        api_rows = [r for r in perf_lines if r.get("kind") == "api_timing"]
+        self.assertTrue(api_rows)
+        self.assertEqual(api_rows[0]["action"], "projects")
+        self.assertIn("db_hold_ms", api_rows[0])
+        self.assertIn("serialize_ms", api_rows[0])
+
+    def test_async_turn_meta_does_not_block_chat_completion(self):
+        req = urllib.request.Request(
+            self.url, json.dumps({"name": "async-meta"}).encode(),
+            headers={"Authorization": "Bearer " + api.token},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            pid = json.load(resp)["id"]
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_meta(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return '{"suggestion": "Weiter testen"}'
+
+        proc = adapter("main", "ok")
+        messages = [json.loads(line) for line in proc.stdout]
+        messages[-2] = {
+            "method": "session/update",
+            "params": {"sessionId": "main", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Antwort"}}},
+        }
+        proc.stdout = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
+        with patch.object(api, "chat_convenience_prompt", side_effect=slow_meta), \
+                patch.object(api, "start"), \
+                patch.object(account, "access", return_value="token"), \
+                patch.object(worker, "connect", return_value=proc):
+            t0 = api.time.monotonic()
+            chat_req = urllib.request.Request(
+                f"{self.url}/{pid}/chat",
+                json.dumps({"prompt": "Hallo"}).encode(),
+                headers={"Authorization": "Bearer " + api.token},
+            )
+            with urllib.request.urlopen(chat_req, timeout=5) as resp:
+                self.assertEqual(resp.code, 200)
+            elapsed = api.time.monotonic() - t0
+            self.assertLess(elapsed, 2.0)
+            self.assertTrue(entered.wait(2.0))
+            release.set()
+            self.assertTrue(api.wait_turn_meta(5.0))
+        code, _, raw = self.raw_get("")
+        self.assertEqual(code, 200)
+        proj = next(p for p in json.loads(raw) if p["id"] == pid)
+        self.assertEqual(proj["chats"][0]["suggestion"], "Weiter testen")
+
+    def test_codex_models_cache_and_jwt_access_fast_path(self):
+        with patch.object(account, "models", return_value={"gpt-5.4": ["low", "high"]}) as m:
+            self.assertEqual(api.read_codex_models(details=True), {"gpt-5.4": ["low", "high"]})
+            self.assertEqual(api.read_codex_models(details=True), {"gpt-5.4": ["low", "high"]})
+            self.assertEqual(api.read_codex_models(details=False), ["gpt-5.4"])
+            self.assertEqual(m.call_count, 1)
+            api.invalidate_models("chatgpt")
+            self.assertEqual(api.read_codex_models(details=True), {"gpt-5.4": ["low", "high"]})
+            self.assertEqual(m.call_count, 2)
+
+        # Valid future JWT skips spawning codex app-server
+        import base64 as _b64
+        hdr = _b64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+        future_payload = _b64.urlsafe_b64encode(
+            json.dumps({"exp": int(api.time.time()) + 3600}).encode()
+        ).decode().rstrip("=")
+        future_jwt = f"{hdr}.{future_payload}.sig"
+        auth_dir = account.home()
+        auth_dir.mkdir(parents=True, exist_ok=True)
+        (auth_dir / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": future_jwt, "account_id": "acct-1"},
+        }))
+        with patch.object(account, "server") as srv:
+            cred = json.loads(account.access())
+            self.assertEqual(cred["tokens"]["access_token"], future_jwt)
+            srv.assert_not_called()
+
+        # Expiring JWT falls back to codex app-server refresh
+        expiring_payload = _b64.urlsafe_b64encode(
+            json.dumps({"exp": int(api.time.time()) + 60}).encode()
+        ).decode().rstrip("=")
+        expiring_jwt = f"{hdr}.{expiring_payload}.sig"
+        (auth_dir / "auth.json").write_text(json.dumps({
+            "auth_mode": "chatgpt",
+            "tokens": {"access_token": expiring_jwt, "account_id": "acct-1"},
+        }))
+        with patch.object(account, "server") as srv, patch.object(
+            account, "rpc", return_value={"account": {"type": "chatgpt"}}
+        ):
+            account.access()
+            srv.assert_called_once()
+
+    def test_worker_ssh_controlmaster_flags(self):
+        p = {"instance": "inst1234", "ip": "1.2.3.4", "port": 22}
+        cmd = worker.ssh(p, "true")
+        self.assertIn("-oControlMaster=auto", cmd)
+        self.assertIn("-oControlPersist=60", cmd)
+        # Tunnel / poll disables ControlMaster
+        cmd_tunnel = worker.ssh({**p, "mcp_tunnel": (9000, 9001)}, "true")
+        self.assertNotIn("-oControlMaster=auto", cmd_tunnel)
+        cmd_nomux = worker.ssh({**p, "_ssh_no_mux": True, "_ssh_connect_timeout": 3}, "true")
+        self.assertNotIn("-oControlMaster=auto", cmd_nomux)
+        self.assertIn("-oConnectTimeout=3", cmd_nomux)

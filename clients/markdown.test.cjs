@@ -57,3 +57,39 @@ require('node:test')('HTML preview loads the complete document only on click',as
   assert.equal(opened,null)
   assert.match(button.textContent,/zu groß/)
 })
+
+require('node:test')('worktree image previews are cached across re-renders and streaming skips markdownCache',async()=>{
+  context.clearWorktreeImageCache()
+  let fetches=0
+  const observers=[]
+  context.IntersectionObserver=class{
+    constructor(cb){this.cb=cb;observers.push(this)}
+    observe(){}
+    disconnect(){}
+  }
+  context.document={createElement:tag=>({
+    tag,children:[],
+    replaceChildren(...items){this.children=items},
+    decode:async()=>{}
+  })}
+  context.request=async()=>{fetches++;return {kind:'image',mime:'image/png',content:'AAAA'}}
+  let btn1,btn2
+  const mkLabel=cb=>({dataset:{path:'plot.png'},textContent:'Plot',replaceWith:cb})
+  context.showChatImages({querySelectorAll:s=>s==='p'?[]:[mkLabel(el=>{btn1=el})]},'pid','abc')
+  await observers[0].cb([{isIntersecting:true}])
+  assert.equal(fetches,1)
+  assert.equal(btn1.disabled,false)
+
+  // Second render hits cache synchronously with zero HTTP requests
+  context.showChatImages({querySelectorAll:s=>s==='p'?[]:[mkLabel(el=>{btn2=el})]},'pid','abc')
+  assert.equal(fetches,1)
+  assert.equal(btn2.disabled,false)
+  assert.equal(btn2.children[0].src,'data:image/png;base64,AAAA')
+
+  // Streaming renders with {cache:false} do not insert intermediate prefixes into markdownCache
+  const sizeBefore=vm.runInContext('markdownCache.size',context)
+  const art={textContent:'unique-streaming-prefix-xyz-123'}
+  context.renderMessage(art,{cache:false})
+  assert.match(art.innerHTML,/unique-streaming-prefix-xyz-123/)
+  assert.equal(vm.runInContext('markdownCache.size',context),sizeBefore)
+})

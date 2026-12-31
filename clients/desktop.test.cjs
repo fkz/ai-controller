@@ -136,15 +136,15 @@ test('desktop request decompresses gzip and historyCache persists and clears on 
   // Persistent historyCache put/get/delete/clear.
   const ev={senderFrame:mainFrame}
   const base={url:'https://one',projectId:'p1',chatId:'main'}
-  assert.equal(handler(ev,{historyCache:'get',...base}),null)
-  handler(ev,{historyCache:'put',...base,data:{v:1,lastSeq:9,events:[{seq:9}]}})
-  const loaded=handler(ev,{historyCache:'get',...base})
+  assert.equal(await handler(ev,{historyCache:'get',...base}),null)
+  await handler(ev,{historyCache:'put',...base,data:{v:2,lastSeq:9,events:[{seq:9}]}})
+  const loaded=await handler(ev,{historyCache:'get',...base})
   assert.equal(loaded.lastSeq,9)
   assert.equal(loaded.events.length,1)
 
   // Vault forget also clears history cache.
   handler(ev,{vault:'forget'})
-  assert.equal(handler(ev,{historyCache:'get',...base}),null)
+  assert.equal(await handler(ev,{historyCache:'get',...base}),null)
 })
 
 test('desktop linux action notifications dispatch notification-action without stealing focus',async t=>{

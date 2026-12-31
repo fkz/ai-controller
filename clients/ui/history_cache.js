@@ -123,7 +123,7 @@ function createHistoryCache({ transport, getServerUrl, maxMemory = 30 }) {
     return entry
   }
 
-  function schedulePersist(pid, cid, entry, immediate = false) {
+  function schedulePersist(pid, cid, entry, immediate = false, delayMs = 400) {
     const url = entry.serverUrl
     if (!url) return
     const key = cacheKey(pid, cid)
@@ -144,7 +144,7 @@ function createHistoryCache({ transport, getServerUrl, maxMemory = 30 }) {
       }).catch(() => {})
     }
     if (immediate) write()
-    else persistTimers.set(key, setTimeout(write, 400))
+    else persistTimers.set(key, setTimeout(write, delayMs))
   }
 
   async function load(pid, cid) {
@@ -217,7 +217,7 @@ function createHistoryCache({ transport, getServerUrl, maxMemory = 30 }) {
     }
   }
 
-  function apply(pid, cid, response, { reset: forceReset = false, immediate = false } = {}) {
+  function apply(pid, cid, response, { reset: forceReset = false, immediate = false, streaming = false } = {}) {
     const url = getServerUrl()
     const normalizedCid = cid || 'main'
     if (!url || !pid) return { entry: null, changed: false }
@@ -267,7 +267,7 @@ function createHistoryCache({ transport, getServerUrl, maxMemory = 30 }) {
     }
     entry.diskLoaded = true
     touchMemory(key, entry)
-    if (changed || seqChanged) schedulePersist(pid, normalizedCid, entry, immediate)
+    if (changed || seqChanged) schedulePersist(pid, normalizedCid, entry, immediate, streaming ? 3000 : 400)
     return { entry, changed }
   }
 

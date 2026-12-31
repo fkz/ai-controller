@@ -716,39 +716,105 @@ def create(p):
             raise
 
 
+_ssh_setup_lock = threading.Lock()
+_ssh_setup_done = set()
+
+
+def _perf_log(kind, **fields):
+    row = {"kind": kind}
+    for key, value in fields.items():
+        if value is not None:
+            row[key] = round(value, 1) if isinstance(value, float) else value
+    print("perf_timing " + json.dumps(row, separators=(",", ":")), flush=True)
+
+
+def _ssh_control_path(p):
+    # Keep ControlPath well under the 108-byte AF_UNIX sun_path limit.
+    key = f"{p.get('instance', '')}:{p.get('ip', '')}:{p.get('port', 22)}:{os.getuid()}"
+    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"ai-ssh-{digest}.sock")
+
+
+def _close_ssh_master(p):
+    instance = p.get("instance")
+    if instance:
+        with _ssh_setup_lock:
+            _ssh_setup_done.discard((instance, "agy"))
+            _ssh_setup_done.discard((instance, "vibe"))
+    if not p.get("ip") or not instance:
+        return
+    ctrl = _ssh_control_path(p)
+    if not os.path.exists(ctrl):
+        return
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            [
+                "ssh",
+                "-oControlPath=" + ctrl,
+                "-O",
+                "exit",
+                "-p",
+                str(p.get("port", 22)),
+                "root@" + p["ip"],
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    with contextlib.suppress(OSError):
+        os.unlink(ctrl)
+
+
 def ssh(p, command):
-    return [
+    connect_timeout = int(p.get("_ssh_connect_timeout") or 8)
+    opts = [
         "ssh",
         "-i",
         str(SSH_KEY),
         "-oIdentitiesOnly=yes",
         "-oBatchMode=yes",
-        "-oConnectTimeout=8",
+        f"-oConnectTimeout={connect_timeout}",
         "-oServerAliveInterval=20",
         "-oStrictHostKeyChecking=accept-new",
         "-oUserKnownHostsFile=" + str(STATE / "known_hosts"),
         "-oHostKeyAlias=" + p["instance"],
+    ]
+    if not p.get("_ssh_no_mux") and not p.get("mcp_tunnel") and p.get("instance"):
+        opts.extend([
+            "-oControlMaster=auto",
+            "-oControlPersist=60",
+            "-oControlPath=" + _ssh_control_path(p),
+        ])
+    opts.extend([
         "-p", str(p.get("port", 22)),
         "root@" + p["ip"],
         command,
-    ]
+    ])
+    return opts
 
 
 def wait_ready(p, target=None):
     probe = "test -f /var/lib/ai-ready"
     if target:
         probe += ' && test "$(readlink -f /run/booted-system)" = ' + shlex.quote(target)
+    poll_target = dict(p, _ssh_no_mux=True, _ssh_connect_timeout=3)
+    t0 = time.monotonic()
+    attempts = 0
     for _ in range(180):
+        attempts += 1
         if (
             subprocess.run(
-                ssh(p, probe),
+                ssh(poll_target, probe),
                 stderr=subprocess.DEVNULL,
                 timeout=20,
             ).returncode
             == 0
         ):
+            ms = (time.monotonic() - t0) * 1000.0
+            if ms >= 500:
+                _perf_log("worker_timing", op="wait_ready", attempts=attempts, ms=ms)
             break
-        time.sleep(2)
+        time.sleep(1.5)
     else:
         raise TimeoutError("VM did not become ready")
 
@@ -1116,8 +1182,12 @@ def connect(p, access=None, chat_id="main"):
     if seed_vibe:
         prepare_payload.append(True)
     args = shlex.join([PREPARE, chat_id, json.dumps(prepare_payload)])
+    tp0 = time.monotonic()
     subprocess.run(ssh(p, command + args),
                    check=True, timeout=300)
+    prep_ms = (time.monotonic() - tp0) * 1000.0
+    if prep_ms >= 200:
+        _perf_log("worker_timing", op="ssh_prepare", ms=prep_ms)
 
     if p.get("auth") == "chatgpt":
         if not access:
@@ -1139,8 +1209,20 @@ def connect(p, access=None, chat_id="main"):
         /usr/local/bin/codex-acp
         """
     elif p.get("auth") in ("google", "gemini-api-key"):
-        setup = "flock /run/agy-install.lock sh -c " + shlex.quote(AGY_SETUP)
-        subprocess.run(ssh(p, setup), check=True, timeout=300)
+        inst = p.get("instance")
+        setup_key = (inst, "agy") if inst else None
+        with _ssh_setup_lock:
+            need_setup = setup_key is None or setup_key not in _ssh_setup_done
+        if need_setup:
+            setup = "flock /run/agy-install.lock sh -c " + shlex.quote(AGY_SETUP)
+            ts0 = time.monotonic()
+            subprocess.run(ssh(p, setup), check=True, timeout=300)
+            setup_ms = (time.monotonic() - ts0) * 1000.0
+            if setup_ms >= 200:
+                _perf_log("worker_timing", op="agy_setup", ms=setup_ms)
+            if setup_key is not None:
+                with _ssh_setup_lock:
+                    _ssh_setup_done.add(setup_key)
         extra_allow = []
         if p.get("mcp_tunnel"):
             extra_allow.append("mcp(ai_controller/*)")
@@ -1185,8 +1267,20 @@ def connect(p, access=None, chat_id="main"):
         else:
             script += "/usr/local/bin/agy acp"
     elif p.get("auth") in ("mistral", "mistral-api-key"):
-        setup = "flock /run/vibe-install.lock sh -c " + shlex.quote(VIBE_SETUP)
-        subprocess.run(ssh(p, setup), check=True, timeout=300)
+        inst = p.get("instance")
+        setup_key = (inst, "vibe") if inst else None
+        with _ssh_setup_lock:
+            need_setup = setup_key is None or setup_key not in _ssh_setup_done
+        if need_setup:
+            setup = "flock /run/vibe-install.lock sh -c " + shlex.quote(VIBE_SETUP)
+            ts0 = time.monotonic()
+            subprocess.run(ssh(p, setup), check=True, timeout=300)
+            setup_ms = (time.monotonic() - ts0) * 1000.0
+            if setup_ms >= 200:
+                _perf_log("worker_timing", op="vibe_setup", ms=setup_ms)
+            if setup_key is not None:
+                with _ssh_setup_lock:
+                    _ssh_setup_done.add(setup_key)
         script = (
             "export VIBE_HOME="
             + shlex.quote("/home/runner/.vibe-chats/" + chat_id)
@@ -1250,6 +1344,7 @@ def connect(p, access=None, chat_id="main"):
 
 
 def remove(p):
+    _close_ssh_master(p)
     s = find(p)
     if s:
         if s["id"] != p["vm"]:
@@ -1287,11 +1382,12 @@ def _wait_ram_installer(builder, instance):
     probe = (f"grep -qw ai_instance={shlex.quote(instance)} /proc/cmdline && "
              'test -b /dev/sda && mounts=$(lsblk -nr -o MOUNTPOINT /dev/sda) '
              '&& test -z "$mounts"')
+    poll_target = dict(builder, _ssh_no_mux=True, _ssh_connect_timeout=3)
     for _ in range(120):
-        if subprocess.run(ssh(builder, probe), stderr=subprocess.DEVNULL,
+        if subprocess.run(ssh(poll_target, probe), stderr=subprocess.DEVNULL,
                           timeout=20).returncode == 0:
             return probe
-        time.sleep(2)
+        time.sleep(1.5)
     raise TimeoutError("RAM installer unavailable or disk mounted")
 
 
@@ -1425,14 +1521,14 @@ def install(p):
     if spec.get("targetSystem") and not spec.get("image"):
         validate_target_system(spec["targetSystem"])
     instance = p["instance"]
-    bootstrap = dict(p, instance="bootstrap-" + instance)
+    bootstrap = dict(p, instance="bootstrap-" + instance, _ssh_no_mux=True, _ssh_connect_timeout=3)
     _report("bootstrap")
     probe = 'test "$(cat /etc/ai-instance)" = ' + shlex.quote(instance)
     for _ in range(120):
         if subprocess.run(ssh(bootstrap, probe), stderr=subprocess.DEVNULL,
                           timeout=20).returncode == 0:
             break
-        time.sleep(2)
+        time.sleep(1.5)
     else:
         raise TimeoutError("IPv4 bootstrap SSH unavailable")
     _report("installer")

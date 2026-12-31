@@ -13,6 +13,7 @@ import select
 import subprocess
 import tarfile
 import tempfile
+import time
 import uuid
 
 BOX = os.getenv("STORAGE_BOX", "")
@@ -274,6 +275,7 @@ def publish(source, project, history, report=None):
 
 
 def _publish(source, project, history, base, dest, failure, report):
+    t_start = time.monotonic()
     checks = {}
     if report:
         report("upload")
@@ -285,20 +287,24 @@ def _publish(source, project, history, base, dest, failure, report):
                 box.stat(directory)
         box.mkdir(dest)
         failure.callback(discard_failed, project["id"], dest)
+        t_up0 = time.monotonic()
         with session() as writer, writer.open(dest + "/state.tgz", "wb", bufsize=CHUNK) as out:
             out.set_pipelined(True)
             stream = CopyReader(source, out)
             files = index(box, dest, stream, checks)
             # TAR ends before gzip padding and trailer.
             state = checks["state.tgz"] = stream.finish()
+        tar_upload_ms = (time.monotonic() - t_up0) * 1000.0
         if report:
             report("manifest")
+        t_man0 = time.monotonic()
         manifest = dict(project=project["id"], session=project.get("session"),
                         agent=project["agent"], files=files, history=history, state=state)
         payload = json.dumps(manifest).encode()
         manifest_size = len(payload)
         checks["manifest.json"] = upload(box, dest + "/manifest.json", io.BytesIO(payload))
         del payload
+        manifest_ms = (time.monotonic() - t_man0) * 1000.0
 
         # Use the actual number of uploaded bytes, counting each content hash once.
         sizes = {item["sha256"]: item["size"] for item in files.values()}
@@ -314,12 +320,27 @@ def _publish(source, project, history, base, dest, failure, report):
                 report("verify", percent)
                 last = percent
 
+        t_ver0 = time.monotonic()
         progress(0)
         for name, sha in checks.items():
             verify(box, f"{dest}/{name}", sha, progress=progress, size=sizes[name])
             completed += sizes[name]
         if report:
             report("verify", 100)
+        verify_ms = (time.monotonic() - t_ver0) * 1000.0
+    total_ms = (time.monotonic() - t_start) * 1000.0
+    if total_ms >= 200:
+        row = {
+            "kind": "backup_timing",
+            "tar_upload_ms": round(tar_upload_ms, 1),
+            "manifest_ms": round(manifest_ms, 1),
+            "verify_ms": round(verify_ms, 1),
+            "total_ms": round(total_ms, 1),
+            "file_count": len(files),
+            "unique_files": max(0, len(checks) - 2),
+            "archive_bytes": stream.size,
+        }
+        print("perf_timing " + json.dumps(row, separators=(",", ":")), flush=True)
     old = project.get("snapshot") or {}
     previous = [old["path"], *old.get("previous", [])] if old.get("path") else []
     return dict(path=dest, state=state, files=files, manifest=checks["manifest.json"],
