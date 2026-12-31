@@ -3,6 +3,7 @@ package de.fkz.aicontroller;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
@@ -26,8 +27,10 @@ public class MainActivity extends Activity {
     private JSONObject saving;
     private int saveId;
     private int pickImagesId;
-    private int permissionRequest;
+    private int updateRequest;
     private long pendingCode;
+    private int updateSession = -1;
+    private Intent updateConfirmation;
     private int pushPermissionRequest;
     private String pendingDistributor;
     private boolean pendingCompletion;
@@ -46,21 +49,64 @@ public class MainActivity extends Activity {
         @Override public String toString() { return raw; }
     }
 
-    private void installUpdate(int id, long code) {
+    private void installUpdate(long code) {
         pool.execute(() -> {
             try {
-                Updates.prepare(this,code);
+                int sessionId = Updates.prepare(this,code);
                 runOnUiThread(() -> {
-                    if (isDestroyed()) return;
+                    if (isDestroyed() || isFinishing()) {
+                        Updates.abandon(this, sessionId);
+                        return;
+                    }
+                    updateSession = sessionId;
                     try {
-                        startActivity(new Intent(Intent.ACTION_VIEW)
-                            .setDataAndType(UpdateProvider.APK, UpdateProvider.MIME)
-                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
-                        finishRequest(id,null,null);
-                    } catch (Exception e) { finishRequest(id,null,"Installer nicht verfügbar"); }
+                        UpdateReceiver.commit(this, sessionId);
+                    } catch (Exception e) {
+                        Updates.abandon(this, sessionId);
+                        finishUpdate("Installation konnte nicht gestartet werden.");
+                    }
                 });
-            } catch (Exception e) { finishRequest(id,null,"Download oder Prüfung fehlgeschlagen. Bitte erneut prüfen."); }
+            } catch (Exception e) {
+                runOnUiThread(() -> finishUpdate("Update konnte nicht vorbereitet werden. Bitte erneut prüfen."));
+            }
         });
+    }
+
+    private void finishUpdate(String error) {
+        updateSession = -1;
+        updateConfirmation = null;
+        finishRequest(updateRequest, null, error);
+        updateRequest = 0;
+    }
+
+    boolean handleUpdateStatus(int sessionId, int status, Intent result) {
+        if (sessionId < 0 || sessionId != updateSession) return false;
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            updateConfirmation = Build.VERSION.SDK_INT >= 33
+                ? result.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class)
+                : result.getParcelableExtra(Intent.EXTRA_INTENT);
+            confirmUpdate();
+        } else if (status == PackageInstaller.STATUS_SUCCESS) {
+            finishUpdate(null);
+        } else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+            finishUpdate("Installation abgebrochen.");
+        } else {
+            finishUpdate("Installation fehlgeschlagen. Bitte erneut prüfen.");
+        }
+        return true;
+    }
+
+    private void confirmUpdate() {
+        if (updateConfirmation != null) {
+            if (!resumed) return;
+            try {
+                startActivity(updateConfirmation);
+                updateConfirmation = null;
+                return;
+            } catch (RuntimeException ignored) { /* Cannot launch the system dialog. */ }
+        }
+        Updates.abandon(this, updateSession);
+        finishUpdate("Installationsdialog nicht verfügbar.");
     }
 
     private void handleNotificationIntent(Intent intent) {
@@ -260,6 +306,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (updateConfirmation != null) confirmUpdate();
         Push.setForeground(true);
         if (pageLoaded && ui != null && !isDestroyed()) {
             pendingRefresh = false;
@@ -415,13 +462,18 @@ public class MainActivity extends Activity {
                             catch (Exception e) { finishRequest(id,null,"Update-Prüfung fehlgeschlagen"); }
                         });
                     } else if (msg.has("installUpdate")) {
+                        if (updateRequest != 0) throw new IOException("Update läuft bereits.");
                         long code = msg.getLong("installUpdate");
-                        if (getPackageManager().canRequestPackageInstalls()) installUpdate(id,code);
-                        else {
-                            permissionRequest=id;
-                            pendingCode=code;
-                            startActivityForResult(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                Uri.parse("package:"+getPackageName())),10);
+                        updateRequest = id;
+                        try {
+                            if (getPackageManager().canRequestPackageInstalls()) installUpdate(code);
+                            else {
+                                pendingCode=code;
+                                startActivityForResult(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:"+getPackageName())),10);
+                            }
+                        } catch (RuntimeException e) {
+                            finishUpdate("Installation nicht verfügbar.");
                         }
                     } else if (msg.optBoolean("version")) {
                         android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
@@ -539,8 +591,9 @@ public class MainActivity extends Activity {
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data) {
         super.onActivityResult(requestCode,resultCode,data);
         if (requestCode==10) {
-            if (getPackageManager().canRequestPackageInstalls()) installUpdate(permissionRequest,pendingCode);
-            else finishRequest(permissionRequest,null,"Installation nicht erlaubt");
+            if (updateRequest == 0) return;
+            if (getPackageManager().canRequestPackageInstalls()) installUpdate(pendingCode);
+            else finishUpdate("Installation nicht erlaubt");
             return;
         }
         if (requestCode==12 && fileChooser!=null) {
@@ -703,6 +756,7 @@ public class MainActivity extends Activity {
         });
     }
     @Override protected void onDestroy() {
+        if (updateConfirmation != null) Updates.abandon(this, updateSession);
         resumed = false;
         pendingRefresh = false;
         Push.setUiListener(null);

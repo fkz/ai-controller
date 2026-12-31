@@ -2,6 +2,7 @@ package de.fkz.aicontroller;
 
 import android.content.Context;
 import android.content.pm.*;
+import android.os.Build;
 import java.io.*;
 import java.net.*;
 import java.security.MessageDigest;
@@ -38,7 +39,7 @@ final class Updates {
         return release;
     }
 
-    static synchronized void prepare(Context context, long code) throws Exception {
+    static synchronized int prepare(Context context, long code) throws Exception {
         PackageManager pm = context.getPackageManager();
         PackageInfo installed = pm.getPackageInfo(context.getPackageName(),PackageManager.GET_SIGNING_CERTIFICATES);
         JSONObject release = check();
@@ -57,7 +58,34 @@ final class Updates {
                 apk.signingInfo==null || installed.signingInfo==null ||
                 !Arrays.equals(installed.signingInfo.getApkContentsSigners(),apk.signingInfo.getApkContentsSigners()))
                 throw new IOException("APK-Prüfung fehlgeschlagen");
-            if (!tmp.renameTo(UpdateProvider.file(context))) throw new IOException("Speichern fehlgeschlagen");
+            return stage(pm.getPackageInstaller(), installed.packageName, tmp);
         } finally { tmp.delete(); }
+    }
+
+    private static int stage(PackageInstaller installer, String packageName, File apk) throws IOException {
+        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(packageName);
+        params.setSize(apk.length());
+        if (Build.VERSION.SDK_INT >= 31)
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+
+        int id = installer.createSession(params);
+        try (PackageInstaller.Session session = installer.openSession(id);
+             InputStream in = new FileInputStream(apk);
+             OutputStream out = session.openWrite("base.apk", 0, apk.length())) {
+            byte[] buffer = new byte[65536];
+            for (int n; (n = in.read(buffer)) != -1;) out.write(buffer, 0, n);
+            session.fsync(out);
+        } catch (IOException | RuntimeException e) {
+            installer.abandonSession(id);
+            throw e;
+        }
+        return id;
+    }
+
+    static void abandon(Context context, int sessionId) {
+        try { context.getPackageManager().getPackageInstaller().abandonSession(sessionId); }
+        catch (RuntimeException ignored) { /* Session already gone. */ }
     }
 }

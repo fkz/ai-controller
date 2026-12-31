@@ -10,8 +10,9 @@
     </intent>
   </queries>
   <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+  <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION"/>
   <application android:icon="@drawable/launcher" android:allowBackup="false" android:usesCleartextTraffic="false" android:label="Controller" android:theme="@android:style/Theme.Material.Light.NoActionBar">
-    <provider android:name=".UpdateProvider" android:authorities="de.fkz.aicontroller.update" android:exported="false" android:grantUriPermissions="true"/>
+    <receiver android:name=".UpdateReceiver" android:exported="false"/>
     <receiver android:name=".NotifyActionReceiver" android:exported="false"/>
     <receiver android:name=".PushReceiver" android:exported="true">
       <intent-filter>

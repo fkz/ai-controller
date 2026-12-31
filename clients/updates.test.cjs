@@ -20,6 +20,9 @@ test('Android checks on startup, offers only newer builds and retries after fail
   assert.equal(installed,undefined)
   await $('installUpdate').onclick()
   assert.equal(installed,26)
+  assert.equal($('updateNotice').hidden,true)
+  assert.equal($('installUpdate').hidden,true)
+  assert.match($('updateStatus').textContent,/Update installiert/)
   for(code of [25,24,0]){
     await $('checkUpdate').onclick()
     assert.equal($('installUpdate').hidden,true)
@@ -29,6 +32,30 @@ test('Android checks on startup, offers only newer builds and retries after fail
   code=27
   await $('checkUpdate').onclick()
   assert.equal($('installUpdate').hidden,false)
+})
+
+test('Android waits for the installer, blocks duplicate updates and allows retry after cancellation',async()=>{
+  const fields={}
+  const $=id=>fields[id]??={}
+  let installs=0,cancel
+  const transport=async input=>{
+    if(input.version)return {name:'0.1.4',code:25}
+    if(input.checkUpdate)return {name:'0.1.4',code:26}
+    if(++installs===1)return new Promise((_,reject)=>{cancel=reject})
+  }
+  vm.runInNewContext(part('if(window.Android){','function el('),{$,window:{Android:{}},transport})
+  await new Promise(resolve=>setImmediate(resolve))
+  const pending=$('installUpdate').onclick()
+  for(const id of ['checkUpdate','installUpdate','updateNotice'])assert.equal($(id).disabled,true)
+  await $('installUpdate').onclick()
+  assert.equal(installs,1)
+  cancel(Error('Installation abgebrochen.'))
+  await pending
+  assert.equal($('updateStatus').textContent,'Installation abgebrochen.')
+  for(const id of ['checkUpdate','installUpdate','updateNotice'])assert.equal($(id).disabled,false)
+  assert.equal($('installUpdate').hidden,false)
+  await $('installUpdate').onclick()
+  assert.equal(installs,2)
 })
 
 test('settings navigate to details on mobile and retain list on desktop',()=>{

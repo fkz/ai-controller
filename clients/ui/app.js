@@ -519,13 +519,15 @@ if(window.Android){
     finally{$('checkUpdate').disabled=false}
   }
   $('installUpdate').onclick=async()=>{
-    $('checkUpdate').disabled=$('installUpdate').disabled=true
-    $('updateStatus').textContent='Update wird vorbereitet …'
+    if($('installUpdate').disabled)return
+    $('checkUpdate').disabled=$('installUpdate').disabled=$('updateNotice').disabled=true
+    $('updateStatus').textContent='Update wird geprüft und installiert …'
     try{
       await transport({installUpdate:available})
-      $('updateStatus').textContent='Bestätige die Installation in Android.'
+      $('installUpdate').hidden=$('updateNotice').hidden=true
+      $('updateStatus').textContent='Update installiert. Bitte öffne die App erneut.'
     }catch(e){$('updateStatus').textContent=e.message;if(typeof recordError==='function')recordError({operation:'Update installieren',error:e})}
-    finally{$('checkUpdate').disabled=$('installUpdate').disabled=false}
+    finally{$('checkUpdate').disabled=$('installUpdate').disabled=$('updateNotice').disabled=false}
   }
   $('checkUpdate').onclick=checkUpdate
   $('updateNotice').onclick=()=>{
