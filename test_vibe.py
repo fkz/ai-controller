@@ -433,6 +433,72 @@ class VibeUsageTests(unittest.TestCase):
         self.assertEqual(usage.lookup_context_window("devstral-2"), 262_144)
         self.assertEqual(usage.lookup_context_window("unknown-mistral-x"), 262_144)
 
+        for flash_id in (
+            "mistral-5-flash",
+            "mistral-5-0-flash",
+            "mistral-5.0-flash",
+            "mistral-flash-5-0",
+            "mistral-flash-5-0-2",
+        ):
+            flash_rate = usage.lookup_pricing(flash_id, auth="mistral")
+            self.assertIsNotNone(flash_rate, flash_id)
+            self.assertEqual(flash_rate[0], usage.Rate(0.21, 0.025, 0.21, 0.60), flash_id)
+            self.assertFalse(flash_rate[2], flash_id)
+            self.assertEqual(usage.lookup_context_window(flash_id), 1_048_576, flash_id)
+
+        for nano_id in (
+            "mistral-5-nano",
+            "mistral-5-0-nano",
+            "mistral-5.0-nano",
+            "mistral-nano-5-0",
+            "mistral-nano-5-0-2",
+        ):
+            nano_rate = usage.lookup_pricing(nano_id, auth="mistral")
+            self.assertIsNotNone(nano_rate, nano_id)
+            self.assertEqual(nano_rate[0], usage.Rate(0.105, 0.0125, 0.105, 0.30), nano_id)
+            self.assertFalse(nano_rate[2], nano_id)
+            self.assertEqual(usage.lookup_context_window(nano_id), 1_048_576, nano_id)
+
+        for large4_id in ("mistral-large-4", "mistral-large-4-0", "mistral-large-4.0"):
+            large4_rate = usage.lookup_pricing(large4_id, auth="mistral")
+            self.assertIsNotNone(large4_rate, large4_id)
+            self.assertEqual(large4_rate[0], usage.Rate(0.70, 0.07, 0.70, 2.10), large4_id)
+            self.assertFalse(large4_rate[2], large4_id)
+            self.assertEqual(usage.lookup_context_window(large4_id), 1_048_576, large4_id)
+
+        future_flash = usage.lookup_pricing("mistral-5.1-flash", auth="mistral")
+        self.assertEqual(future_flash[1], "mistral-5-flash")
+        self.assertTrue(future_flash[2])
+        future_nano = usage.lookup_pricing("mistral-5.1-nano", auth="mistral")
+        self.assertEqual(future_nano[1], "mistral-5-nano")
+        self.assertTrue(future_nano[2])
+
+        flash_cost = usage.prompt_cost(
+            {
+                "totalTokens": 3_000_000,
+                "inputTokens": 1_000_000,
+                "cachedReadTokens": 1_000_000,
+                "outputTokens": 1_000_000,
+            },
+            model="mistral-5-0-flash",
+            auth="mistral",
+        )
+        self.assertFalse(flash_cost["fallback"])
+        self.assertAlmostEqual(flash_cost["usd"], 0.835, places=6)
+
+        nano_cost = usage.prompt_cost(
+            {
+                "totalTokens": 3_000_000,
+                "inputTokens": 1_000_000,
+                "cachedReadTokens": 1_000_000,
+                "outputTokens": 1_000_000,
+            },
+            model="mistral-5-0-nano",
+            auth="mistral",
+        )
+        self.assertFalse(nano_cost["fallback"])
+        self.assertAlmostEqual(nano_cost["usd"], 0.4175, places=6)
+
         now = 1_766_500_000.0
         records = [
             {

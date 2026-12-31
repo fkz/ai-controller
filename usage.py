@@ -140,13 +140,22 @@ MODEL_RATES = (
     ("claude-3-5-haiku", Rate(0.80, 0.08, 1.00, 4.00)),
     ("claude-3.5-haiku", Rate(0.80, 0.08, 1.00, 4.00)),
     # Mistral / Vibe
-    ("mistral-large-4", Rate(2.00, 0.20, 2.00, 6.00)),
+    ("mistral-large-4.0", Rate(0.70, 0.07, 0.70, 2.10)),
+    ("mistral-large-4", Rate(0.70, 0.07, 0.70, 2.10)),
     ("mistral-large", Rate(2.00, 0.20, 2.00, 6.00)),
     ("mistral-medium-3.5", Rate(1.50, 0.15, 1.50, 7.50)),
     ("mistral-medium", Rate(0.40, 0.04, 0.40, 2.00)),
     ("mistral-vibe-cli", Rate(1.50, 0.15, 1.50, 7.50)),
-    ("mistral-5-flash", Rate(0.30, 0.03, 0.30, 1.50)),
-    ("mistral-5-nano", Rate(0.10, 0.01, 0.10, 0.40)),
+    ("mistral-5-flash", Rate(0.21, 0.025, 0.21, 0.60)),
+    ("mistral-5-0-flash", Rate(0.21, 0.025, 0.21, 0.60)),
+    ("mistral-5.0-flash", Rate(0.21, 0.025, 0.21, 0.60)),
+    ("mistral-flash-5", Rate(0.21, 0.025, 0.21, 0.60)),
+    ("mistral-flash-5.0", Rate(0.21, 0.025, 0.21, 0.60)),
+    ("mistral-5-nano", Rate(0.105, 0.0125, 0.105, 0.30)),
+    ("mistral-5-0-nano", Rate(0.105, 0.0125, 0.105, 0.30)),
+    ("mistral-5.0-nano", Rate(0.105, 0.0125, 0.105, 0.30)),
+    ("mistral-nano-5", Rate(0.105, 0.0125, 0.105, 0.30)),
+    ("mistral-nano-5.0", Rate(0.105, 0.0125, 0.105, 0.30)),
     ("mistral-small", Rate(0.10, 0.01, 0.10, 0.30)),
     ("devstral-small", Rate(0.10, 0.01, 0.10, 0.30)),
     ("devstral-medium", Rate(0.40, 0.04, 0.40, 2.00)),
@@ -264,9 +273,12 @@ MODEL_CONTEXT_WINDOWS = (
     ("claude-", 200_000),
     ("devstral", 262_144),
     ("mistral-vibe", 262_144),
+    ("mistral-large-4", 1_048_576),
     ("mistral-large", 262_144),
     ("mistral-medium", 262_144),
-    ("mistral-5", 262_144),
+    ("mistral-5", 1_048_576),
+    ("mistral-flash-5", 1_048_576),
+    ("mistral-nano-5", 1_048_576),
     ("mistral-small", 128_000),
     ("codestral", 256_000),
     ("magistral", 128_000),
@@ -547,7 +559,11 @@ def lookup_pricing(model, auth=None):
             if "sonnet" in norm:
                 return MODEL_RATES_MAP["claude-sonnet-4"], "claude-sonnet-4", True
         if "mistral" in norm or "devstral" in norm or "codestral" in norm or "magistral" in norm:
-            if "small" in norm or "nano" in norm:
+            if "nano" in norm:
+                return MODEL_RATES_MAP["mistral-5-nano"], "mistral-5-nano", True
+            if "flash" in norm:
+                return MODEL_RATES_MAP["mistral-5-flash"], "mistral-5-flash", True
+            if "small" in norm:
                 return MODEL_RATES_MAP["devstral-small"], "devstral-small", True
             if "large" in norm:
                 return MODEL_RATES_MAP["mistral-large"], "mistral-large", True
