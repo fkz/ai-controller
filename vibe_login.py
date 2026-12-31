@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +29,61 @@ failure = False
 
 CREDENTIAL_FILES = (".env", "oidc_tokens.json", "auth_mechanism.json")
 BILLING_BASE_URL = "https://api.mistral.ai/v1"
+CHAT_COMPLETIONS_URL = f"{BILLING_BASE_URL}/chat/completions"
+
+
+def _log_cli_timing(op, ms, ok, **extra):
+    if ms >= 200 or not ok:
+        row = {"kind": "cli_timing", "op": op, "ms": round(ms, 1), "ok": ok}
+        for k, v in extra.items():
+            if v is not None:
+                row[k] = v
+        print("perf_timing " + json.dumps(row, separators=(",", ":")), flush=True)
+
+
+def _parse_dotenv_str(raw, key="MISTRAL_API_KEY"):
+    if not isinstance(raw, str):
+        return ""
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() != key:
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        return v.strip()
+    return ""
+
+
+def _extract_oidc_token_str(raw):
+    if not isinstance(raw, str):
+        return ""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    entries = data.get("entries") if isinstance(data.get("entries"), dict) else data
+    for value in entries.values():
+        candidate = value
+        if isinstance(value, str):
+            try:
+                candidate = json.loads(value)
+            except ValueError:
+                continue
+        if isinstance(candidate, dict):
+            tok = candidate.get("access_token") or candidate.get("accessToken")
+            if isinstance(tok, str) and tok.strip():
+                return tok.strip()
+    return ""
 
 
 def home():
@@ -523,43 +579,161 @@ def last_prompt_result():
     return getattr(_prompt_meta, "last_result", None)
 
 
-def prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None, strict=False):
+def last_prompt_transport():
+    return getattr(_prompt_meta, "last_transport", None)
+
+
+def _resolve_direct_bearer(auth, bundle, api_key):
+    if auth == "mistral-api-key":
+        return api_key or ""
+    if isinstance(bundle, dict):
+        return (
+            _parse_dotenv_str(bundle.get(".env"))
+            or _extract_oidc_token_str(bundle.get("oidc_tokens.json"))
+        )
+    return ""
+
+
+def _extract_mistral_content(content):
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts).strip()
+    return ""
+
+
+def _normalize_mistral_usage(raw_usage):
+    if not isinstance(raw_usage, dict):
+        return {}
+    inp = raw_usage.get("prompt_tokens")
+    out = raw_usage.get("completion_tokens")
+    if type(inp) is not int or type(out) is not int:
+        return {}
+    tot = raw_usage.get("total_tokens")
+    if type(tot) is not int or tot < inp + out:
+        tot = inp + out
+    cached = raw_usage.get("cached_tokens", 0)
+    if type(cached) is not int or cached < 0:
+        cached = 0
+    return {
+        "usage": dict(
+            inputTokens=inp,
+            outputTokens=out,
+            totalTokens=tot,
+            cachedReadTokens=cached,
+        )
+    }
+
+
+def _prompt_https(bearer, model, instruction, timeout_seconds):
+    model_name = model.strip() if isinstance(model, str) else ""
+    if not bearer or not model_name:
+        return None
+    body = json.dumps({
+        "model": model_name,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a concise assistant. Follow the user's instructions exactly without using any tools.",
+            },
+            {"role": "user", "content": instruction},
+        ],
+        "temperature": 0.2,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        CHAT_COMPLETIONS_URL,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {bearer}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    t_req = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        with contextlib.suppress(Exception):
+            exc.close()
+        _log_cli_timing("vibe_prompt_https", (time.monotonic() - t_req) * 1000.0, False, status=code)
+        return None
+    except Exception as exc:
+        _log_cli_timing("vibe_prompt_https", (time.monotonic() - t_req) * 1000.0, False, err=type(exc).__name__)
+        return None
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices:
+        return None
+    msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+    text = _extract_mistral_content((msg or {}).get("content"))
+    if not text:
+        return None
+    used_model = data.get("model") if isinstance(data.get("model"), str) and data.get("model") else model_name
+    return text, _normalize_mistral_usage(data.get("usage")), used_model
+
+
+def prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None, strict=False, direct_model=None):
     """Run a one-shot, tool-free Mistral Vibe prompt locally on the controller."""
     _prompt_meta.last_result = None
+    _prompt_meta.last_transport = None
     bundle, api_key = _load_acp_credentials(auth)
+    bearer = _resolve_direct_bearer(auth, bundle, api_key)
+    target_direct = model or direct_model
+    if bearer and isinstance(target_direct, str) and target_direct.strip():
+        t0 = time.monotonic()
+        direct = _prompt_https(bearer, target_direct, instruction, timeout_seconds)
+        if direct is not None:
+            text, meta, used_model = direct
+            _prompt_meta.last_result = (meta, used_model)
+            _prompt_meta.last_transport = "https"
+            _log_cli_timing("vibe_prompt_https", (time.monotonic() - t0) * 1000.0, True)
+            return text
+    t_cli0 = time.monotonic()
+    ok = False
     chunks = []
-    with _local_acp(auth, bundle, api_key, timeout_seconds) as (proc, session):
-        sid = session.get("sessionId")
-        if not sid:
-            raise RuntimeError("Mistral Vibe ACP missing sessionId")
-        req_id = 3
-        model_name, req_id = convenience.configure_acp(
-            "vibe", _acp_rpc, proc, session, req_id, model=model, fast=fast, strict=strict,
-        )
+    try:
+        with _local_acp(auth, bundle, api_key, timeout_seconds) as (proc, session):
+            sid = session.get("sessionId")
+            if not sid:
+                raise RuntimeError("Mistral Vibe ACP missing sessionId")
+            req_id = 3
+            model_name, req_id = convenience.configure_acp(
+                "vibe", _acp_rpc, proc, session, req_id, model=model, fast=fast, strict=strict,
+            )
 
-        def collect(params):
-            if params.get("sessionId") != sid:
-                return
-            update = params.get("update")
-            if isinstance(update, dict) and update.get("sessionUpdate") == "agent_message_chunk":
-                content = update.get("content")
-                if isinstance(content, dict) and isinstance(content.get("text"), str):
-                    chunks.append(content["text"])
+            def collect(params):
+                if params.get("sessionId") != sid:
+                    return
+                update = params.get("update")
+                if isinstance(update, dict) and update.get("sessionUpdate") == "agent_message_chunk":
+                    content = update.get("content")
+                    if isinstance(content, dict) and isinstance(content.get("text"), str):
+                        chunks.append(content["text"])
 
-        result = _acp_rpc(
-            proc,
-            req_id,
-            "session/prompt",
-            {"sessionId": sid, "prompt": [{"type": "text", "text": instruction}]},
-            on_update=collect,
-        )
-        _prompt_meta.last_result = (result, model_name)
-        if result.get("stopReason") != "end_turn":
-            raise RuntimeError("Mistral Vibe prompt did not complete")
-    text = "".join(chunks).strip()
-    if not text:
-        raise RuntimeError("Mistral Vibe prompt returned empty output")
-    return text
+            result = _acp_rpc(
+                proc,
+                req_id,
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "text", "text": instruction}]},
+                on_update=collect,
+            )
+            _prompt_meta.last_result = (result, model_name)
+            _prompt_meta.last_transport = "cli"
+            if result.get("stopReason") != "end_turn":
+                raise RuntimeError("Mistral Vibe prompt did not complete")
+        text = "".join(chunks).strip()
+        if not text:
+            raise RuntimeError("Mistral Vibe prompt returned empty output")
+        ok = True
+        return text
+    finally:
+        _log_cli_timing("vibe_prompt_cli", (time.monotonic() - t_cli0) * 1000.0, ok)
 
 
 def _parse_reset(value):
@@ -723,31 +897,36 @@ def limits():
         if state != "connected":
             return dict(state=state)
         try:
-            bundle, _ = _load_acp_credentials("mistral")
-            account_view = None
-            unsupported = False
-            try:
-                with _local_acp("mistral", bundle, None, timeout_seconds=20) as (proc, session):
-                    sid = session.get("sessionId")
-                    if sid:
-                        account_view = _acp_rpc(
-                            proc, 3, "_account/read", {"sessionId": sid}
-                        )
-            except RuntimeError as exc:
-                if getattr(exc, "code", None) == -32601:
-                    unsupported = True
-                else:
-                    raise
-            if account_view is not None:
-                parsed = parse_limits(account_view)
-            elif unsupported:
-                folder = home()
-                bearer = _parse_dotenv_key(folder / ".env") or _extract_oidc_access_token(folder)
-                sub = _fetch_billing_json("billing/subscription", bearer) if bearer else None
-                bud = _fetch_billing_json("billing/budget", bearer) if bearer else None
+            # Fast path: query Mistral billing HTTPS endpoints directly before
+            # spawning a multi-second vibe-acp subprocess.
+            folder = home()
+            bearer = _parse_dotenv_key(folder / ".env") or _extract_oidc_access_token(folder)
+            sub = _fetch_billing_json("billing/subscription", bearer) if bearer else None
+            bud = _fetch_billing_json("billing/budget", bearer) if bearer else None
+            if sub is not None or bud is not None:
                 parsed = parse_limits(subscription=sub, budget=bud)
             else:
-                parsed = parse_limits()
+                bundle, _ = _load_acp_credentials("mistral")
+                account_view = None
+                unsupported = False
+                try:
+                    with _local_acp("mistral", bundle, None, timeout_seconds=20) as (proc, session):
+                        sid = session.get("sessionId")
+                        if sid:
+                            account_view = _acp_rpc(
+                                proc, 3, "_account/read", {"sessionId": sid}
+                            )
+                except RuntimeError as exc:
+                    if getattr(exc, "code", None) == -32601:
+                        unsupported = True
+                    else:
+                        raise
+                if account_view is not None:
+                    parsed = parse_limits(account_view)
+                elif unsupported:
+                    parsed = parse_limits(subscription=sub, budget=bud)
+                else:
+                    parsed = parse_limits()
         except Exception as exc:
             print("Mistral Vibe limits failed", type(exc).__name__, flush=True)
             return dict(state="error", error="Mistral-Vibe-Kontingent konnte nicht geladen werden.")

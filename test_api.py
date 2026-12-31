@@ -6083,3 +6083,78 @@ class PerformanceAndLoggingTests(unittest.TestCase):
         cmd_nomux = worker.ssh({**p, "_ssh_no_mux": True, "_ssh_connect_timeout": 3}, "true")
         self.assertNotIn("-oControlMaster=auto", cmd_nomux)
         self.assertIn("-oConnectTimeout=3", cmd_nomux)
+
+    def test_direct_https_convenience_prompts_and_fallbacks(self):
+        import contextlib
+
+        class FakeResp:
+            def __init__(self, raw):
+                self._raw = raw.encode("utf-8") if isinstance(raw, str) else raw
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        # 1. ChatGPT subscription direct SSE to chatgpt.com/backend-api/codex/responses + 401 refresh retry
+        seen_reqs = []
+        sse_body = (
+            'data: {"type":"response.output_text.delta","delta":"{\\"suggestion\\":\\"Tests "}\n\n'
+            'data: {"type":"response.output_text.delta","delta":"ausführen\\"}"}\n\n'
+            'data: {"type":"response.completed","response":{"usage":{"input_tokens":120,"output_tokens":15,"input_tokens_details":{"cached_tokens":40}}}}\n\n'
+        )
+        calls = {"n": 0}
+
+        def fake_codex_open(req, timeout=None):
+            seen_reqs.append(req)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+            return FakeResp(sse_body)
+
+        auth_tok1 = json.dumps({"auth_mode": "chatgptAuthTokens", "tokens": {"access_token": "tok-old", "account_id": "acct-42"}})
+        auth_tok2 = json.dumps({"auth_mode": "chatgptAuthTokens", "tokens": {"access_token": "tok-new", "account_id": "acct-42"}})
+        with patch.object(account, "access", side_effect=[auth_tok1, auth_tok2]) as acc, \
+                patch.object(account.urllib.request, "urlopen", side_effect=fake_codex_open), \
+                patch.object(account.subprocess, "run") as sub:
+            out = account.prompt("chatgpt", "Vorschlag?", model="gpt-5.4-mini")
+        self.assertEqual(out, '{"suggestion":"Tests ausführen"}')
+        self.assertEqual(account.last_prompt_transport(), "https")
+        self.assertEqual(account.last_prompt_result()[0]["usage"]["totalTokens"], 135)
+        self.assertEqual(account.last_prompt_result()[0]["usage"]["cachedReadTokens"], 40)
+        self.assertEqual(acc.call_count, 2)
+        self.assertEqual(acc.call_args_list[1].kwargs.get("force_refresh"), True)
+        self.assertEqual(seen_reqs[1].full_url, account.CODEX_RESPONSES_URL)
+        self.assertEqual(seen_reqs[1].get_header("Chatgpt-account-id"), "acct-42")
+        self.assertEqual(seen_reqs[1].get_header("Authorization"), "Bearer tok-new")
+        sub.assert_not_called()
+
+        # 2. OpenAI api-key direct HTTPS to api.openai.com/v1/responses
+        openai_resp = json.dumps({
+            "output_text": '{"title":"Kurz"}',
+            "usage": {"input_tokens": 80, "output_tokens": 10},
+        })
+        with patch.object(worker, "secret", return_value="sk-openai"), \
+                patch.object(account.urllib.request, "urlopen", return_value=FakeResp(openai_resp)) as uo, \
+                patch.object(account.subprocess, "run") as sub:
+            out_api = account.prompt("api-key", "Titel?", model="gpt-5.4-mini")
+        self.assertEqual(out_api, '{"title":"Kurz"}')
+        self.assertEqual(account.last_prompt_transport(), "https")
+        self.assertEqual(uo.call_args.args[0].full_url, account.OPENAI_RESPONSES_URL)
+        sub.assert_not_called()
+
+        # 3. Gemini api-key direct HTTPS to generativelanguage.googleapis.com
+        gem_resp = json.dumps({
+            "candidates": [{"content": {"parts": [{"text": '{"suggestion":"Los"}'}]}}],
+            "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 8, "totalTokenCount": 58},
+        })
+        with patch.object(agy_login, "_load_acp_credentials", return_value=(None, None, "gk-test")), \
+                patch.object(agy_login.urllib.request, "urlopen", return_value=FakeResp(gem_resp)) as uo, \
+                patch.object(agy_login, "_local_acp") as acp:
+            out_gem = agy_login.prompt("gemini-api-key", "Vorschlag?", model="gemini-2.5-flash")
+        self.assertEqual(out_gem, '{"suggestion":"Los"}')
+        self.assertEqual(agy_login.last_prompt_transport(), "https")
+        self.assertEqual(agy_login.last_prompt_result()[0]["usage"]["totalTokens"], 58)
+        self.assertIn("gemini-2.5-flash:generateContent", uo.call_args.args[0].full_url)
+        acp.assert_not_called()

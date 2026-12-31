@@ -7149,6 +7149,9 @@ def _pick_router_auth(settings):
     return None
 
 
+_convenience_meta = threading.local()
+
+
 def convenience_prompt(auth, model, instruction, timeout):
     agent = AGENTS[auth]
     provider = {"codex": account, "antigravity": agy_login, "vibe": vibe_login}[agent]
@@ -7156,9 +7159,21 @@ def convenience_prompt(auth, model, instruction, timeout):
         model = model or convenience.CODEX_MODEL
         raw = provider.prompt(auth, instruction, timeout_seconds=timeout, model=model)
     else:
-        raw = provider.prompt(auth, instruction, timeout_seconds=timeout, model=model,
-                              fast=not model, strict=True)
+        kwargs = dict(timeout_seconds=timeout, model=model, fast=not model, strict=True)
+        if not model and auth in ("mistral", "mistral-api-key", "gemini-api-key"):
+            catalog_fn = cached_vibe_catalog if agent == "vibe" else cached_antigravity_catalog
+            choices, _ = catalog_fn(auth)
+            hint = convenience.fast_model(agent, choices)
+            if hint:
+                kwargs["direct_model"] = hint
+        raw = provider.prompt(auth, instruction, **kwargs)
     result, used_model = provider.last_prompt_result() or ({}, model)
+    transport = (
+        provider.last_prompt_transport()
+        if callable(getattr(provider, "last_prompt_transport", None))
+        else None
+    )
+    _convenience_meta.last = dict(auth=auth, model=used_model or model, transport=transport)
     return raw, used_model or model, result
 
 
@@ -7669,6 +7684,7 @@ def _schedule_turn_meta(p, pid, chat_id, last_prompt, answer_text, want_name):
     def _run():
         t0 = time.monotonic()
         ok = False
+        _convenience_meta.last = None
         try:
             try:
                 raw = chat_convenience_prompt(proj_snap, chat_id, instruction, purpose)
@@ -7677,11 +7693,15 @@ def _schedule_turn_meta(p, pid, chat_id, last_prompt, answer_text, want_name):
             except Exception:
                 name, suggestion = None, None  # Keep the completed turn even if metadata generation fails.
             ms = (time.monotonic() - t0) * 1000.0
+            meta_info = getattr(_convenience_meta, "last", None) or {}
             if ms >= 200 or not ok:
                 _perf_log(
                     "turn_meta",
                     chat=_quota_chat_tag(pid, chat_id),
                     purpose=purpose,
+                    auth=meta_info.get("auth"),
+                    model=meta_info.get("model"),
+                    transport=meta_info.get("transport"),
                     ms=ms,
                     ok=ok,
                 )

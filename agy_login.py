@@ -11,10 +11,26 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import account
 import convenience
 import worker
+
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+_GEMINI_MODEL_RE = re.compile(r"^gemini-[A-Za-z0-9._-]+$")
+
+
+def _log_cli_timing(op, ms, ok, **extra):
+    if ms >= 200 or not ok:
+        row = {"kind": "cli_timing", "op": op, "ms": round(ms, 1), "ok": ok}
+        for k, v in extra.items():
+            if v is not None:
+                row[k] = v
+        print("perf_timing " + json.dumps(row, separators=(",", ":")), flush=True)
 
 lock = threading.RLock()
 limits_lock = threading.Lock()
@@ -432,40 +448,133 @@ def last_prompt_result():
     return getattr(_prompt_meta, "last_result", None)
 
 
-def prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None, strict=False):
+def last_prompt_transport():
+    return getattr(_prompt_meta, "last_transport", None)
+
+
+def _normalize_gemini_usage(raw_usage):
+    if not isinstance(raw_usage, dict):
+        return {}
+    inp = raw_usage.get("promptTokenCount")
+    out = raw_usage.get("candidatesTokenCount")
+    if type(inp) is not int or type(out) is not int:
+        return {}
+    cached = raw_usage.get("cachedContentTokenCount", 0)
+    if type(cached) is not int or cached < 0:
+        cached = 0
+    thought = raw_usage.get("thoughtsTokenCount", 0)
+    tot = raw_usage.get("totalTokenCount")
+    if type(tot) is not int or tot < inp + out:
+        tot = inp + out + (thought if type(thought) is int and thought > 0 else 0)
+    usage_obj = dict(
+        inputTokens=inp,
+        outputTokens=out,
+        totalTokens=tot,
+        cachedReadTokens=cached,
+    )
+    if type(thought) is int and thought > 0:
+        usage_obj["thoughtTokens"] = thought
+    return {"usage": usage_obj}
+
+
+def _prompt_https_gemini(api_key, model, instruction, timeout_seconds):
+    model_name = model.strip() if isinstance(model, str) else ""
+    if not api_key or not model_name or not _GEMINI_MODEL_RE.fullmatch(model_name):
+        return None
+    url = f"{GEMINI_API_BASE}/{urllib.parse.quote(model_name, safe='')}:generateContent"
+    body = json.dumps({
+        "contents": [{"role": "user", "parts": [{"text": instruction}]}],
+        "generationConfig": {"temperature": 0.2},
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    t_req = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        with contextlib.suppress(Exception):
+            exc.close()
+        _log_cli_timing("gemini_prompt_https", (time.monotonic() - t_req) * 1000.0, False, status=code)
+        return None
+    except Exception as exc:
+        _log_cli_timing("gemini_prompt_https", (time.monotonic() - t_req) * 1000.0, False, err=type(exc).__name__)
+        return None
+    candidates = data.get("candidates") if isinstance(data, dict) else None
+    if not isinstance(candidates, list) or not candidates:
+        return None
+    parts = ((candidates[0] or {}).get("content") or {}).get("parts") or []
+    text = "".join(
+        part.get("text", "")
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str) and not part.get("thought")
+    ).strip()
+    if not text:
+        return None
+    return text, _normalize_gemini_usage(data.get("usageMetadata")), model_name
+
+
+def prompt(auth, instruction, timeout_seconds=45, *, fast=False, model=None, strict=False, direct_model=None):
     """Run a one-shot, tool-free Antigravity prompt locally on the controller."""
     _prompt_meta.last_result = None
+    _prompt_meta.last_transport = None
     token_mode, token_bytes, api_key = _load_acp_credentials(auth)
+    target_direct = model or direct_model
+    if auth == "gemini-api-key" and api_key and target_direct:
+        t0 = time.monotonic()
+        direct = _prompt_https_gemini(api_key, target_direct, instruction, timeout_seconds)
+        if direct is not None:
+            text, meta, used_model = direct
+            _prompt_meta.last_result = (meta, used_model)
+            _prompt_meta.last_transport = "https"
+            _log_cli_timing("gemini_prompt_https", (time.monotonic() - t0) * 1000.0, True)
+            return text
+    t_cli0 = time.monotonic()
+    ok = False
     chunks = []
-    with _local_acp(auth, token_mode, token_bytes, api_key, timeout_seconds) as (proc, session):
-        sid = session.get("sessionId")
-        if not sid:
-            raise RuntimeError("Antigravity ACP missing sessionId")
-        req_id = 4
-        model_name, req_id = convenience.configure_acp(
-            "antigravity", _acp_rpc, proc, session, req_id, model=model, fast=fast, strict=strict,
-        )
+    try:
+        with _local_acp(auth, token_mode, token_bytes, api_key, timeout_seconds) as (proc, session):
+            sid = session.get("sessionId")
+            if not sid:
+                raise RuntimeError("Antigravity ACP missing sessionId")
+            req_id = 4
+            model_name, req_id = convenience.configure_acp(
+                "antigravity", _acp_rpc, proc, session, req_id, model=model, fast=fast, strict=strict,
+            )
 
-        def collect(params):
-            if params.get("sessionId") != sid:
-                return
-            update = params.get("update")
-            if isinstance(update, dict) and update.get("sessionUpdate") == "agent_message_chunk":
-                content = update.get("content")
-                if isinstance(content, dict) and isinstance(content.get("text"), str):
-                    chunks.append(content["text"])
+            def collect(params):
+                if params.get("sessionId") != sid:
+                    return
+                update = params.get("update")
+                if isinstance(update, dict) and update.get("sessionUpdate") == "agent_message_chunk":
+                    content = update.get("content")
+                    if isinstance(content, dict) and isinstance(content.get("text"), str):
+                        chunks.append(content["text"])
 
-        result = _acp_rpc(
-            proc,
-            req_id,
-            "session/prompt",
-            {"sessionId": sid, "prompt": [{"type": "text", "text": instruction}]},
-            on_update=collect,
-        )
-        _prompt_meta.last_result = (result, model_name)
-        if result.get("stopReason") != "end_turn":
-            raise RuntimeError("Antigravity prompt did not complete")
-    text = "".join(chunks).strip()
-    if not text:
-        raise RuntimeError("Antigravity prompt returned empty output")
-    return text
+            result = _acp_rpc(
+                proc,
+                req_id,
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "text", "text": instruction}]},
+                on_update=collect,
+            )
+            _prompt_meta.last_result = (result, model_name)
+            _prompt_meta.last_transport = "cli"
+            if result.get("stopReason") != "end_turn":
+                raise RuntimeError("Antigravity prompt did not complete")
+        text = "".join(chunks).strip()
+        if not text:
+            raise RuntimeError("Antigravity prompt returned empty output")
+        ok = True
+        return text
+    finally:
+        _log_cli_timing("agy_prompt_cli", (time.monotonic() - t_cli0) * 1000.0, ok)

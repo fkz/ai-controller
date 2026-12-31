@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import worker
 
 lock = threading.RLock()
@@ -19,6 +21,11 @@ limits_lock = threading.Lock()
 pending = None
 failure = False
 ACCESS_REFRESH_LEEWAY = 300
+CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
+OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
+_CONVENIENCE_INSTRUCTIONS = (
+    "You are a concise assistant. Follow the user's instructions exactly without using any tools."
+)
 
 
 def _jwt_exp(token):
@@ -36,9 +43,12 @@ def _jwt_exp(token):
         return None
 
 
-def _log_cli_timing(op, ms, ok):
+def _log_cli_timing(op, ms, ok, **extra):
     if ms >= 200 or not ok:
         row = {"kind": "cli_timing", "op": op, "ms": round(ms, 1), "ok": ok}
+        for k, v in extra.items():
+            if v is not None:
+                row[k] = v
         print("perf_timing " + json.dumps(row, separators=(",", ":")), flush=True)
 
 PLAN_NAMES = {
@@ -428,6 +438,198 @@ def last_prompt_result():
     return getattr(_prompt_meta, "last_result", None)
 
 
+def last_prompt_transport():
+    return getattr(_prompt_meta, "last_transport", None)
+
+
+def _normalize_responses_usage(raw_usage):
+    if not isinstance(raw_usage, dict):
+        return {}
+    inp = raw_usage.get("input_tokens")
+    out = raw_usage.get("output_tokens")
+    if type(inp) is not int or type(out) is not int:
+        return {}
+    details = raw_usage.get("input_tokens_details") or {}
+    cached = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
+    if type(cached) is not int or cached < 0:
+        cached = 0
+    out_details = raw_usage.get("output_tokens_details") or {}
+    reasoning = out_details.get("reasoning_tokens", 0) if isinstance(out_details, dict) else 0
+    usage_obj = dict(
+        inputTokens=inp,
+        outputTokens=out,
+        totalTokens=inp + out,
+        cachedReadTokens=cached,
+    )
+    if type(reasoning) is int and reasoning > 0:
+        usage_obj["thoughtTokens"] = reasoning
+    return {"usage": usage_obj}
+
+
+def _extract_responses_text(obj):
+    if not isinstance(obj, dict):
+        return ""
+    direct = obj.get("output_text")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    parts = []
+    for item in obj.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        for content in item.get("content") or []:
+            if isinstance(content, dict):
+                txt = content.get("text")
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+    return "".join(parts).strip()
+
+
+def _parse_responses_sse(raw_bytes):
+    deltas = []
+    final_response = None
+    for raw_line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        etype = event.get("type")
+        if etype == "response.output_text.delta":
+            delta = event.get("delta")
+            if isinstance(delta, str):
+                deltas.append(delta)
+        elif etype in ("response.completed", "response.done"):
+            resp_obj = event.get("response")
+            if isinstance(resp_obj, dict):
+                final_response = resp_obj
+    text = "".join(deltas).strip()
+    if not text and final_response:
+        text = _extract_responses_text(final_response)
+    meta = _normalize_responses_usage((final_response or {}).get("usage"))
+    return text, meta
+
+
+def _prompt_https(auth, instruction, model, timeout_seconds, *, auth_payload=None, api_key=None):
+    model_name = model.strip() if isinstance(model, str) else ""
+    if not model_name:
+        return None
+    if auth == "chatgpt":
+        def _send_codex(raw_auth):
+            try:
+                parsed = json.loads(raw_auth)
+            except (TypeError, ValueError):
+                return None
+            tokens = parsed.get("tokens") if isinstance(parsed, dict) else None
+            if not isinstance(tokens, dict):
+                return None
+            tok = tokens.get("access_token")
+            acct_id = tokens.get("account_id")
+            if not isinstance(tok, str) or not tok or not isinstance(acct_id, str) or not acct_id:
+                return None
+            body = json.dumps({
+                "model": model_name,
+                "instructions": _CONVENIENCE_INSTRUCTIONS,
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": instruction}]}],
+                "tools": [],
+                "tool_choice": "none",
+                "parallel_tool_calls": False,
+                "reasoning": {"effort": "low"},
+                "store": False,
+                "stream": True,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                CODEX_RESPONSES_URL,
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "ChatGPT-Account-Id": acct_id,
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                    "originator": "codex_cli_rs",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+                raw = resp.read()
+            text, meta = _parse_responses_sse(raw)
+            return (text, meta) if text else None
+
+        t_req = time.monotonic()
+        try:
+            return _send_codex(auth_payload)
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            with contextlib.suppress(Exception):
+                exc.close()
+            if code == 401:
+                try:
+                    refreshed = access(force_refresh=True)
+                    return _send_codex(refreshed)
+                except urllib.error.HTTPError as exc2:
+                    code = exc2.code
+                    with contextlib.suppress(Exception):
+                        exc2.close()
+                except Exception as exc2:
+                    _log_cli_timing(
+                        "codex_prompt_https", (time.monotonic() - t_req) * 1000.0, False, err=type(exc2).__name__
+                    )
+                    return None
+            _log_cli_timing("codex_prompt_https", (time.monotonic() - t_req) * 1000.0, False, status=code)
+            return None
+        except Exception as exc:
+            _log_cli_timing(
+                "codex_prompt_https", (time.monotonic() - t_req) * 1000.0, False, err=type(exc).__name__
+            )
+            return None
+
+    if auth == "api-key" and api_key:
+        t_req = time.monotonic()
+        body = json.dumps({
+            "model": model_name,
+            "instructions": _CONVENIENCE_INSTRUCTIONS,
+            "input": instruction,
+            "tools": [],
+            "reasoning": {"effort": "low"},
+            "store": False,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            OPENAI_RESPONSES_URL,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            with contextlib.suppress(Exception):
+                exc.close()
+            _log_cli_timing("codex_prompt_https", (time.monotonic() - t_req) * 1000.0, False, status=code)
+            return None
+        except Exception as exc:
+            _log_cli_timing(
+                "codex_prompt_https", (time.monotonic() - t_req) * 1000.0, False, err=type(exc).__name__
+            )
+            return None
+        text = _extract_responses_text(data)
+        if not text:
+            return None
+        return text, _normalize_responses_usage(data.get("usage"))
+    return None
+
+
 def _exec_usage(stdout):
     for line in stdout.splitlines():
         try:
@@ -449,6 +651,7 @@ def _exec_usage(stdout):
 def prompt(auth, instruction, timeout_seconds=45, *, model=None):
     """Run a one-shot, tool-free Codex prompt locally on the controller."""
     _prompt_meta.last_result = None
+    _prompt_meta.last_transport = None
     if auth not in ("chatgpt", "api-key"):
         raise ValueError("Invalid Codex auth")
     api_key = None
@@ -457,6 +660,18 @@ def prompt(auth, instruction, timeout_seconds=45, *, model=None):
     else:
         api_key = worker.secret("openai")
         auth_payload = json.dumps({"OPENAI_API_KEY": api_key})
+    t0 = time.monotonic()
+    direct = _prompt_https(
+        auth, instruction, model, timeout_seconds, auth_payload=auth_payload, api_key=api_key
+    )
+    if direct is not None:
+        text, meta = direct
+        _prompt_meta.last_result = (meta, model)
+        _prompt_meta.last_transport = "https"
+        _log_cli_timing("codex_prompt_https", (time.monotonic() - t0) * 1000.0, True)
+        return text
+    t_cli0 = time.monotonic()
+    ok = False
     with tempfile.TemporaryDirectory() as tmp:
         os.chmod(tmp, 0o700)
         tmp_path = Path(tmp)
@@ -511,19 +726,24 @@ def prompt(auth, instruction, timeout_seconds=45, *, model=None):
         if isinstance(model, str) and model.strip():
             cmd.extend(["-m", model.strip()])
         cmd.extend(["-o", str(out_file), "-"])
-        proc = subprocess.run(
-            cmd,
-            input=instruction,
-            env=env,
-            cwd=work_dir,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-        )
-        text = out_file.read_text(encoding="utf-8").strip() if out_file.is_file() else ""
-        if proc.returncode != 0:
-            raise RuntimeError(f"Codex prompt failed ({proc.returncode})")
-        _prompt_meta.last_result = (_exec_usage(proc.stdout or ""), model)
-        if not text:
-            raise RuntimeError("Codex prompt returned empty output")
-        return text
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=instruction,
+                env=env,
+                cwd=work_dir,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+            text = out_file.read_text(encoding="utf-8").strip() if out_file.is_file() else ""
+            if proc.returncode != 0:
+                raise RuntimeError(f"Codex prompt failed ({proc.returncode})")
+            _prompt_meta.last_result = (_exec_usage(proc.stdout or ""), model)
+            _prompt_meta.last_transport = "cli"
+            if not text:
+                raise RuntimeError("Codex prompt returned empty output")
+            ok = True
+            return text
+        finally:
+            _log_cli_timing("codex_prompt_cli", (time.monotonic() - t_cli0) * 1000.0, ok)

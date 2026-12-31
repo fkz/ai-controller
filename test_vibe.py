@@ -347,6 +347,53 @@ class VibeLoginTests(unittest.TestCase):
         self.assertEqual(lim2["groups"][0]["windows"][0]["usedPercent"], 25)
         self.assertEqual(lim2["groups"][0]["windows"][1]["usedPercent"], 55)
 
+    def test_direct_https_prompt_and_limits_skip_vibe_acp(self):
+        class FakeResp:
+            def __init__(self, obj):
+                self._raw = json.dumps(obj).encode("utf-8")
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        # Direct HTTPS prompt for Mistral OAuth (OIDC token) skips _local_acp
+        vibe_login.home().mkdir(parents=True, exist_ok=True)
+        (vibe_login.home() / "oidc_tokens.json").write_text(
+            json.dumps({"entries": {"default": json.dumps({"access_token": "oidc-tok-1"})}}),
+            encoding="utf-8",
+        )
+        reply = {
+            "model": "mistral-small-latest",
+            "choices": [{"message": {"content": '{"suggestion":"Weiter"}'}}],
+            "usage": {"prompt_tokens": 90, "completion_tokens": 12, "total_tokens": 102},
+        }
+        with patch.object(vibe_login.urllib.request, "urlopen", return_value=FakeResp(reply)) as uo, \
+                patch.object(vibe_login, "_local_acp") as acp:
+            out = vibe_login.prompt("mistral", "Test?", fast=True, direct_model="mistral-small-latest")
+        self.assertEqual(out, '{"suggestion":"Weiter"}')
+        self.assertEqual(vibe_login.last_prompt_transport(), "https")
+        self.assertEqual(vibe_login.last_prompt_result()[0]["usage"]["totalTokens"], 102)
+        self.assertEqual(uo.call_args.args[0].get_header("Authorization"), "Bearer oidc-tok-1")
+        acp.assert_not_called()
+
+        # HTTPS-first limits() skips _local_acp when billing API succeeds
+        with patch.object(
+            vibe_login,
+            "_fetch_billing_json",
+            side_effect=lambda path, bearer: (
+                {"plan_name": "PRO", "vibe_payg_enabled": True}
+                if "subscription" in path
+                else {"vibe_budget": {"included": True, "usage_percentage": 33.0, "windows": []}}
+            ),
+        ), patch.object(vibe_login, "_local_acp") as acp:
+            lim = vibe_login.limits()
+        self.assertEqual(lim["state"], "connected")
+        self.assertEqual(lim["plan"], "Pro")
+        self.assertEqual(lim["groups"][0]["windows"][0]["usedPercent"], 33)
+        acp.assert_not_called()
+
 
 class VibeWorkerTests(unittest.TestCase):
     def test_connect_builds_per_chat_vibe_home_and_cleanup_for_both_auths(self):
