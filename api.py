@@ -2699,7 +2699,7 @@ def _pure_terminal_delta(e):
     return e.get("toolCallId"), data
 
 
-COMPACT_TOOL_TEXT_LIMIT = 65536
+COMPACT_TOOL_TEXT_LIMIT = 16384
 COMPACT_TOOL_ELLIPSIS = "\n… [gekürzt für schnelles Laden] …\n"
 
 
@@ -2750,6 +2750,32 @@ def _trim_compact_field(value, limit=COMPACT_TOOL_TEXT_LIMIT):
     return trimmed
 
 
+def _has_compact_content_text(content):
+    if not isinstance(content, list):
+        return False
+    for item in content:
+        if not isinstance(item, dict) or item.get("type") == "terminal":
+            continue
+        inner = item.get("content")
+        if isinstance(inner, dict) and isinstance(inner.get("text"), str) and inner["text"].strip():
+            return True
+        for key in ("text", "oldText", "newText"):
+            val = item.get(key)
+            if isinstance(val, str) and val.strip():
+                return True
+    return False
+
+
+def _drop_redundant_raw_output(e, seen_terminal_tools):
+    if e.get("sessionUpdate") not in ("tool_call", "tool_call_update"):
+        return
+    if e.get("rawOutput") is None:
+        return
+    tid = e.get("toolCallId")
+    if _has_compact_content_text(e.get("content")) or (tid and tid in seen_terminal_tools):
+        e.pop("rawOutput", None)
+
+
 def _trim_compact_event(e, limit=COMPACT_TOOL_TEXT_LIMIT):
     update = e.get("sessionUpdate")
     if update in ("tool_call", "tool_call_update"):
@@ -2770,10 +2796,7 @@ def _trim_compact_event(e, limit=COMPACT_TOOL_TEXT_LIMIT):
                         item[key] = _trim_compact_text(item[key], limit)
         meta = e.get("_meta")
         if isinstance(meta, dict):
-            for key in ("terminal_output_delta", "terminal_output"):
-                block = meta.get(key)
-                if isinstance(block, dict) and isinstance(block.get("data"), str):
-                    block["data"] = _trim_compact_text(block["data"], limit)
+            e["_meta"] = _trim_compact_value(meta, limit)
 
 
 def compact_history(p, chat_id, after=None):
@@ -2795,6 +2818,7 @@ def compact_history(p, chat_id, after=None):
             (p["id"], chat_id, min_seq, *HISTORY_IGNORED_UPDATES),
         ).fetchall()
     events = []
+    seen_terminal_tools = set()
     buf_kind = None
     buf_tool_id = None
     buf_parts = []
@@ -2841,6 +2865,8 @@ def compact_history(p, chat_id, after=None):
             continue
         term = _pure_terminal_delta(e)
         if term is not None:
+            if term[0] and term[1]:
+                seen_terminal_tools.add(term[0])
             if buf_kind == "term" and buf_tool_id == term[0]:
                 buf_parts.append(term[1])
                 events[-1]["seq"] = seq
@@ -2852,6 +2878,15 @@ def compact_history(p, chat_id, after=None):
             buf_parts = [term[1]]
             continue
         flush_buf()
+        if e.get("sessionUpdate") in ("tool_call", "tool_call_update"):
+            meta = e.get("_meta")
+            tid = e.get("toolCallId")
+            if tid and isinstance(meta, dict):
+                for key in ("terminal_output_delta", "terminal_output"):
+                    block = meta.get(key)
+                    if isinstance(block, dict) and isinstance(block.get("data"), str) and block["data"]:
+                        seen_terminal_tools.add(tid)
+            _drop_redundant_raw_output(e, seen_terminal_tools)
         if len(body) > COMPACT_TOOL_TEXT_LIMIT:
             _trim_compact_event(e)
         events.append(dict(seq=seq, time=ts, event=e, chatId=cid))

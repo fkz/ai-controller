@@ -6237,8 +6237,9 @@ class PerformanceAndLoggingTests(unittest.TestCase):
         p = dict(id="compact-cap", name="CompactCap", chats={})
         api.save(p, "off")
         limit = api.COMPACT_TOOL_TEXT_LIMIT
+        self.assertEqual(limit, 16384)
         huge_prose = "A" * (limit + 5000)
-        huge_out = "HEAD-OUT-" + ("x" * (limit * 2)) + "-TAIL-OUT"
+        huge_out = "HEAD-OUT-" + ("x" * (limit * 20)) + "-TAIL-OUT"
         huge_in = "HEAD-IN-" + ("y" * (limit * 2)) + "-TAIL-IN"
         huge_term_chunk = "z" * (limit // 2 + 5000)
         huge_script_out = "SCRIPT-HEAD-" + ("s" * (limit * 2)) + "-SCRIPT-TAIL"
@@ -6250,12 +6251,20 @@ class PerformanceAndLoggingTests(unittest.TestCase):
             "title": "big-tool",
             "rawInput": {"Path": "big.txt", "Content": huge_in},
         }, "main")
+        # Both content text and rawOutput present -> rawOutput is redundant and dropped in compact view.
         api.event(p, {
             "sessionUpdate": "tool_call_update",
             "toolCallId": "t1",
             "rawOutput": huge_out,
             "content": [{"type": "content", "content": {"type": "text", "text": huge_out}}],
         }, "main")
+        # rawOutput-only event (no content) -> rawOutput is kept and capped.
+        api.event(p, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1b",
+            "rawOutput": huge_out,
+        }, "main")
+        # Terminal deltas + completion event repeating rawOutput -> deltas capped, duplicate rawOutput dropped.
         api.event(p, {
             "sessionUpdate": "tool_call_update",
             "toolCallId": "t2",
@@ -6267,6 +6276,19 @@ class PerformanceAndLoggingTests(unittest.TestCase):
             "_meta": {"terminal_output_delta": {"data": huge_term_chunk + "-END"}},
         }, "main")
         api.event(p, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t2",
+            "status": "completed",
+            "rawOutput": "duplicate terminal output",
+        }, "main")
+        # Terminal reference without terminal deltas -> rawOutput fallback is preserved.
+        api.event(p, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t3",
+            "content": [{"type": "terminal", "terminalId": "exec-3"}],
+            "rawOutput": "fallback-only",
+        }, "main")
+        api.event(p, {
             "scriptRun": {"name": "logs", "stdout": huge_script_out, "stderr": "", "exitCode": 0},
         }, "main")
         api.event(p, {
@@ -6276,28 +6298,35 @@ class PerformanceAndLoggingTests(unittest.TestCase):
 
         comp = api.compact_history(p, "main")
         evs = [row["event"] for row in comp["events"]]
-        self.assertEqual(len(evs), 6)
+        self.assertEqual(len(evs), 9)
         # Tool rawInput preserves dict structure while trimming huge string fields.
         self.assertEqual(evs[1]["rawInput"]["Path"], "big.txt")
         self.assertLessEqual(len(evs[1]["rawInput"]["Content"]), limit)
         self.assertTrue(evs[1]["rawInput"]["Content"].startswith("HEAD-IN-"))
         self.assertTrue(evs[1]["rawInput"]["Content"].endswith("-TAIL-IN"))
-        # Tool rawOutput and content.text are capped with ellipsis marker.
-        self.assertLessEqual(len(evs[2]["rawOutput"]), limit)
-        self.assertIn("gekürzt", evs[2]["rawOutput"])
+        # Redundant rawOutput dropped when content has visible text; content.text capped.
+        self.assertNotIn("rawOutput", evs[2])
         self.assertLessEqual(len(evs[2]["content"][0]["content"]["text"]), limit)
+        self.assertIn("gekürzt", evs[2]["content"][0]["content"]["text"])
+        # rawOutput-only event keeps capped rawOutput.
+        self.assertLessEqual(len(evs[3]["rawOutput"]), limit)
+        self.assertIn("gekürzt", evs[3]["rawOutput"])
         # Coalesced terminal_output_delta is capped cleanly keeping head and tail.
-        term_data = evs[3]["_meta"]["terminal_output_delta"]["data"]
+        term_data = evs[4]["_meta"]["terminal_output_delta"]["data"]
         self.assertLessEqual(len(term_data), limit)
         self.assertTrue(term_data.startswith("START-"))
         self.assertTrue(term_data.endswith("-END"))
+        # Duplicate rawOutput on terminal completion is dropped.
+        self.assertNotIn("rawOutput", evs[5])
+        # Terminal reference without deltas preserves fallback rawOutput.
+        self.assertEqual(evs[6]["rawOutput"], "fallback-only")
         # scriptRun stdout is capped cleanly.
-        sr_out = evs[4]["scriptRun"]["stdout"]
+        sr_out = evs[7]["scriptRun"]["stdout"]
         self.assertLessEqual(len(sr_out), limit)
         self.assertTrue(sr_out.startswith("SCRIPT-HEAD-"))
         self.assertTrue(sr_out.endswith("-SCRIPT-TAIL"))
         # Assistant prose is NEVER truncated.
-        self.assertEqual(evs[5]["content"]["text"], huge_prose)
+        self.assertEqual(evs[8]["content"]["text"], huge_prose)
 
         # Raw non-compact history retains full un-truncated tool output.
         raw_evs = [row["event"] for row in api.history(p, "main")]
