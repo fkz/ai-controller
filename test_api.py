@@ -6493,7 +6493,15 @@ class PerformanceAndLoggingTests(unittest.TestCase):
                 ["initialize", "session/new", "session/prompt"],
             )
 
-            # Turn 2: warm hit -> skips connect, initialize, and session/load!
+            # A usageCall event written by post-turn metadata (title/suggestion) MUST NOT
+            # invalidate warm reuse or leave a duplicate ACP process running!
+            api.event(
+                api.projects()["warm-proj"],
+                {"usageCall": True, "purpose": "suggestion", "auth": "mistral", "stopReason": "end_turn"},
+                "main",
+            )
+
+            # Turn 2: warm hit -> skips connect, initialize, and session/load even after usageCall!
             procs[0].sent.clear()
             r2 = api.chat(api.projects()["warm-proj"], "Hallo 2", chat_id="main")
             self.assertEqual(r2["stopReason"], "end_turn")
@@ -6539,6 +6547,26 @@ class PerformanceAndLoggingTests(unittest.TestCase):
                 if ev["event"].get("role") == "user"
             ]
             self.assertEqual(user_texts.count("Nach Abbruch"), 1)
+
+            # Turn 6: a real non-bookkeeping event (e.g. projectMove) forces cold reload AND
+            # synchronously closes the previous warm process BEFORE calling worker.connect()!
+            api.event(
+                api.projects()["warm-proj"],
+                {"projectMove": {"fromProjectName": "A", "toProjectName": "B"}},
+                "main",
+            )
+            closed_before_connect = []
+            orig_connect = fake_connect
+
+            def checking_connect(*a, **kw):
+                closed_before_connect.append(procs[1]._closed)
+                return orig_connect(*a, **kw)
+
+            conn.side_effect = checking_connect
+            r6 = api.chat(api.projects()["warm-proj"], "Nach Move", model="gpt-5.4-mini", chat_id="main")
+            self.assertEqual(r6["stopReason"], "end_turn")
+            self.assertEqual(conn.call_count, 3)
+            self.assertEqual(closed_before_connect, [True])
 
             # Idle prune evicts and closes expired warm sessions.
             sess = api._warm_acp_pool[("warm-proj", "main")]

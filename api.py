@@ -1997,7 +1997,7 @@ def _take_warm_session(pid, chat_id, expected_key):
         or (time.monotonic() - sess.last_used) >= WARM_ACP_IDLE_SECONDS
         or sess.key != expected_key
     ):
-        _close_warm_session(sess, sync=False)
+        _close_warm_session(sess, sync=True)
         return None
     # Drain any stale notifications queued while idle; abort if EOF arrived.
     while True:
@@ -2006,7 +2006,7 @@ def _take_warm_session(pid, chat_id, expected_key):
         except queue.Empty:
             break
         if stray is None:
-            _close_warm_session(sess, sync=False)
+            _close_warm_session(sess, sync=True)
             return None
     return sess
 
@@ -7302,6 +7302,19 @@ def _agent_display_name(agent):
     return "Codex"
 
 
+def _has_handoff_events_after(pid, chat_id, after_seq):
+    """Return True if any non-bookkeeping events (excluding usageCall/vmEvent) exist after after_seq."""
+    with _read_db() as rdb:
+        row = rdb.execute(
+            "SELECT 1 FROM events WHERE project=? AND chat=? AND seq>? "
+            "AND json_extract(body, '$.usageCall') IS NULL "
+            "AND json_extract(body, '$.vmEvent') IS NULL "
+            "LIMIT 1",
+            (pid, chat_id, after_seq),
+        ).fetchone()
+    return row is not None
+
+
 def build_handoff_context(pid, cid, after_seq, target_agent, resumed=False, fallback_agent=None, recovery=False):
     with db_lock:
         rows = db.execute(
@@ -8563,11 +8576,16 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     def _run_attempt(attempt):
         nonlocal progress, user_recorded_once, recover_session, request_id, turn_had_usage_update
         warm_sess = None
+        need_handoff = bool(
+            saved_session_id
+            and prior_max_seq > saved_last_seq
+            and _has_handoff_events_after(pid, chat_id, saved_last_seq)
+        )
         if (
             attempt == 0
             and recover_session is None
             and saved_session_id
-            and prior_max_seq <= saved_last_seq
+            and not need_handoff
         ):
             warm_sess = _take_warm_session(pid, chat_id, _make_warm_key(saved_session_id))
 
@@ -8582,6 +8600,12 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             timing["acp_init_ms"] = 0.0
             timing["acp_session_ms"] = 0.0
         else:
+            # Never allow two live ACP processes for the same chat (e.g. Codex holds
+            # rollout/session state until the prior process exits cleanly).
+            close_warm_sessions(pid=pid, chat_id=chat_id, sync=True)
+            fork_meta = thread.get("fork")
+            if isinstance(fork_meta, dict) and fork_meta.get("sourceChatId"):
+                close_warm_sessions(pid=pid, chat_id=fork_meta["sourceChatId"], sync=True)
             mcp_hooks = [turn_mcp_callbacks]
 
             def _dispatch(cb_name, *args):
@@ -8936,6 +8960,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         final_stop_reason = None
         stopped = False
         clean_finish = False
+        retrying_cold = False
         teardown_ms = 0.0
         turn_id = alloc_id() if used_warm else 3
         keep_warm = False
@@ -9011,7 +9036,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     session = rpc(2, "session/load", dict(params, sessionId=saved_session_id))
                     thread["session"] = saved_session_id
                     resumed_session = True
-                    if prior_max_seq > saved_last_seq:
+                    if need_handoff:
                         handoff_prefix = build_handoff_context(
                             pid,
                             chat_id,
@@ -9304,6 +9329,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     or "Verbindung bei" in str(exc)
                 )
             ):
+                retrying_cold = True
                 return None, True
             raise
         finally:
@@ -9341,7 +9367,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 warm_sess.next_rpc_id = max(warm_sess.next_rpc_id, rpc_counter[0], turn_id + 1, 20)
                 _store_warm_session(warm_sess)
             else:
-                teardown_ms = _close_warm_session(warm_sess, sync=has_chat_secrets)
+                teardown_ms = _close_warm_session(warm_sess, sync=(has_chat_secrets or retrying_cold))
                 if has_chat_secrets:
                     with contextlib.suppress(Exception):
                         sync_chat_secrets(p, chat_id, clear=True)
@@ -10880,12 +10906,23 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    import signal
+
     init()
     server = ControllerServer(("127.0.0.1", 8765), Handler)
+
+    def _graceful_shutdown(_signum, _frame):
+        close_warm_sessions(sync=True)
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _graceful_shutdown)
     threading.Thread(target=monitor, daemon=True).start()
     threading.Thread(target=retention_monitor, daemon=True).start()
     threading.Thread(target=cron_monitor, daemon=True).start()
     threading.Thread(target=secret_expiry_monitor, daemon=True).start()
     threading.Thread(target=limits_monitor, daemon=True).start()
     threading.Thread(target=_warm_model_caches, daemon=True).start()
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        close_warm_sessions(sync=True)
