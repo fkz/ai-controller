@@ -1314,6 +1314,36 @@ def _historical_context_usage(pid, cid, model=None, auth=None):
     return _context_usage_from_row(row, model=model, auth=auth)
 
 
+_db_path = None
+
+
+@contextlib.contextmanager
+def _read_db():
+    """Open a short-lived WAL read-only SQLite connection so reads never wait on db_lock."""
+    path = _db_path
+    if path is None:
+        with db_lock:
+            yield db
+        return
+    ctx = getattr(_req_timing, "ctx", None)
+    t0 = time.monotonic()
+    conn = sqlite3.connect(
+        f"file:{urllib.parse.quote(str(path), safe='/')}?mode=ro",
+        uri=True,
+        check_same_thread=False,
+    )
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        yield conn
+    finally:
+        conn.close()
+        if ctx is not None:
+            ctx["db_hold_ms"] += (time.monotonic() - t0) * 1000.0
+            ctx["db_ops"] += 1
+
+
 def project_usage(p, chat_id=None, now=None):
     now = time.time() if now is None else now
     pid = p["id"]
@@ -1334,25 +1364,26 @@ def project_usage(p, chat_id=None, now=None):
 
     with db_lock:
         last_seq = sync_usage_index()
+    with _read_db() as rdb:
         if chat_id is None:
-            prompt_rows = db.execute(
+            prompt_rows = rdb.execute(
                 "SELECT seq, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json "
                 "FROM usage_prompts WHERE project=? ORDER BY seq",
                 (pid,),
             ).fetchall()
         else:
-            prompt_rows = db.execute(
+            prompt_rows = rdb.execute(
                 "SELECT seq, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json "
                 "FROM usage_prompts WHERE project=? AND chat=? ORDER BY seq",
                 (pid, chat_id),
             ).fetchall()
-        vm_rows = db.execute(
+        vm_rows = rdb.execute(
             "SELECT vm, start_at, end_at FROM usage_vms WHERE project=?",
             (pid,),
         ).fetchall()
         ctx_row = None
         if chat_id is not None and context_override is None:
-            ctx_row = db.execute(
+            ctx_row = rdb.execute(
                 "SELECT last_model, latest_update_used, latest_update_size, latest_update_seq, "
                 "latest_single_turn_tokens, latest_single_turn_seq "
                 "FROM usage_context WHERE project=? AND chat=?",
@@ -1414,14 +1445,15 @@ def project_prompt_detail(p, seq, chat_id=None):
     pid = p["id"]
     with db_lock:
         sync_usage_index()
+    with _read_db() as rdb:
         if chat_id is None:
-            row = db.execute(
+            row = rdb.execute(
                 "SELECT seq, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json "
                 "FROM usage_prompts WHERE project=? AND seq=?",
                 (pid, seq),
             ).fetchone()
         else:
-            row = db.execute(
+            row = rdb.execute(
                 "SELECT seq, chat, ts, model, auth, purpose, tool_calls, compacted, stop_reason, usage_json "
                 "FROM usage_prompts WHERE project=? AND chat=? AND seq=?",
                 (pid, chat_id, seq),
@@ -1441,7 +1473,7 @@ def project_prompt_detail(p, seq, chat_id=None):
             usage_json,
         ) = row
 
-        next_row = db.execute(
+        next_row = rdb.execute(
             "SELECT MIN(seq) FROM events "
             "WHERE project=? AND chat=? AND seq > ? "
             "AND (json_extract(body, '$.role') = 'user' "
@@ -1479,7 +1511,7 @@ def project_prompt_detail(p, seq, chat_id=None):
             if next_seq is not None
             else (pid, cid, prompt_seq, *ignored)
         )
-        raw_rows = db.execute(sql, params).fetchall()
+        raw_rows = rdb.execute(sql, params).fetchall()
 
     turn_events = []
     for r_seq, r_ts, body in raw_rows:
@@ -2405,7 +2437,8 @@ def _migrate_snapshot_files():
 
 
 def init():
-    global db, token, lock_file, _usage_synced_seq, _new_chat_settings_cache
+    global db, _db_path, token, lock_file, _usage_synced_seq, _new_chat_settings_cache
+    _db_path = None
     _usage_synced_seq = 0
     _new_chat_settings_cache = None
     _secret_expiry_wake.clear()
@@ -2429,7 +2462,8 @@ def init():
     token = key.read_text().strip()
     if not token:
         raise ValueError("Empty API token")
-    db = sqlite3.connect(worker.STATE / "projects.sqlite", check_same_thread=False)
+    _db_path = worker.STATE / "projects.sqlite"
+    db = sqlite3.connect(_db_path, check_same_thread=False)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA cache_size=-32000")
@@ -2670,16 +2704,16 @@ def save(p, status):
 
 
 def projects():
-    with db_lock:
-        rows = db.execute("SELECT id, body FROM projects").fetchall()
+    with _read_db() as rdb:
+        rows = rdb.execute("SELECT id, body FROM projects").fetchall()
     return {k: json.loads(v) for k, v in rows}
 
 
 def snapshot_files(pid, snap=None):
     if isinstance(snap, dict) and isinstance(snap.get("files"), dict):
         return snap["files"]
-    with db_lock:
-        row = db.execute(
+    with _read_db() as rdb:
+        row = rdb.execute(
             "SELECT files FROM project_snapshot_files WHERE project=?", (pid,)
         ).fetchone()
     if not row or not row[0]:
@@ -2739,14 +2773,14 @@ def _enrich_legacy_script_runs(pid, events):
             missing.append((item, sr))
     if not missing:
         return
-    with db_lock:
+    with _read_db() as rdb:
         for item, sr in missing:
             cid = item.get("chatId") or "main"
             ts = item.get("time")
             name = sr.get("name") or ""
             if not name or ts is None:
                 continue
-            row = db.execute(
+            row = rdb.execute(
                 """
                 SELECT id, stdout, stderr, truncated
                 FROM script_runs
@@ -2778,26 +2812,26 @@ def _enrich_legacy_script_runs(pid, events):
 
 
 def history(p, chat_id=None, after=None):
-    with db_lock:
+    with _read_db() as rdb:
         if chat_id is None:
             if after is None:
-                rows = db.execute(
+                rows = rdb.execute(
                     "SELECT seq,ts,body,chat FROM events WHERE project=? ORDER BY seq",
                     (p["id"],),
                 ).fetchall()
             else:
-                rows = db.execute(
+                rows = rdb.execute(
                     "SELECT seq,ts,body,chat FROM events WHERE project=? AND seq>? ORDER BY seq",
                     (p["id"], after),
                 ).fetchall()
         else:
             if after is None:
-                rows = db.execute(
+                rows = rdb.execute(
                     "SELECT seq,ts,body,chat FROM events WHERE project=? AND chat=? ORDER BY seq",
                     (p["id"], chat_id),
                 ).fetchall()
             else:
-                rows = db.execute(
+                rows = rdb.execute(
                     "SELECT seq,ts,body,chat FROM events WHERE project=? AND chat=? AND seq>? ORDER BY seq",
                     (p["id"], chat_id, after),
                 ).fetchall()
@@ -2966,14 +3000,14 @@ def _trim_compact_event(e, limit=COMPACT_TOOL_TEXT_LIMIT):
 
 def compact_history(p, chat_id, after=None):
     min_seq = 0 if after is None else after
-    with db_lock:
-        max_row = db.execute(
+    with _read_db() as rdb:
+        max_row = rdb.execute(
             "SELECT MAX(seq) FROM events WHERE project=? AND chat=?",
             (p["id"], chat_id),
         ).fetchone()
         max_seq = max(min_seq, max_row[0] or 0)
         placeholders = ",".join("?" for _ in HISTORY_IGNORED_UPDATES)
-        raw_rows = db.execute(
+        raw_rows = rdb.execute(
             f"""
             SELECT seq, ts, body, chat FROM events
             WHERE project=? AND chat=? AND seq>?
@@ -5005,8 +5039,8 @@ def list_script_runs(*, project_id=None, originating_chat=None, script_name=None
         params.append(job_name)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     project_names = {pid: p["name"] for pid, p in projects().items()}
-    with db_lock:
-        rows = db.execute(
+    with _read_db() as rdb:
+        rows = rdb.execute(
             f"""
             SELECT id, script, job, source, project, chat, target, args,
                    started_at, finished_at, duration_ms, exit_code, timed_out,
@@ -5023,8 +5057,8 @@ def list_script_runs(*, project_id=None, originating_chat=None, script_name=None
 
 def _latest_run_summary_by_col(col):
     assert col in ("script", "job")
-    with db_lock:
-        rows = db.execute(
+    with _read_db() as rdb:
+        rows = rdb.execute(
             f"""
             SELECT r.{col}, r.id, r.started_at, r.finished_at, r.duration_ms,
                    r.exit_code, r.timed_out, r.status, r.source, r.error, r.triggers

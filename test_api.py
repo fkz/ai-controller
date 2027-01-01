@@ -6546,3 +6546,34 @@ class PerformanceAndLoggingTests(unittest.TestCase):
             api._prune_warm_sessions()
             self.assertNotIn(("warm-proj", "main"), api._warm_acp_pool)
             self.assertTrue(sess.closed)
+
+    def test_wal_read_connections_do_not_block_on_db_lock(self):
+        p = dict(id="wal-read", name="WalRead", chats={}, snapshot={"path": "p", "files": {"a.txt": {"size": 1}}})
+        api.save(p, "off")
+        api.event(p, {"role": "user", "text": "Concurrent read"}, "main")
+
+        results = {}
+        err = []
+
+        def reader():
+            try:
+                results["projects"] = list(api.projects().keys())
+                results["files"] = api.snapshot_files("wal-read")
+                results["history"] = len(api.history(p, "main"))
+                results["compact"] = len(api.compact_history(p, "main")["events"])
+                results["runs"] = api.list_script_runs(project_id="wal-read")
+            except BaseException as exc:
+                err.append(exc)
+
+        with api.db_lock:
+            t = threading.Thread(target=reader, daemon=True)
+            t.start()
+            t.join(timeout=2.0)
+            self.assertFalse(t.is_alive(), "WAL read connection blocked on db_lock")
+
+        self.assertEqual(err, [])
+        self.assertIn("wal-read", results["projects"])
+        self.assertEqual(results["files"], {"a.txt": {"size": 1}})
+        self.assertEqual(results["history"], 1)
+        self.assertEqual(results["compact"], 1)
+        self.assertEqual(results["runs"], [])
