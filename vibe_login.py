@@ -30,6 +30,7 @@ failure = False
 CREDENTIAL_FILES = (".env", "oidc_tokens.json", "auth_mechanism.json")
 BILLING_BASE_URL = "https://api.mistral.ai/v1"
 CHAT_COMPLETIONS_URL = f"{BILLING_BASE_URL}/chat/completions"
+MODEL_CATALOG_URL = f"{BILLING_BASE_URL}/model-catalog?surface=vibe-code"
 
 
 def _log_cli_timing(op, ms, ok, **extra):
@@ -539,6 +540,62 @@ def _parse_config_values(config_options, option_id):
     return current if isinstance(current, str) and current else None, values
 
 
+def _fetch_models_https(bearer, timeout_seconds=10):
+    if not bearer:
+        return None
+    req = urllib.request.Request(
+        MODEL_CATALOG_URL,
+        headers={
+            "Authorization": f"Bearer {bearer}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=min(timeout_seconds, 15)) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        with contextlib.suppress(Exception):
+            exc.close()
+        _log_cli_timing("vibe_models_https", (time.monotonic() - t0) * 1000.0, False, status=code)
+        return None
+    except Exception as exc:
+        _log_cli_timing("vibe_models_https", (time.monotonic() - t0) * 1000.0, False, err=type(exc).__name__)
+        return None
+    raw_models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(raw_models, list):
+        return None
+    catalog = {}
+    for entry in raw_models:
+        if not isinstance(entry, dict):
+            continue
+        model_id = entry.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        provider = entry.get("provider")
+        if provider is not None and provider != "mistral":
+            continue
+        if entry.get("requires") is not None:
+            continue
+        caps = entry.get("capabilities")
+        if not isinstance(caps, dict) or not caps.get("function_calling"):
+            continue
+        params = entry.get("parameters") if isinstance(entry.get("parameters"), dict) else {}
+        reasoning = params.get("reasoning")
+        levels = []
+        if isinstance(reasoning, list):
+            for val in reasoning:
+                if isinstance(val, str) and val.strip():
+                    levels.append("off" if val == "none" else val.strip())
+        catalog[model_id.strip()] = levels
+    if not catalog:
+        return None
+    _log_cli_timing("vibe_models_https", (time.monotonic() - t0) * 1000.0, True)
+    return catalog
+
+
 def models(auth="mistral", timeout_seconds=30):
     """Discover Mistral Vibe models and thinking levels locally without provisioning a VM."""
     bundle, api_key = _load_acp_credentials(auth)
@@ -547,26 +604,29 @@ def models(auth="mistral", timeout_seconds=30):
             with lock:
                 if status()["state"] != "connected":
                     raise account.LoginRequired("Bitte Mistral Vibe anmelden.")
-        with _local_acp(auth, bundle, api_key, timeout_seconds) as (_proc, session):
-            config_options = session.get("configOptions") or []
-            model_opt = next(
-                (o for o in config_options if isinstance(o, dict) and o.get("id") == "model"),
-                {},
-            )
-            _, default_levels = _parse_config_values(config_options, "thinking")
-            catalog = {}
-            for item in model_opt.get("options") or []:
-                if not isinstance(item, dict):
-                    continue
-                val = item.get("value")
-                if not isinstance(val, str) or not val:
-                    continue
-                meta = item.get("_meta") or {}
-                item_levels = meta.get("thinking_levels")
-                if isinstance(item_levels, list) and all(isinstance(v, str) and v for v in item_levels):
-                    catalog[val] = list(item_levels)
-                else:
-                    catalog[val] = list(default_levels)
+        bearer = _resolve_direct_bearer(auth, bundle, api_key)
+        catalog = _fetch_models_https(bearer, timeout_seconds=timeout_seconds) if bearer else None
+        if catalog is None:
+            with _local_acp(auth, bundle, api_key, timeout_seconds) as (_proc, session):
+                config_options = session.get("configOptions") or []
+                model_opt = next(
+                    (o for o in config_options if isinstance(o, dict) and o.get("id") == "model"),
+                    {},
+                )
+                _, default_levels = _parse_config_values(config_options, "thinking")
+                catalog = {}
+                for item in model_opt.get("options") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    val = item.get("value")
+                    if not isinstance(val, str) or not val:
+                        continue
+                    meta = item.get("_meta") or {}
+                    item_levels = meta.get("thinking_levels")
+                    if isinstance(item_levels, list) and all(isinstance(v, str) and v for v in item_levels):
+                        catalog[val] = list(item_levels)
+                    else:
+                        catalog[val] = list(default_levels)
 
         if auth == "mistral":
             with lock:

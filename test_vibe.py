@@ -432,6 +432,55 @@ class VibeLoginTests(unittest.TestCase):
         self.assertEqual(lim["groups"][0]["windows"][0]["usedPercent"], 33)
         acp.assert_not_called()
 
+        # Direct HTTPS models() fetches /v1/model-catalog, filters non-tool/locked/foreign models,
+        # maps reasoning "none" -> "off", and skips _local_acp.
+        catalog_resp = {
+            "models": [
+                {
+                    "id": "mistral-5-0-flash",
+                    "label": "Mistral 5 Flash",
+                    "capabilities": {"function_calling": True, "vision": True},
+                    "parameters": {"reasoning": ["low", "high", "max"]},
+                },
+                {
+                    "id": "mistral-medium-3-5",
+                    "label": "Mistral Medium 3.5",
+                    "capabilities": {"function_calling": True},
+                    "parameters": {"reasoning": ["none", "high"]},
+                },
+                {
+                    "id": "locked-model",
+                    "label": "Locked",
+                    "capabilities": {"function_calling": True},
+                    "requires": {"plan": "enterprise"},
+                },
+                {
+                    "id": "no-tools-model",
+                    "label": "No Tools",
+                    "capabilities": {"function_calling": False},
+                },
+                {
+                    "id": "foreign-model",
+                    "label": "Foreign",
+                    "provider": "other",
+                    "capabilities": {"function_calling": True},
+                },
+            ]
+        }
+        with patch.object(vibe_login.urllib.request, "urlopen", return_value=FakeResp(catalog_resp)) as uo, \
+                patch.object(vibe_login, "_local_acp") as acp:
+            mods = vibe_login.models("mistral")
+        self.assertEqual(
+            mods,
+            {
+                "mistral-5-0-flash": ["low", "high", "max"],
+                "mistral-medium-3-5": ["off", "high"],
+            },
+        )
+        self.assertEqual(uo.call_args.args[0].full_url, vibe_login.MODEL_CATALOG_URL)
+        self.assertEqual(uo.call_args.args[0].get_header("Authorization"), "Bearer oidc-tok-1")
+        acp.assert_not_called()
+
 
 class VibeWorkerTests(unittest.TestCase):
     def test_connect_builds_per_chat_vibe_home_and_cleanup_for_both_auths(self):
