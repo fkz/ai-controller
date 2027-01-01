@@ -397,3 +397,37 @@ class CloudErrorParsing(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 503)
         self.assertEqual(ctx.exception.code, "")
         self.assertEqual(str(ctx.exception), "Hetzner HTTP 503: Service Unavailable")
+
+    def test_backup_uses_fast_pigz_or_gzip_level_1_and_valid_tgz(self):
+        import contextlib as _contextlib
+        import subprocess as _subprocess
+        import tarfile as _tarfile
+        from unittest.mock import MagicMock as _MagicMock
+
+        captured = []
+
+        @_contextlib.contextmanager
+        def fake_pipe(p, cmd, **pipes):
+            captured.append(cmd)
+            yield _MagicMock(stdout=io.BytesIO(b""))
+
+        with patch.object(worker, "worker_pipe", side_effect=fake_pipe):
+            with worker.backup(dict(id="demo", ip="1.2.3.4")):
+                pass
+        self.assertEqual(len(captured), 1)
+        self.assertIn("pigz -1", captured[0])
+        self.assertIn("gzip -1", captured[0])
+        self.assertIn('tar -I "$COMPRESS"', captured[0])
+
+        # Verify GNU tar -I 'gzip -1' produces a standard tarfile-readable gzip stream.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workspace").mkdir()
+            (root / "workspace" / "hello.txt").write_text("fast-compress")
+            out = _subprocess.check_output(
+                ["tar", "-I", "gzip -1", "-cf", "-", "workspace"],
+                cwd=root,
+            )
+            with _tarfile.open(fileobj=io.BytesIO(out), mode="r|gz") as archive:
+                names = [m.name for m in archive if m.isfile()]
+            self.assertEqual(names, ["workspace/hello.txt"])

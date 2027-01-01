@@ -36,7 +36,7 @@ let
         };
         users.users.runner.isNormalUser = true;
         environment.systemPackages = with pkgs; [
-          git python3 util-linux procps gnutar gzip nodejs_22 cli agy
+          git python3 util-linux procps gnutar gzip pigz nodejs_22 cli agy
           mistral_vibe
         ];
         systemd.tmpfiles.rules = [

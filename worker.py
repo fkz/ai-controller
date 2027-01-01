@@ -845,7 +845,12 @@ fi"""
         configure_ipv6(p)
     if archive:
         _report("unpack")
-        command = "cd /home/runner && runuser -u runner -- tar xzf - --no-same-owner"
+        command = (
+            "cd /home/runner && "
+            "if command -v pigz >/dev/null 2>&1; then "
+            "runuser -u runner -- tar -I 'pigz -d' -xf - --no-same-owner; "
+            "else runuser -u runner -- tar xzf - --no-same-owner; fi"
+        )
         with worker_pipe(p, command, stdin=subprocess.PIPE) as proc:
             with proc.stdin:
                 archive(proc.stdin)
@@ -889,7 +894,11 @@ if ! wait_for_exit; then
 fi
 cd /home/runner
 runuser -u runner -- mkdir -p worktrees .gemini .agy-chats .vibe-chats
-runuser -u runner -- tar --hard-dereference --exclude='.codex/auth.json*' --exclude='antigravity-oauth-token*' --exclude='.vibe-chats/*/.env*' --exclude='oidc_tokens*' --exclude='mcp_oauth_tokens*' --exclude='auth_mechanism.json' -czf - workspace worktrees .codex .gemini .agy-chats .vibe-chats"""
+COMPRESS='gzip -1'
+if command -v pigz >/dev/null 2>&1; then
+    COMPRESS='pigz -1'
+fi
+runuser -u runner -- tar -I "$COMPRESS" --hard-dereference --exclude='.codex/auth.json*' --exclude='antigravity-oauth-token*' --exclude='.vibe-chats/*/.env*' --exclude='oidc_tokens*' --exclude='mcp_oauth_tokens*' --exclude='auth_mechanism.json' -cf - workspace worktrees .codex .gemini .agy-chats .vibe-chats"""
     with worker_pipe(p, cmd, stdout=subprocess.PIPE) as proc:
         yield proc.stdout
 
