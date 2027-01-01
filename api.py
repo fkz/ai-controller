@@ -1833,6 +1833,170 @@ script_prompt_locks = {}
 title_regen_lock = threading.Lock()
 title_regen_active = set()
 mcp_server = mcp_secrets.SecretsMcpServer(VERSION)
+WARM_ACP_IDLE_SECONDS = 480
+WARM_ACP_MAX_SESSIONS = 8
+_warm_acp_lock = threading.Lock()
+_warm_acp_pool = {}
+
+
+class _WarmAcpSession:
+    def __init__(
+        self,
+        pid,
+        chat_id,
+        auth,
+        agent,
+        key,
+        proc,
+        incoming,
+        completed,
+        dead,
+        mcp_token,
+        mcp_remote_port,
+        mcp_local_port,
+        mcp_hooks,
+    ):
+        self.pid = pid
+        self.chat_id = chat_id
+        self.auth = auth
+        self.agent = agent
+        self.key = key
+        self.proc = proc
+        self.incoming = incoming
+        self.completed = completed
+        self.dead = dead
+        self.mcp_token = mcp_token
+        self.mcp_remote_port = mcp_remote_port
+        self.mcp_local_port = mcp_local_port
+        self.mcp_hooks = mcp_hooks
+        self.agent_caps = {}
+        self.supports_images = True
+        self.mcp_servers = []
+        self.initial_session = {}
+        self.session = {}
+        self.choices = []
+        self.discovered = {}
+        self.session_id = None
+        self.active_mode = None
+        self.next_rpc_id = 20
+        self.last_used = time.monotonic()
+        self.closed = False
+
+    def is_alive(self):
+        if self.closed or self.dead.is_set():
+            return False
+        poll = getattr(self.proc, "poll", None)
+        return poll() is None if callable(poll) else False
+
+
+def _close_warm_session(sess, *, sync=False):
+    if sess is None or sess.closed:
+        return 0.0
+    sess.closed = True
+    sess.mcp_hooks[0] = None
+    with contextlib.suppress(Exception):
+        mcp_server.unregister(sess.mcp_token)
+    with contextlib.suppress(BrokenPipeError, OSError):
+        sess.proc.stdin.close()
+
+    def _reap(p_ref, agent_name):
+        t0 = time.monotonic()
+        try:
+            p_ref.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(Exception):
+                p_ref.kill()
+                p_ref.wait()
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                p_ref.stdout.close()
+        ms = (time.monotonic() - t0) * 1000.0
+        if ms >= 500:
+            _perf_log("acp_teardown", agent=agent_name, ms=ms)
+        return ms
+
+    if sync:
+        return _reap(sess.proc, sess.agent)
+    threading.Thread(target=_reap, args=(sess.proc, sess.agent), daemon=True).start()
+    return 0.0
+
+
+def close_warm_sessions(*, pid=None, chat_id=None, auth=None, sync=False):
+    to_close = []
+    with _warm_acp_lock:
+        for k in list(_warm_acp_pool.keys()):
+            sess = _warm_acp_pool[k]
+            if pid is not None and sess.pid != pid:
+                continue
+            if chat_id is not None and sess.chat_id != chat_id:
+                continue
+            if auth is not None and sess.auth != auth:
+                continue
+            to_close.append(_warm_acp_pool.pop(k))
+    for sess in to_close:
+        _close_warm_session(sess, sync=sync)
+
+
+def _prune_warm_sessions(now=None):
+    now = time.monotonic() if now is None else now
+    to_close = []
+    with _warm_acp_lock:
+        for k in list(_warm_acp_pool.keys()):
+            sess = _warm_acp_pool[k]
+            if not sess.is_alive() or (now - sess.last_used) >= WARM_ACP_IDLE_SECONDS:
+                to_close.append(_warm_acp_pool.pop(k))
+        if len(_warm_acp_pool) > WARM_ACP_MAX_SESSIONS:
+            ordered = sorted(_warm_acp_pool.items(), key=lambda kv: kv[1].last_used)
+            for k, _ in ordered[: len(_warm_acp_pool) - WARM_ACP_MAX_SESSIONS]:
+                to_close.append(_warm_acp_pool.pop(k))
+    for sess in to_close:
+        _close_warm_session(sess, sync=False)
+
+
+def _take_warm_session(pid, chat_id, expected_key):
+    with _warm_acp_lock:
+        sess = _warm_acp_pool.pop((pid, chat_id), None)
+    if sess is None:
+        return None
+    if (
+        not sess.is_alive()
+        or (time.monotonic() - sess.last_used) >= WARM_ACP_IDLE_SECONDS
+        or sess.key != expected_key
+    ):
+        _close_warm_session(sess, sync=False)
+        return None
+    # Drain any stale notifications queued while idle; abort if EOF arrived.
+    while True:
+        try:
+            stray = sess.incoming.get_nowait()
+        except queue.Empty:
+            break
+        if stray is None:
+            _close_warm_session(sess, sync=False)
+            return None
+    return sess
+
+
+def _store_warm_session(sess):
+    sess.mcp_hooks[0] = None
+    sess.last_used = time.monotonic()
+    to_close = []
+    with _warm_acp_lock:
+        old = _warm_acp_pool.pop((sess.pid, sess.chat_id), None)
+        if old is not None and old is not sess:
+            to_close.append(old)
+        _warm_acp_pool[(sess.pid, sess.chat_id)] = sess
+        if len(_warm_acp_pool) > WARM_ACP_MAX_SESSIONS:
+            ordered = sorted(_warm_acp_pool.items(), key=lambda kv: kv[1].last_used)
+            for k, s in ordered[: len(_warm_acp_pool) - WARM_ACP_MAX_SESSIONS]:
+                if s is not sess:
+                    to_close.append(_warm_acp_pool.pop(k))
+    for s in to_close:
+        _close_warm_session(s, sync=False)
+
+
 trigger_server = scripts_store.ScriptTriggerServer()
 cron_lock = threading.Lock()
 cron_running = set()
@@ -2245,6 +2409,7 @@ def init():
     _usage_synced_seq = 0
     _new_chat_settings_cache = None
     _secret_expiry_wake.clear()
+    close_warm_sessions(sync=True)
     with active_chat_secret_lock:
         active_chat_secret_dirs.clear()
     invalidate_limits(clear_persisted=False)
@@ -3642,6 +3807,7 @@ def _stop(p, report):
             save_vm(p, "off")
             return
     if p["status"] != "deleting":
+        close_warm_sessions(pid=p["id"], sync=True)
         snapshot = None
         try:
             report("prepare")
@@ -3676,6 +3842,7 @@ def _stop(p, report):
 
 
 def finish_stop(p):
+    close_warm_sessions(pid=p["id"])
     with active_chat_secret_lock:
         for key in [k for k in active_chat_secret_dirs if k[0] == p["id"]]:
             active_chat_secret_dirs.discard(key)
@@ -7818,6 +7985,7 @@ def move_chat(source_pid, cid, target_pid, *, interrupt_request_id=None):
 
     first_pid, second_pid = sorted((source_pid, target_pid))
     with operation(first_pid, "move", cid), operation(second_pid, "move", cid):
+        close_warm_sessions(pid=source_pid, chat_id=cid)
         booting = _stop_for_move(source_pid, cid, interrupt_request_id)
         with writer(first_pid), writer(second_pid):
             with admission:
@@ -8042,6 +8210,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         "db_write_ms": 0.0,
         "guardian_count": 0,
         "guardian_ms": 0.0,
+        "warm": False,
     }
     chunk_buf = []
     last_flush = time.monotonic()
@@ -8233,9 +8402,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             event(p, {"mcpCall": info}, chat_id)
         return res
 
-    mcp_token, mcp_remote_port, mcp_local_port = mcp_server.register(
-        pid,
-        chat_id,
+    turn_mcp_callbacks = dict(
         on_list=lambda: tracked_mcp("list_secrets", lambda: mcp_list_secrets(pid, chat_id)),
         on_request=lambda name, reason: tracked_mcp(
             "request_secret",
@@ -8251,70 +8418,45 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             args=args,
         ),
     )
-    try:
-        latest_for_secrets = projects().get(pid) or p
-        if chat_secret_names(latest_for_secrets, chat_id):
-            phase(p, "secrets")
-            tcs0 = time.monotonic()
-            sync_chat_secrets(latest_for_secrets, chat_id)
-            timing["chat_secrets_ms"] = (time.monotonic() - tcs0) * 1000.0
-        tconn0 = time.monotonic()
-        proc = worker.connect(
-            dict(
-                p,
-                auth=auth,
-                agent=AGENTS[auth],
-                mcp_tunnel=(mcp_remote_port, mcp_local_port),
-                permissionMode=mode,
-                agyAllowRules=list(p.get("agyAllowRules") or []),
-            ),
-            access,
-            chat_id,
+
+    current_agent = AGENTS[auth]
+    launch_allow_rules = tuple(p.get("agyAllowRules") or [])
+    sessions = _ensure_agent_sessions(p, chat_id)
+    prior_max_seq = _chat_max_seq(pid, chat_id)
+    prev_agent = thread.get("lastAgent")
+    prev_auth = thread.get("lastAuth")
+    saved_entry = sessions.get(current_agent)
+    saved_session_id = (
+        saved_entry.get("sessionId")
+        if isinstance(saved_entry, dict) and saved_entry.get("sessionId")
+        else None
+    )
+    saved_last_seq = (
+        saved_entry.get("lastSeq", 0)
+        if isinstance(saved_entry, dict) and isinstance(saved_entry.get("lastSeq"), int)
+        else 0
+    )
+
+    def _make_warm_key(sid):
+        return (
+            p.get("instance"),
+            p.get("vm"),
+            auth,
+            current_agent,
+            sid,
+            mode,
+            launch_allow_rules,
+            bool(forms),
         )
-        timing["connect_ms"] = (time.monotonic() - tconn0) * 1000.0
-    except Exception:
-        mcp_server.unregister(mcp_token)
-        if _chat_has_vm_secrets(pid, chat_id):
-            with contextlib.suppress(Exception):
-                sync_chat_secrets(p, chat_id, clear=True)
-        raise
-    del access
-    # Avoid a fixed wall-clock cutoff on active, long-running turns.
 
-    def watchdog():
-        while not finished.wait(30):
-            if active.get((pid, chat_id), {}).get("question"):
-                continue
-            if time.monotonic() - progress >= 1800:
-                proc.kill()
-                return
+    latest_for_secrets = projects().get(pid) or p
+    if chat_secret_names(latest_for_secrets, chat_id):
+        phase(p, "secrets")
+        tcs0 = time.monotonic()
+        sync_chat_secrets(latest_for_secrets, chat_id)
+        timing["chat_secrets_ms"] = (time.monotonic() - tcs0) * 1000.0
 
-    threading.Thread(target=watchdog, daemon=True).start()
-
-    def send(data):
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", **data}) + "\n")
-        proc.stdin.flush()
-
-    # Async questions can outlive their prompt. Keep draining SSH while the
-    # user answers, so we know when a new prompt is needed for a late reply.
-    incoming = queue.SimpleQueue()
-    completed = set()
-    followups = []
-    grants = set()
-    current_user_prompt = prompt or ""
-
-    def receive():
-        try:
-            for line in proc.stdout:
-                msg = json.loads(line)
-                if "method" not in msg and "id" in msg:
-                    completed.add(msg["id"])
-                incoming.put(msg)
-        finally:
-            incoming.put(None)
-
-    threading.Thread(target=receive, daemon=True).start()
-
+    user_recorded_once = False
     state = active.get((pid, chat_id), {})
     progress_ctx = {
         "thought_id": None,
@@ -8383,659 +8525,827 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
             save(latest, latest["status"])
         return True
 
-    def rpc(i, method, params):
-        setting_model = method == "session/set_config_option" and params.get("configId") == "model"
-        send(dict(id=i, method=method, params=params))
-        nonlocal progress
-        cancelled = False
-        while True:
-            if method == "session/prompt" and state.get("interrupt") and not cancelled:
-                send(dict(method="session/cancel", params=dict(sessionId=thread["session"])))
-                cancelled = True
-            try:
-                msg = incoming.get(timeout=.2)
-            except queue.Empty:
-                continue
-            if msg is None:
-                break
-            progress = time.monotonic()
-            if "method" in msg:
-                if "id" in msg:
-                    if msg["method"] == "elicitation/create":
-                        params = msg.get("params", {})
-                        response = {"action": "cancel"}
-                        if forms and method == "session/prompt":
-                            response = ask(p["id"], chat_id, params)
-                            progress = time.monotonic()
-                        asynchronous = params.get("_meta", {}).get("codex", {}).get("delivery") == "async"
-                        late = asynchronous and i in completed
-                        send(dict(id=msg["id"], result={"action": "cancel"} if late else response))
-                        if response["action"] == "accept":
-                            fields = params["requestedSchema"]["properties"]
-                            rows = [dict(title=fields[k].get("title", k), value=v)
-                                    for k, v in response["content"].items()]
-                            record(dict(questionAnswers=rows))
-                            if late:
-                                followups.append("Meine Antworten auf die Rückfragen: " +
-                                                 json.dumps(rows, ensure_ascii=False))
-                    elif msg["method"] == "session/request_permission":
-                        outcome, scope = {"outcome": "cancelled"}, "cancelled"
-                        params = msg.get("params", {})
-                        meta = {}
-                        if (
-                            AGENTS[auth] in ("antigravity", "vibe")
-                            and method == "session/prompt"
-                            and params.get("sessionId") == thread["session"]
-                            and (forms or mode == "bypass")
-                        ):
-                            resolved_tool = _resolve_permission_tool_call(
-                                params.get("toolCall"), progress_ctx["tool_calls"]
-                            )
-                            perm_params = (
-                                dict(params, toolCall=resolved_tool)
-                                if resolved_tool
-                                else params
-                            )
-                            outcome, scope = request_permission(
-                                p["id"],
-                                chat_id,
-                                perm_params,
-                                grants,
-                                mode=mode,
-                                active_mode=thread.get("activeMode"),
-                                auth=auth,
-                                user_prompt=current_user_prompt,
-                                on_review=lambda detail=None: phase(p, "review", detail),
-                                meta_out=meta,
-                            )
-                            progress = time.monotonic()
-                            active_tool = current_tool_detail()
-                            phase(
-                                p,
-                                "tool" if progress_ctx["active_tools"] else "working",
-                                active_tool or progress_ctx["plan_detail"],
-                            )
-                        # Older clients label any truthy "permission" as rejected.
-                        if scope in ("cancelled", "auto_deny"):
-                            rec = {"permission": "cancelled"}
-                            if meta.get("review"):
-                                rec["permissionReview"] = meta["review"]
-                        else:
-                            rec = {"permissionGranted": scope}
-                            if meta.get("review"):
-                                rec["permissionReview"] = meta["review"]
-                            elif meta.get("summary") and scope in ("project", "bypass"):
-                                rec["permissionSummary"] = meta["summary"]
-                            if meta.get("grantLabel"):
-                                rec["permissionGrantLabel"] = meta["grantLabel"]
-                        if meta.get("reason"):
-                            rec["reason"] = meta["reason"]
-                            decision = "Ablehnung" if "permission" in rec else "Freigabe"
-                            followups.append(f'Grund für meine {decision} ({meta.get("summary", "")}): {meta["reason"]}')
-                        record(rec)
-                        send(dict(id=msg["id"], result={"outcome": outcome}))
-                    else:
-                        send(
-                            dict(
-                                id=msg["id"],
-                                error={"code": -32601, "message": "Unsupported"},
-                            )
-                        )
-                elif method == "session/prompt" and msg["method"] == "session/update":
-                    update = msg["params"]["update"]
-                    kind = update.get("sessionUpdate")
-                    if kind in ("tool_call", "tool_call_update"):
-                        turn_tool_calls.add(update.get("toolCallId") or f"anon-{len(turn_tool_calls)}")
-                        reset_thought_progress()
-                        tid = update.get("toolCallId")
-                        if tid is not None:
-                            if update.get("status") in ("completed", "failed"):
-                                progress_ctx["tool_calls"].pop(tid, None)
-                            else:
-                                progress_ctx["tool_calls"][tid] = _merge_tool_call_state(
-                                    progress_ctx["tool_calls"].get(tid), update
-                                )
-                                if len(progress_ctx["tool_calls"]) > 256:
-                                    progress_ctx["tool_calls"].pop(
-                                        next(iter(progress_ctx["tool_calls"])), None
-                                    )
-                        is_step_tool = (
-                            (tid is not None and tid in progress_ctx["step_tool_ids"])
-                            or _is_steps_tool_call(update)
-                        )
-                        if is_step_tool:
-                            tool_steps = _extract_tool_steps(update, force=True)
-                            if tid is not None:
-                                progress_ctx["active_tools"].pop(tid, None)
-                                if update.get("status") in ("completed", "failed"):
-                                    progress_ctx["step_tool_ids"].discard(tid)
-                                else:
-                                    progress_ctx["step_tool_ids"].add(tid)
-                            if tool_steps is not None:
-                                progress_ctx["plan_steps"] = tool_steps or None
-                                progress_ctx["plan_detail"] = (
-                                    _format_plan_detail(tool_steps) if tool_steps else None
-                                )
-                                set_progress_steps(p, progress_ctx["plan_steps"])
-                            active_tool = current_tool_detail()
-                            phase(
-                                p,
-                                "tool" if progress_ctx["active_tools"] else "working",
-                                active_tool or progress_ctx["plan_detail"],
-                            )
-                        else:
-                            tool_detail = _extract_tool_detail(update)
-                            if update.get("status") in ("completed", "failed"):
-                                if tid is not None:
-                                    progress_ctx["active_tools"].pop(tid, None)
-                                remaining_detail = current_tool_detail()
-                                phase(
-                                    p,
-                                    "tool" if progress_ctx["active_tools"] else "working",
-                                    remaining_detail or progress_ctx["plan_detail"],
-                                )
-                            else:
-                                if tid is not None:
-                                    if tool_detail:
-                                        progress_ctx["active_tools"][tid] = tool_detail
-                                    elif tid not in progress_ctx["active_tools"]:
-                                        progress_ctx["active_tools"][tid] = None
-                                shown_tool = (
-                                    (progress_ctx["active_tools"].get(tid) if tid is not None else None)
-                                    or tool_detail
-                                    or current_tool_detail()
-                                )
-                                phase(p, "tool", shown_tool or progress_ctx["plan_detail"])
-                    elif kind == "usage_update":
-                        used = update.get("used")
-                        size = update.get("size")
-                        if type(used) is int and used >= 0:
-                            ctx = usage.build_context_usage(
-                                used,
-                                size=size if (type(size) is int and size > 0) else None,
-                                model=thread.get("model"),
-                                auth=auth,
-                                estimated=False,
-                            )
-                            if ctx is not None:
-                                state["contextUsage"] = ctx
-                                thread["contextUsage"] = ctx
-                                turn_had_usage_update = True
-                    elif kind == "agent_message_chunk":
-                        reset_thought_progress()
-                        piece = update.get("content", {}).get("text", "")
-                        if piece:
-                            if timing["ttft_ms"] is None and prompt_sent_at is not None:
-                                timing["ttft_ms"] = (time.monotonic() - prompt_sent_at) * 1000.0
-                            turn_answer.append(piece)
-                        phase(p, "answer")
-                    elif kind == "agent_thought_chunk":
-                        msg_id = update.get("messageId")
-                        if msg_id is not None and msg_id != progress_ctx["thought_id"]:
-                            reset_thought_progress()
-                            progress_ctx["thought_id"] = msg_id
-                        content = update.get("content")
-                        piece = (
-                            content.get("text", "")
-                            if isinstance(content, dict) and content.get("type") == "text"
-                            else ""
-                        )
-                        if piece:
-                            if progress_ctx["thought_len"] + len(piece) > 32768:
-                                tail = "".join(progress_ctx["thought_buf"])[-8192:]
-                                progress_ctx["thought_buf"][:] = [tail, piece]
-                                progress_ctx["thought_len"] = len(tail) + len(piece)
-                            else:
-                                progress_ctx["thought_buf"].append(piece)
-                                progress_ctx["thought_len"] += len(piece)
-                            now_t = time.monotonic()
-                            if (
-                                "\n" in piece
-                                or progress_ctx["thought_detail"] is None
-                                or now_t - progress_ctx["thought_parsed_at"] >= 0.15
-                            ):
-                                progress_ctx["thought_parsed_at"] = now_t
-                                extracted = _extract_thought_detail("".join(progress_ctx["thought_buf"]))
-                                if extracted:
-                                    progress_ctx["thought_detail"] = extracted
-                        phase(p, "thinking", progress_ctx["thought_detail"] or progress_ctx["plan_detail"])
-                    elif kind in ("plan", "plan_update", "plan_removed"):
-                        if kind == "plan_removed":
-                            apply_plan_steps(None)
-                        else:
-                            extracted_steps = _extract_plan_steps(update)
-                            if extracted_steps is not None:
-                                apply_plan_steps(extracted_steps)
-                    record(update, buffered=kind in ("agent_message_chunk", "agent_thought_chunk"))
-                continue
-            if msg.get("id") == i:
-                flush_chunks()
-                if "error" in msg:
-                    error = msg["error"] if isinstance(msg["error"], dict) else {}
-                    code = error.get("code")
-                    if subscription and method == "session/prompt" and inspect_quota_error("rpc.error", msg["error"]):
-                        raise AgentError("Nutzungslimit erreicht. Du kannst die Fortsetzung vormerken.")
-                    if code == -32000 and auth == "google":
-                        raise account.LoginRequired(
-                            "Antigravity verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
-                            "Google abmelden und erneut anmelden."
-                        )
-                    if code == -32000 and auth == "mistral":
-                        raise account.LoginRequired(
-                            "Mistral Vibe verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
-                            "Mistral abmelden und erneut anmelden."
-                        )
-                    if (code == -32602 and AGENTS[auth] == "vibe"
-                            and setting_model):
-                        raise Conflict(
-                            f"Vibe konnte {selected} nicht auswählen. Auf dem Worker verfügbar: "
-                            + (", ".join(choices) or "keine Modelle gemeldet")
-                        )
-                    number = code if type(code) is int else "?"
-                    hint = _acp_error_hint(error, method, params)
-                    raise AgentError(f"{AGENTS[auth]} · {method} · ACP-Fehler {number}{hint}")
-                return msg["result"]
-        raise AgentError(f"{AGENTS[auth]} · Verbindung bei {method} unterbrochen")
+    def _run_attempt(attempt):
+        nonlocal progress, user_recorded_once, recover_session, request_id, turn_had_usage_update
+        warm_sess = None
+        if (
+            attempt == 0
+            and recover_session is None
+            and saved_session_id
+            and prior_max_seq <= saved_last_seq
+        ):
+            warm_sess = _take_warm_session(pid, chat_id, _make_warm_key(saved_session_id))
 
-    prompt_sent_at = None
-    final_stop_reason = None
-    try:
-        if state.get("interrupt") == "stop":
-            return {"stopped": True}
-        capabilities = {"elicitation": {"form": {}}} if forms else {}
-        t_init0 = time.monotonic()
-        init_result = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
-        if auth in ("api-key", "gemini-api-key"):
-            rpc(4, "authenticate", {"methodId": auth})
-        timing["acp_init_ms"] = (time.monotonic() - t_init0) * 1000.0
-        agent_caps = (init_result or {}).get("agentCapabilities") or {}
-        prompt_caps = agent_caps.get("promptCapabilities") or agent_caps.get("prompt_capabilities") or {}
-        supports_images = prompt_caps.get("image") is not False
-        current_agent = AGENTS[auth]
-        mcp_caps = agent_caps.get("mcpCapabilities") or agent_caps.get("mcp_capabilities") or {}
-        supports_http_mcp = bool(mcp_caps.get("http")) or (
-            current_agent == "vibe" and mcp_caps.get("http") is not False
-        )
-        mcp_servers = (
-            [{
-                "type": "http",
-                "name": mcp_secrets.SERVER_NAME,
-                "url": f"http://127.0.0.1:{mcp_remote_port}/mcp",
-                "headers": [{"name": "Authorization", "value": f"Bearer {mcp_token}"}],
-            }]
-            if supports_http_mcp
-            else []
-        )
-        params = dict(cwd=worker.directory(chat_id), mcpServers=mcp_servers)
-        phase(p, "session")
-        sessions = _ensure_agent_sessions(p, chat_id)
-        prior_max_seq = _chat_max_seq(pid, chat_id)
-        prev_agent = thread.get("lastAgent")
-        prev_auth = thread.get("lastAuth")
-        saved_entry = sessions.get(current_agent)
-        saved_session_id = (
-            saved_entry.get("sessionId")
-            if isinstance(saved_entry, dict) and saved_entry.get("sessionId")
-            else None
-        )
-        saved_last_seq = (
-            saved_entry.get("lastSeq", 0)
-            if isinstance(saved_entry, dict) and isinstance(saved_entry.get("lastSeq"), int)
-            else 0
-        )
-        fork_info = thread.get("fork") if isinstance(thread.get("fork"), dict) else None
-        can_use_fork = bool(
-            fork_info
-            and fork_info.get("sourceSession")
-            and fork_info.get("sourceAgent", current_agent) == current_agent
-        )
-        resumed_session = False
-        handoff_prefix = ""
-        if recover_session is not None:
-            if (current_agent != "codex" or not saved_session_id
-                    or recover_session != _session_fingerprint(saved_session_id)):
-                raise Conflict("Die Sitzung hat sich geändert. Bitte den Chat erneut öffnen.")
-            handoff_prefix = build_handoff_context(
-                pid, chat_id, 0, current_agent, fallback_agent=prev_agent, recovery=True
-            )
-            if not handoff_prefix:
-                raise Conflict("Kein gespeicherter Gesprächsverlauf für die Wiederherstellung.")
-            session = rpc(2, "session/new", params)
-            thread["session"] = session["sessionId"]
-            thread.setdefault("previousCodexSessions", []).append(saved_session_id)
-            can_use_fork = False
-        elif saved_session_id:
-            session = rpc(2, "session/load", dict(params, sessionId=saved_session_id))
-            thread["session"] = saved_session_id
-            resumed_session = True
-            if prior_max_seq > saved_last_seq:
-                handoff_prefix = build_handoff_context(
-                    pid,
-                    chat_id,
-                    saved_last_seq,
-                    current_agent,
-                    resumed=True,
-                    fallback_agent=prev_agent,
-                )
-        elif can_use_fork:
-            sess_caps = agent_caps.get("sessionCapabilities") or agent_caps.get("session_capabilities") or {}
-            if agent_caps and sess_caps.get("fork") is None:
-                raise Conflict(f"{AGENTS[auth]} unterstützt das Forken von Sitzungen nicht.")
-            fork_params = dict(params, sessionId=fork_info["sourceSession"])
-            air_fork = build_air_fork_meta(p, fork_info, auth)
-            if current_agent == "vibe":
-                if isinstance(fork_info.get("messageId"), str) and fork_info["messageId"].strip():
-                    fork_params["_meta"] = {"messageId": fork_info["messageId"].strip()}
-                try:
-                    session = rpc(2, "session/fork", fork_params)
-                except AgentError:
-                    # Mistral Vibe v2.x requires the source session to be loaded before forking.
-                    rpc(11, "session/load", dict(params, sessionId=fork_info["sourceSession"]))
-                    session = rpc(2, "session/fork", fork_params)
-            else:
-                if air_fork is not None:
-                    fork_params["_meta"] = {"jetbrains": {"air": {"fork": air_fork}}}
-                session = rpc(2, "session/fork", fork_params)
-            thread["session"] = session["sessionId"]
-            thread.pop("fork", None)
+        used_warm = warm_sess is not None
+        timing["warm"] = used_warm
+        if used_warm:
+            warm_sess.mcp_hooks[0] = turn_mcp_callbacks
+            proc = warm_sess.proc
+            incoming = warm_sess.incoming
+            completed = warm_sess.completed
+            timing["connect_ms"] = 0.0
+            timing["acp_init_ms"] = 0.0
+            timing["acp_session_ms"] = 0.0
         else:
-            session = rpc(2, "session/new", params)
-            thread["session"] = session["sessionId"]
-            if fork_info is not None:
-                thread.pop("fork", None)
-            if prior_max_seq > 0:
-                handoff_prefix = build_handoff_context(
-                    pid,
-                    chat_id,
-                    0,
-                    current_agent,
-                    resumed=False,
-                    fallback_agent=prev_agent,
-                )
-        sessions[current_agent] = {
-            "sessionId": thread["session"],
-            "lastSeq": saved_last_seq if resumed_session else (prior_max_seq if can_use_fork else 0),
-        }
-        initial_session = session
-        option = next(
-            (o for o in session.get("configOptions", []) if o["id"] == "model"), {}
-        )
-        choices = [item["value"] for item in option.get("options", [])]
-        thread["models"] = choices
-        selected = model
-        persist()
-        # Vibe can return before its native catalog has loaded. Let its
-        # model setter validate the selection.
-        if selected and selected not in choices and current_agent != "vibe":
-            raise Conflict(
-                "Modell nicht verfügbar. Bitte ein anderes Modell auswählen."
+            mcp_hooks = [turn_mcp_callbacks]
+
+            def _dispatch(cb_name, *args):
+                hooks = mcp_hooks[0]
+                if not hooks:
+                    raise RuntimeError("ACP session is idle")
+                return hooks[cb_name](*args)
+
+            mcp_token, mcp_remote_port, mcp_local_port = mcp_server.register(
+                pid,
+                chat_id,
+                on_list=lambda: _dispatch("on_list"),
+                on_request=lambda name, reason: _dispatch("on_request", name, reason),
+                touch=lambda: _dispatch("touch") if mcp_hooks[0] else None,
+                on_list_scripts=lambda: _dispatch("on_list_scripts"),
+                on_run_script=lambda name, reason, args: _dispatch("on_run_script", name, reason, args),
             )
-        if selected and selected != option.get("currentValue"):
-            changed = rpc(
-                5,
-                "session/set_config_option",
-                dict(sessionId=thread["session"], configId="model", value=selected),
-            )
-            session = changed
-            confirmed = next((o for o in changed["configOptions"] if o["id"] == "model"), {})
-            if current_agent == "vibe":
-                if confirmed.get("options"):
-                    choices = thread["models"] = [item["value"] for item in confirmed["options"]]
-            if confirmed.get("currentValue") != selected:
-                raise Conflict("Modellwechsel fehlgeschlagen")
-        actual_model = selected or option.get("currentValue")
-        effort_id = (
-            "thought_level" if AGENTS[auth] == "antigravity"
-            else "thinking" if AGENTS[auth] == "vibe"
-            else "reasoning_effort"
-        )
-        level = next((o for o in session.get("configOptions", [])
-                      if o["id"] == effort_id), {})
-        levels = [item["value"] for item in level.get("options", [])]
-        if actual_model:
-            discovered[actual_model] = levels
-        if effort and effort not in levels:
-            persist()
-            raise Conflict("Denkstufe für dieses Modell nicht verfügbar")
-        if effort and effort != level.get("currentValue"):
-            changed = rpc(
-                6, "session/set_config_option",
-                dict(sessionId=thread["session"], configId=effort_id, value=effort),
-            )
-            if not any(o["id"] == effort_id and o["currentValue"] == effort
-                       for o in changed["configOptions"]):
-                raise Conflict("Denkstufe konnte nicht eingestellt werden")
-        thread["model"] = actual_model
-        thread["effort"] = effort
-        thread["sessionEffort"] = effort or level.get("currentValue")
-        if AGENTS[auth] in ("antigravity", "vibe"):
-            thread["activeMode"] = configure_mode(
-                initial_session, thread["session"], mode, rpc, agent=AGENTS[auth]
-            )
-            thread["permissionMode"] = mode
-            if AGENTS[auth] == "antigravity":
-                record_antigravity_models(auth, choices, discovered)
-            else:
-                record_vibe_models(auth, choices, discovered)
-        persist()
-        turn_id = 3
-        text = prompt
-        turn_images = list(images or [])
-        if turn_images and not supports_images:
-            raise Conflict(
-                f"Diese Version von {_agent_display_name(current_agent)} unterstützt noch keine Bildanhänge."
-            )
-        user_message = True
-        turn_purpose = "user"
-        last_prompt = prompt or "[Bild]"
-        stopped = False
-        switched_from = (
-            prev_agent
-            if prior_max_seq > 0 and prev_agent and prev_agent != current_agent
-            else None
-        )
-        with admission:
-            if state.get("interrupt") == "stop":
-                return {"stopped": True}
-            if "_queued_items" not in state:
-                state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
-        while True:
-            reset_prompt_progress()
-            phase(p, "working")
-            turn_answer.clear()
-            turn_tool_calls.clear()
-            turn_had_usage_update = False
-            last_prompt = text or "[Bild]"
-            current_user_prompt = last_prompt
-            if switched_from is not None:
-                record(
-                    dict(
-                        agentSwitch=dict(
-                            fromAgent=switched_from,
-                            toAgent=current_agent,
-                            fromAuth=prev_auth,
-                            toAuth=auth,
-                            resumed=resumed_session,
-                            handoff=bool(handoff_prefix),
-                        )
-                    )
-                )
-                switched_from = None
-            if user_message:
-                entry = dict(
-                    role="user",
-                    text=text,
-                    auth=auth,
-                    agent=current_agent,
-                    model=thread["model"],
-                    effort=thread["sessionEffort"],
-                    requestId=request_id,
-                    purpose=turn_purpose,
-                )
-                if turn_images:
-                    entry["images"] = turn_images
-                record(entry)
-                if state is not None:
-                    with admission:
-                        state["_prompt_recorded"] = True
-                        state.pop("pendingMessage", None)
-            else:
-                record(dict(usageCall=True, purpose=turn_purpose, auth=auth, model=thread["model"]))
-            prompt_text = handoff_prefix + text if handoff_prefix else text
-            handoff_prefix = ""
-            blocks = prompt_blocks(pid, prompt_text, turn_images)
-            if user_message:
-                if mcp_servers and p.get("scripts"):
-                    blocks.append(dict(type="text", text="\n\n[Hinweis der Chat-App] " + mcp_secrets.SCRIPT_HINT))
-                blocks.append(dict(type="text", text=(
-                    "\n\n[Hinweis der Chat-App] Wenn du ein lokales Bild zeigen möchtest, "
-                    "verwende Markdown wie ![Beschreibung](bilder/plot.png) mit dem echten "
-                    "Pfad relativ zum Arbeitsverzeichnis des Chats. Kodiere Leerzeichen als %20."
-                )))
-            prompt_sent_at = time.monotonic()
-            result = rpc(turn_id, "session/prompt", dict(
-                sessionId=thread["session"], prompt=blocks))
-            timing["prompt_ms"] += (time.monotonic() - prompt_sent_at) * 1000.0
-            final_stop_reason = result.get("stopReason") if isinstance(result, dict) else None
-            record(result)
-            if subscription:
-                reason = result.get("stopReason")
-                if result.get("error") and inspect_quota_error("result.error", result["error"]):
-                    return result
-                if reason and reason not in ("end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal"):
-                    if inspect_quota_error("result.stopReason", reason):
-                        return result
-                # Some adapters return an ordinary response instead of a structured
-                # error. Only flag likely notices for review, never schedule from prose.
-                if turn_answer and sum(map(len, turn_answer)) <= 1024:
-                    notice = "".join(turn_answer).strip()
-                    if re.match(r"^(?:you['’]ve hit your usage limit|usage limit reached|"
-                                r"nutzungslimit erreicht|quota exceeded|rate limit exceeded)\b", notice, re.I):
-                        _quota_log("reply_hint", auth, pid, chat_id, matched=False)
-            if recover_session is not None:
-                record({"sessionRecovered": {"agent": "codex"}})
-                recover_session = None
-            if (
-                not turn_had_usage_update
-                and not turn_tool_calls
-                and not (isinstance(text, str) and text.strip().lower().startswith("/compact"))
-            ):
-                res_counts, res_model = usage._extract_usage_counts(result)
-                if res_counts is not None:
-                    est_ctx = usage.build_context_usage(
-                        res_counts["totalTokens"],
-                        size=None,
-                        model=res_model or thread.get("model"),
-                        auth=auth,
-                        estimated=True,
-                    )
-                    if est_ctx is not None:
-                        state["contextUsage"] = est_ctx
-                        thread["contextUsage"] = est_ctx
-            sessions[current_agent] = {
-                "sessionId": thread["session"],
-                "lastSeq": _chat_max_seq(pid, chat_id),
-            }
-            thread["lastAgent"] = current_agent
-            thread["lastAuth"] = auth
-            persist()
-            turn_id = max(10, turn_id + 1)
-            request_id = None
-            user_message = True
-            turn_purpose = "user"
-            turn_images = []
-            with admission:
-                interrupt = state.pop("interrupt", None)
-                if interrupt == "stop":
-                    stopped = True
-                    state["controllable"] = False
-                    break
-                if state["_steering_items"]:
-                    items = state["_steering_items"]
-                    text = "\n".join(t for t, _ in items if t)
-                    turn_images = [img for _, imgs in items for img in imgs][:MAX_CHAT_IMAGES]
-                    state["steering"] = []
-                    state["_steering_items"] = []
-                    followups.clear()
-                    turn_purpose = "steer"
-                elif followups and result.get("stopReason") == "end_turn":
-                    text = "\n".join(followups)
-                    followups.clear()
-                    user_message = False
-                    turn_purpose = "followup"
-                elif state["_queued_items"]:
-                    item, *rest = state["_queued_items"]
-                    text, turn_images = item["text"], item["images"]
-                    _set_queued_items(state, rest)
-                    turn_purpose = "queue"
-                else:
-                    state["controllable"] = False
-                    break
-                # The original request no longer identifies the current prompt.
-                state.pop("_request_id", None)
-        if not stopped and turn_answer and result.get("stopReason") == "end_turn":
-            want_name = chat_id != "main" and bool(thread.get("auto_name"))
-            _schedule_turn_meta(p, pid, chat_id, last_prompt, "".join(turn_answer), want_name)
-        return result
-    finally:
-        with contextlib.suppress(Exception):
-            flush_chunks()
-        finished.set()
-        mcp_server.unregister(mcp_token)
-        with contextlib.suppress(BrokenPipeError):
-            proc.stdin.close()
-        has_chat_secrets = _chat_has_vm_secrets(pid, chat_id)
-        if has_chat_secrets:
-            t_tear0 = time.monotonic()
             try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            teardown_ms = (time.monotonic() - t_tear0) * 1000.0
-            with contextlib.suppress(Exception):
-                proc.stdout.close()
-            with contextlib.suppress(Exception):
-                sync_chat_secrets(p, chat_id, clear=True)
-        else:
-            teardown_ms = 0.0
-            def _reap(p_ref, agent_name):
-                t0 = time.monotonic()
+                tconn0 = time.monotonic()
+                proc = worker.connect(
+                    dict(
+                        p,
+                        auth=auth,
+                        agent=current_agent,
+                        mcp_tunnel=(mcp_remote_port, mcp_local_port),
+                        permissionMode=mode,
+                        agyAllowRules=list(launch_allow_rules),
+                    ),
+                    access,
+                    chat_id,
+                )
+                timing["connect_ms"] = (time.monotonic() - tconn0) * 1000.0
+            except Exception:
+                mcp_server.unregister(mcp_token)
+                raise
+
+            incoming = queue.SimpleQueue()
+            completed = set()
+            dead = threading.Event()
+
+            def receive():
                 try:
-                    p_ref.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(Exception):
-                        p_ref.kill()
-                        p_ref.wait()
+                    for line in proc.stdout:
+                        msg = json.loads(line)
+                        if "method" not in msg and "id" in msg:
+                            completed.add(msg["id"])
+                        incoming.put(msg)
                 except Exception:
                     pass
                 finally:
-                    with contextlib.suppress(Exception):
-                        p_ref.stdout.close()
-                ms = (time.monotonic() - t0) * 1000.0
-                if ms >= 500:
-                    _perf_log("acp_teardown", agent=agent_name, ms=ms)
-            threading.Thread(target=_reap, args=(proc, AGENTS[auth]), daemon=True).start()
-        total_ms = (time.monotonic() - turn_started) * 1000.0
-        if total_ms >= 200:
-            _perf_log(
-                "turn_timing",
-                chat=_quota_chat_tag(pid, chat_id),
-                agent=AGENTS[auth],
-                auth=auth,
-                auth_refresh_ms=timing["auth_refresh_ms"],
-                vm_boot_ms=timing["vm_boot_ms"],
-                chat_secrets_ms=timing["chat_secrets_ms"],
-                connect_ms=timing["connect_ms"],
-                acp_init_ms=timing["acp_init_ms"],
-                ttft_ms=timing["ttft_ms"],
-                prompt_ms=timing["prompt_ms"],
-                chunks=timing["chunks"],
-                db_write_ms=timing["db_write_ms"],
-                teardown_ms=teardown_ms,
-                total_ms=total_ms,
-                stop_reason=final_stop_reason,
+                    dead.set()
+                    incoming.put(None)
+
+            threading.Thread(target=receive, daemon=True).start()
+            warm_sess = _WarmAcpSession(
+                pid,
+                chat_id,
+                auth,
+                current_agent,
+                _make_warm_key(saved_session_id),
+                proc,
+                incoming,
+                completed,
+                dead,
+                mcp_token,
+                mcp_remote_port,
+                mcp_local_port,
+                mcp_hooks,
             )
+
+        attempt_finished = threading.Event()
+
+        def watchdog():
+            while not attempt_finished.wait(30):
+                if active.get((pid, chat_id), {}).get("question"):
+                    continue
+                if time.monotonic() - progress >= 1800:
+                    proc.kill()
+                    return
+
+        threading.Thread(target=watchdog, daemon=True).start()
+
+        def send(data):
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", **data}) + "\n")
+            proc.stdin.flush()
+
+        followups = []
+        grants = set()
+        current_user_prompt = prompt or ""
+        rpc_counter = [warm_sess.next_rpc_id if used_warm else 10]
+
+        def alloc_id():
+            val = rpc_counter[0]
+            rpc_counter[0] = val + 1
+            return val
+
+        def rpc(i, method, params):
+            setting_model = method == "session/set_config_option" and params.get("configId") == "model"
+            send(dict(id=i, method=method, params=params))
+            nonlocal progress, turn_had_usage_update
+            cancelled = False
+            while True:
+                if method == "session/prompt" and state.get("interrupt") and not cancelled:
+                    send(dict(method="session/cancel", params=dict(sessionId=thread["session"])))
+                    cancelled = True
+                try:
+                    msg = incoming.get(timeout=.2)
+                except queue.Empty:
+                    continue
+                if msg is None:
+                    break
+                progress = time.monotonic()
+                if "method" in msg:
+                    if "id" in msg:
+                        if msg["method"] == "elicitation/create":
+                            params = msg.get("params", {})
+                            response = {"action": "cancel"}
+                            if forms and method == "session/prompt":
+                                response = ask(p["id"], chat_id, params)
+                                progress = time.monotonic()
+                            asynchronous = params.get("_meta", {}).get("codex", {}).get("delivery") == "async"
+                            late = asynchronous and i in completed
+                            send(dict(id=msg["id"], result={"action": "cancel"} if late else response))
+                            if response["action"] == "accept":
+                                fields = params["requestedSchema"]["properties"]
+                                rows = [dict(title=fields[k].get("title", k), value=v)
+                                        for k, v in response["content"].items()]
+                                record(dict(questionAnswers=rows))
+                                if late:
+                                    followups.append("Meine Antworten auf die Rückfragen: " +
+                                                     json.dumps(rows, ensure_ascii=False))
+                        elif msg["method"] == "session/request_permission":
+                            outcome, scope = {"outcome": "cancelled"}, "cancelled"
+                            params = msg.get("params", {})
+                            meta = {}
+                            if (
+                                AGENTS[auth] in ("antigravity", "vibe")
+                                and method == "session/prompt"
+                                and params.get("sessionId") == thread["session"]
+                                and (forms or mode == "bypass")
+                            ):
+                                resolved_tool = _resolve_permission_tool_call(
+                                    params.get("toolCall"), progress_ctx["tool_calls"]
+                                )
+                                perm_params = (
+                                    dict(params, toolCall=resolved_tool)
+                                    if resolved_tool
+                                    else params
+                                )
+                                outcome, scope = request_permission(
+                                    p["id"],
+                                    chat_id,
+                                    perm_params,
+                                    grants,
+                                    mode=mode,
+                                    active_mode=thread.get("activeMode"),
+                                    auth=auth,
+                                    user_prompt=current_user_prompt,
+                                    on_review=lambda detail=None: phase(p, "review", detail),
+                                    meta_out=meta,
+                                )
+                                progress = time.monotonic()
+                                active_tool = current_tool_detail()
+                                phase(
+                                    p,
+                                    "tool" if progress_ctx["active_tools"] else "working",
+                                    active_tool or progress_ctx["plan_detail"],
+                                )
+                            # Older clients label any truthy "permission" as rejected.
+                            if scope in ("cancelled", "auto_deny"):
+                                rec = {"permission": "cancelled"}
+                                if meta.get("review"):
+                                    rec["permissionReview"] = meta["review"]
+                            else:
+                                rec = {"permissionGranted": scope}
+                                if meta.get("review"):
+                                    rec["permissionReview"] = meta["review"]
+                                elif meta.get("summary") and scope in ("project", "bypass"):
+                                    rec["permissionSummary"] = meta["summary"]
+                                if meta.get("grantLabel"):
+                                    rec["permissionGrantLabel"] = meta["grantLabel"]
+                            if meta.get("reason"):
+                                rec["reason"] = meta["reason"]
+                                decision = "Ablehnung" if "permission" in rec else "Freigabe"
+                                followups.append(f'Grund für meine {decision} ({meta.get("summary", "")}): {meta["reason"]}')
+                            record(rec)
+                            send(dict(id=msg["id"], result={"outcome": outcome}))
+                        else:
+                            send(
+                                dict(
+                                    id=msg["id"],
+                                    error={"code": -32601, "message": "Unsupported"},
+                                )
+                            )
+                    elif method == "session/prompt" and msg["method"] == "session/update":
+                        update = msg["params"]["update"]
+                        kind = update.get("sessionUpdate")
+                        if kind in ("tool_call", "tool_call_update"):
+                            turn_tool_calls.add(update.get("toolCallId") or f"anon-{len(turn_tool_calls)}")
+                            reset_thought_progress()
+                            tid = update.get("toolCallId")
+                            if tid is not None:
+                                if update.get("status") in ("completed", "failed"):
+                                    progress_ctx["tool_calls"].pop(tid, None)
+                                else:
+                                    progress_ctx["tool_calls"][tid] = _merge_tool_call_state(
+                                        progress_ctx["tool_calls"].get(tid), update
+                                    )
+                                    if len(progress_ctx["tool_calls"]) > 256:
+                                        progress_ctx["tool_calls"].pop(
+                                            next(iter(progress_ctx["tool_calls"])), None
+                                        )
+                            is_step_tool = (
+                                (tid is not None and tid in progress_ctx["step_tool_ids"])
+                                or _is_steps_tool_call(update)
+                            )
+                            if is_step_tool:
+                                tool_steps = _extract_tool_steps(update, force=True)
+                                if tid is not None:
+                                    progress_ctx["active_tools"].pop(tid, None)
+                                    if update.get("status") in ("completed", "failed"):
+                                        progress_ctx["step_tool_ids"].discard(tid)
+                                    else:
+                                        progress_ctx["step_tool_ids"].add(tid)
+                                if tool_steps is not None:
+                                    progress_ctx["plan_steps"] = tool_steps or None
+                                    progress_ctx["plan_detail"] = (
+                                        _format_plan_detail(tool_steps) if tool_steps else None
+                                    )
+                                    set_progress_steps(p, progress_ctx["plan_steps"])
+                                active_tool = current_tool_detail()
+                                phase(
+                                    p,
+                                    "tool" if progress_ctx["active_tools"] else "working",
+                                    active_tool or progress_ctx["plan_detail"],
+                                )
+                            else:
+                                tool_detail = _extract_tool_detail(update)
+                                if update.get("status") in ("completed", "failed"):
+                                    if tid is not None:
+                                        progress_ctx["active_tools"].pop(tid, None)
+                                    remaining_detail = current_tool_detail()
+                                    phase(
+                                        p,
+                                        "tool" if progress_ctx["active_tools"] else "working",
+                                        remaining_detail or progress_ctx["plan_detail"],
+                                    )
+                                else:
+                                    if tid is not None:
+                                        if tool_detail:
+                                            progress_ctx["active_tools"][tid] = tool_detail
+                                        elif tid not in progress_ctx["active_tools"]:
+                                            progress_ctx["active_tools"][tid] = None
+                                    shown_tool = (
+                                        (progress_ctx["active_tools"].get(tid) if tid is not None else None)
+                                        or tool_detail
+                                        or current_tool_detail()
+                                    )
+                                    phase(p, "tool", shown_tool or progress_ctx["plan_detail"])
+                        elif kind == "usage_update":
+                            used = update.get("used")
+                            size = update.get("size")
+                            if type(used) is int and used >= 0:
+                                ctx = usage.build_context_usage(
+                                    used,
+                                    size=size if (type(size) is int and size > 0) else None,
+                                    model=thread.get("model"),
+                                    auth=auth,
+                                    estimated=False,
+                                )
+                                if ctx is not None:
+                                    state["contextUsage"] = ctx
+                                    thread["contextUsage"] = ctx
+                                    turn_had_usage_update = True
+                        elif kind == "agent_message_chunk":
+                            reset_thought_progress()
+                            piece = update.get("content", {}).get("text", "")
+                            if piece:
+                                if timing["ttft_ms"] is None and prompt_sent_at is not None:
+                                    timing["ttft_ms"] = (time.monotonic() - prompt_sent_at) * 1000.0
+                                turn_answer.append(piece)
+                            phase(p, "answer")
+                        elif kind == "agent_thought_chunk":
+                            msg_id = update.get("messageId")
+                            if msg_id is not None and msg_id != progress_ctx["thought_id"]:
+                                reset_thought_progress()
+                                progress_ctx["thought_id"] = msg_id
+                            content = update.get("content")
+                            piece = (
+                                content.get("text", "")
+                                if isinstance(content, dict) and content.get("type") == "text"
+                                else ""
+                            )
+                            if piece:
+                                if progress_ctx["thought_len"] + len(piece) > 32768:
+                                    tail = "".join(progress_ctx["thought_buf"])[-8192:]
+                                    progress_ctx["thought_buf"][:] = [tail, piece]
+                                    progress_ctx["thought_len"] = len(tail) + len(piece)
+                                else:
+                                    progress_ctx["thought_buf"].append(piece)
+                                    progress_ctx["thought_len"] += len(piece)
+                                now_t = time.monotonic()
+                                if (
+                                    "\n" in piece
+                                    or progress_ctx["thought_detail"] is None
+                                    or now_t - progress_ctx["thought_parsed_at"] >= 0.15
+                                ):
+                                    progress_ctx["thought_parsed_at"] = now_t
+                                    extracted = _extract_thought_detail("".join(progress_ctx["thought_buf"]))
+                                    if extracted:
+                                        progress_ctx["thought_detail"] = extracted
+                            phase(p, "thinking", progress_ctx["thought_detail"] or progress_ctx["plan_detail"])
+                        elif kind in ("plan", "plan_update", "plan_removed"):
+                            if kind == "plan_removed":
+                                apply_plan_steps(None)
+                            else:
+                                extracted_steps = _extract_plan_steps(update)
+                                if extracted_steps is not None:
+                                    apply_plan_steps(extracted_steps)
+                        record(update, buffered=kind in ("agent_message_chunk", "agent_thought_chunk"))
+                    continue
+                if msg.get("id") == i:
+                    flush_chunks()
+                    if "error" in msg:
+                        error = msg["error"] if isinstance(msg["error"], dict) else {}
+                        code = error.get("code")
+                        if subscription and method == "session/prompt" and inspect_quota_error("rpc.error", msg["error"]):
+                            raise AgentError("Nutzungslimit erreicht. Du kannst die Fortsetzung vormerken.")
+                        if code == -32000 and auth == "google":
+                            raise account.LoginRequired(
+                                "Antigravity verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
+                                "Google abmelden und erneut anmelden."
+                            )
+                        if code == -32000 and auth == "mistral":
+                            raise account.LoginRequired(
+                                "Mistral Vibe verlangt eine Anmeldung. Bitte unter Einstellungen → Konten "
+                                "Mistral abmelden und erneut anmelden."
+                            )
+                        if (code == -32602 and AGENTS[auth] == "vibe"
+                                and setting_model):
+                            raise Conflict(
+                                f"Vibe konnte {selected} nicht auswählen. Auf dem Worker verfügbar: "
+                                + (", ".join(choices) or "keine Modelle gemeldet")
+                            )
+                        number = code if type(code) is int else "?"
+                        hint = _acp_error_hint(error, method, params)
+                        raise AgentError(f"{AGENTS[auth]} · {method} · ACP-Fehler {number}{hint}")
+                    return msg["result"]
+            raise AgentError(f"{AGENTS[auth]} · Verbindung bei {method} unterbrochen")
+
+        prompt_sent_at = None
+        final_stop_reason = None
+        stopped = False
+        clean_finish = False
+        teardown_ms = 0.0
+        turn_id = alloc_id() if used_warm else 3
+        keep_warm = False
+        try:
+            if state.get("interrupt") == "stop":
+                return {"stopped": True}, False
+            if used_warm:
+                agent_caps = warm_sess.agent_caps
+                supports_images = warm_sess.supports_images
+                mcp_servers = warm_sess.mcp_servers
+                session = warm_sess.session
+                initial_session = warm_sess.initial_session
+                choices = list(warm_sess.choices)
+                discovered.update(warm_sess.discovered)
+                thread["session"] = warm_sess.session_id
+                resumed_session = True
+                handoff_prefix = ""
+                can_use_fork = False
+                thread["models"] = choices
+                selected = model
+                option = next(
+                    (o for o in session.get("configOptions", []) if o["id"] == "model"), {}
+                )
+            else:
+                capabilities = {"elicitation": {"form": {}}} if forms else {}
+                t_init0 = time.monotonic()
+                init_result = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
+                if auth in ("api-key", "gemini-api-key"):
+                    rpc(4, "authenticate", {"methodId": auth})
+                timing["acp_init_ms"] = (time.monotonic() - t_init0) * 1000.0
+                agent_caps = (init_result or {}).get("agentCapabilities") or {}
+                prompt_caps = agent_caps.get("promptCapabilities") or agent_caps.get("prompt_capabilities") or {}
+                supports_images = prompt_caps.get("image") is not False
+                mcp_caps = agent_caps.get("mcpCapabilities") or agent_caps.get("mcp_capabilities") or {}
+                supports_http_mcp = bool(mcp_caps.get("http")) or (
+                    current_agent == "vibe" and mcp_caps.get("http") is not False
+                )
+                mcp_servers = (
+                    [{
+                        "type": "http",
+                        "name": mcp_secrets.SERVER_NAME,
+                        "url": f"http://127.0.0.1:{warm_sess.mcp_remote_port}/mcp",
+                        "headers": [{"name": "Authorization", "value": f"Bearer {warm_sess.mcp_token}"}],
+                    }]
+                    if supports_http_mcp
+                    else []
+                )
+                params = dict(cwd=worker.directory(chat_id), mcpServers=mcp_servers)
+                phase(p, "session")
+                fork_info = thread.get("fork") if isinstance(thread.get("fork"), dict) else None
+                can_use_fork = bool(
+                    fork_info
+                    and fork_info.get("sourceSession")
+                    and fork_info.get("sourceAgent", current_agent) == current_agent
+                )
+                resumed_session = False
+                handoff_prefix = ""
+                t_sess0 = time.monotonic()
+                if recover_session is not None:
+                    if (current_agent != "codex" or not saved_session_id
+                            or recover_session != _session_fingerprint(saved_session_id)):
+                        raise Conflict("Die Sitzung hat sich geändert. Bitte den Chat erneut öffnen.")
+                    handoff_prefix = build_handoff_context(
+                        pid, chat_id, 0, current_agent, fallback_agent=prev_agent, recovery=True
+                    )
+                    if not handoff_prefix:
+                        raise Conflict("Kein gespeicherter Gesprächsverlauf für die Wiederherstellung.")
+                    session = rpc(2, "session/new", params)
+                    thread["session"] = session["sessionId"]
+                    thread.setdefault("previousCodexSessions", []).append(saved_session_id)
+                    can_use_fork = False
+                elif saved_session_id:
+                    session = rpc(2, "session/load", dict(params, sessionId=saved_session_id))
+                    thread["session"] = saved_session_id
+                    resumed_session = True
+                    if prior_max_seq > saved_last_seq:
+                        handoff_prefix = build_handoff_context(
+                            pid,
+                            chat_id,
+                            saved_last_seq,
+                            current_agent,
+                            resumed=True,
+                            fallback_agent=prev_agent,
+                        )
+                elif can_use_fork:
+                    sess_caps = agent_caps.get("sessionCapabilities") or agent_caps.get("session_capabilities") or {}
+                    if agent_caps and sess_caps.get("fork") is None:
+                        raise Conflict(f"{AGENTS[auth]} unterstützt das Forken von Sitzungen nicht.")
+                    fork_params = dict(params, sessionId=fork_info["sourceSession"])
+                    air_fork = build_air_fork_meta(p, fork_info, auth)
+                    if current_agent == "vibe":
+                        if isinstance(fork_info.get("messageId"), str) and fork_info["messageId"].strip():
+                            fork_params["_meta"] = {"messageId": fork_info["messageId"].strip()}
+                        try:
+                            session = rpc(2, "session/fork", fork_params)
+                        except AgentError:
+                            # Mistral Vibe v2.x requires the source session to be loaded before forking.
+                            rpc(11, "session/load", dict(params, sessionId=fork_info["sourceSession"]))
+                            session = rpc(2, "session/fork", fork_params)
+                    else:
+                        if air_fork is not None:
+                            fork_params["_meta"] = {"jetbrains": {"air": {"fork": air_fork}}}
+                        session = rpc(2, "session/fork", fork_params)
+                    thread["session"] = session["sessionId"]
+                    thread.pop("fork", None)
+                else:
+                    session = rpc(2, "session/new", params)
+                    thread["session"] = session["sessionId"]
+                    if fork_info is not None:
+                        thread.pop("fork", None)
+                    if prior_max_seq > 0:
+                        handoff_prefix = build_handoff_context(
+                            pid,
+                            chat_id,
+                            0,
+                            current_agent,
+                            resumed=False,
+                            fallback_agent=prev_agent,
+                        )
+                timing["acp_session_ms"] = (time.monotonic() - t_sess0) * 1000.0
+                sessions[current_agent] = {
+                    "sessionId": thread["session"],
+                    "lastSeq": saved_last_seq if resumed_session else (prior_max_seq if can_use_fork else 0),
+                }
+                initial_session = session
+                option = next(
+                    (o for o in session.get("configOptions", []) if o["id"] == "model"), {}
+                )
+                choices = [item["value"] for item in option.get("options", [])]
+                thread["models"] = choices
+                selected = model
+                persist()
+
+            t_cfg0 = time.monotonic()
+            # Vibe can return before its native catalog has loaded. Let its
+            # model setter validate the selection.
+            if selected and selected not in choices and current_agent != "vibe":
+                raise Conflict(
+                    "Modell nicht verfügbar. Bitte ein anderes Modell auswählen."
+                )
+            if selected and selected != option.get("currentValue"):
+                changed = rpc(
+                    alloc_id() if used_warm else 5,
+                    "session/set_config_option",
+                    dict(sessionId=thread["session"], configId="model", value=selected),
+                )
+                session = changed
+                confirmed = next((o for o in changed["configOptions"] if o["id"] == "model"), {})
+                if current_agent == "vibe":
+                    if confirmed.get("options"):
+                        choices = thread["models"] = [item["value"] for item in confirmed["options"]]
+                if confirmed.get("currentValue") != selected:
+                    raise Conflict("Modellwechsel fehlgeschlagen")
+            actual_model = selected or option.get("currentValue")
+            effort_id = (
+                "thought_level" if AGENTS[auth] == "antigravity"
+                else "thinking" if AGENTS[auth] == "vibe"
+                else "reasoning_effort"
+            )
+            level = next((o for o in session.get("configOptions", [])
+                          if o["id"] == effort_id), {})
+            levels = [item["value"] for item in level.get("options", [])]
+            if actual_model:
+                discovered[actual_model] = levels
+            if effort and effort not in levels:
+                persist()
+                raise Conflict("Denkstufe für dieses Modell nicht verfügbar")
+            if effort and effort != level.get("currentValue"):
+                changed = rpc(
+                    alloc_id() if used_warm else 6,
+                    "session/set_config_option",
+                    dict(sessionId=thread["session"], configId=effort_id, value=effort),
+                )
+                if not any(o["id"] == effort_id and o["currentValue"] == effort
+                           for o in changed["configOptions"]):
+                    raise Conflict("Denkstufe konnte nicht eingestellt werden")
+                session = changed
+            thread["model"] = actual_model
+            thread["effort"] = effort
+            thread["sessionEffort"] = effort or level.get("currentValue")
+            if AGENTS[auth] in ("antigravity", "vibe"):
+                if used_warm:
+                    thread["activeMode"] = warm_sess.active_mode
+                else:
+                    thread["activeMode"] = configure_mode(
+                        initial_session, thread["session"], mode, rpc, agent=AGENTS[auth]
+                    )
+                thread["permissionMode"] = mode
+                if AGENTS[auth] == "antigravity":
+                    record_antigravity_models(auth, choices, discovered)
+                else:
+                    record_vibe_models(auth, choices, discovered)
+            timing["acp_config_ms"] = (time.monotonic() - t_cfg0) * 1000.0
+            persist()
+
+            text = prompt
+            turn_images = list(images or [])
+            if turn_images and not supports_images:
+                raise Conflict(
+                    f"Diese Version von {_agent_display_name(current_agent)} unterstützt noch keine Bildanhänge."
+                )
+            user_message = True
+            turn_purpose = "user"
+            last_prompt = prompt or "[Bild]"
+            switched_from = (
+                prev_agent
+                if prior_max_seq > 0 and prev_agent and prev_agent != current_agent
+                else None
+            )
+            with admission:
+                if state.get("interrupt") == "stop":
+                    return {"stopped": True}, False
+                if "_queued_items" not in state:
+                    state.update(controllable=True, queued=[], queuedItems=[], steering=[], _queued_items=[], _steering_items=[])
+            while True:
+                reset_prompt_progress()
+                phase(p, "working")
+                turn_answer.clear()
+                turn_tool_calls.clear()
+                turn_had_usage_update = False
+                last_prompt = text or "[Bild]"
+                current_user_prompt = last_prompt
+                if switched_from is not None:
+                    record(
+                        dict(
+                            agentSwitch=dict(
+                                fromAgent=switched_from,
+                                toAgent=current_agent,
+                                fromAuth=prev_auth,
+                                toAuth=auth,
+                                resumed=resumed_session,
+                                handoff=bool(handoff_prefix),
+                            )
+                        )
+                    )
+                    switched_from = None
+                if user_message:
+                    if not user_recorded_once:
+                        entry = dict(
+                            role="user",
+                            text=text,
+                            auth=auth,
+                            agent=current_agent,
+                            model=thread["model"],
+                            effort=thread["sessionEffort"],
+                            requestId=request_id,
+                            purpose=turn_purpose,
+                        )
+                        if turn_images:
+                            entry["images"] = turn_images
+                        record(entry)
+                        user_recorded_once = True
+                        if state is not None:
+                            with admission:
+                                state["_prompt_recorded"] = True
+                                state.pop("pendingMessage", None)
+                else:
+                    record(dict(usageCall=True, purpose=turn_purpose, auth=auth, model=thread["model"]))
+                prompt_text = handoff_prefix + text if handoff_prefix else text
+                handoff_prefix = ""
+                blocks = prompt_blocks(pid, prompt_text, turn_images)
+                if user_message:
+                    if mcp_servers and p.get("scripts"):
+                        blocks.append(dict(type="text", text="\n\n[Hinweis der Chat-App] " + mcp_secrets.SCRIPT_HINT))
+                    blocks.append(dict(type="text", text=(
+                        "\n\n[Hinweis der Chat-App] Wenn du ein lokales Bild zeigen möchtest, "
+                        "verwende Markdown wie ![Beschreibung](bilder/plot.png) mit dem echten "
+                        "Pfad relativ zum Arbeitsverzeichnis des Chats. Kodiere Leerzeichen als %20."
+                    )))
+                prompt_sent_at = time.monotonic()
+                result = rpc(turn_id, "session/prompt", dict(
+                    sessionId=thread["session"], prompt=blocks))
+                timing["prompt_ms"] += (time.monotonic() - prompt_sent_at) * 1000.0
+                final_stop_reason = result.get("stopReason") if isinstance(result, dict) else None
+                record(result)
+                if subscription:
+                    reason = result.get("stopReason")
+                    if result.get("error") and inspect_quota_error("result.error", result["error"]):
+                        return result, False
+                    if reason and reason not in ("end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal"):
+                        if inspect_quota_error("result.stopReason", reason):
+                            return result, False
+                    # Some adapters return an ordinary response instead of a structured
+                    # error. Only flag likely notices for review, never schedule from prose.
+                    if turn_answer and sum(map(len, turn_answer)) <= 1024:
+                        notice = "".join(turn_answer).strip()
+                        if re.match(r"^(?:you['’]ve hit your usage limit|usage limit reached|"
+                                    r"nutzungslimit erreicht|quota exceeded|rate limit exceeded)\b", notice, re.I):
+                            _quota_log("reply_hint", auth, pid, chat_id, matched=False)
+                if recover_session is not None:
+                    record({"sessionRecovered": {"agent": "codex"}})
+                    recover_session = None
+                if (
+                    not turn_had_usage_update
+                    and not turn_tool_calls
+                    and not (isinstance(text, str) and text.strip().lower().startswith("/compact"))
+                ):
+                    res_counts, res_model = usage._extract_usage_counts(result)
+                    if res_counts is not None:
+                        est_ctx = usage.build_context_usage(
+                            res_counts["totalTokens"],
+                            size=None,
+                            model=res_model or thread.get("model"),
+                            auth=auth,
+                            estimated=True,
+                        )
+                        if est_ctx is not None:
+                            state["contextUsage"] = est_ctx
+                            thread["contextUsage"] = est_ctx
+                sessions[current_agent] = {
+                    "sessionId": thread["session"],
+                    "lastSeq": _chat_max_seq(pid, chat_id),
+                }
+                thread["lastAgent"] = current_agent
+                thread["lastAuth"] = auth
+                persist()
+                turn_id = alloc_id() if used_warm else max(10, turn_id + 1)
+                request_id = None
+                user_message = True
+                user_recorded_once = False
+                turn_purpose = "user"
+                turn_images = []
+                with admission:
+                    interrupt = state.pop("interrupt", None)
+                    if interrupt == "stop":
+                        stopped = True
+                        state["controllable"] = False
+                        break
+                    if state["_steering_items"]:
+                        items = state["_steering_items"]
+                        text = "\n".join(t for t, _ in items if t)
+                        turn_images = [img for _, imgs in items for img in imgs][:MAX_CHAT_IMAGES]
+                        state["steering"] = []
+                        state["_steering_items"] = []
+                        followups.clear()
+                        turn_purpose = "steer"
+                    elif followups and result.get("stopReason") == "end_turn":
+                        text = "\n".join(followups)
+                        followups.clear()
+                        user_message = False
+                        turn_purpose = "followup"
+                    elif state["_queued_items"]:
+                        item, *rest = state["_queued_items"]
+                        text, turn_images = item["text"], item["images"]
+                        _set_queued_items(state, rest)
+                        turn_purpose = "queue"
+                    else:
+                        state["controllable"] = False
+                        break
+                    # The original request no longer identifies the current prompt.
+                    state.pop("_request_id", None)
+            if not stopped and turn_answer and result.get("stopReason") == "end_turn":
+                want_name = chat_id != "main" and bool(thread.get("auto_name"))
+                _schedule_turn_meta(p, pid, chat_id, last_prompt, "".join(turn_answer), want_name)
+            clean_finish = True
+            return result, False
+        except (BrokenPipeError, OSError, AgentError) as exc:
+            if (
+                attempt == 0
+                and used_warm
+                and not turn_answer
+                and not turn_tool_calls
+                and timing["chunks"] == 0
+                and (
+                    isinstance(exc, (BrokenPipeError, OSError))
+                    or "Verbindung bei" in str(exc)
+                )
+            ):
+                return None, True
+            raise
+        finally:
+            with contextlib.suppress(Exception):
+                flush_chunks()
+            attempt_finished.set()
+            poolable = isinstance(proc, subprocess.Popen) or getattr(proc, "_poolable", False)
+            keep_warm = (
+                clean_finish
+                and not stopped
+                and final_stop_reason == "end_turn"
+                and recover_session is None
+                and not state.get("interrupt")
+                and poolable
+                and warm_sess.is_alive()
+            )
+            has_chat_secrets = _chat_has_vm_secrets(pid, chat_id)
+            if keep_warm:
+                if has_chat_secrets:
+                    try:
+                        sync_chat_secrets(p, chat_id, clear=True)
+                    except Exception:
+                        keep_warm = False
+            if keep_warm:
+                warm_sess.key = _make_warm_key(thread["session"])
+                warm_sess.agent_caps = agent_caps
+                warm_sess.supports_images = supports_images
+                warm_sess.mcp_servers = mcp_servers
+                warm_sess.initial_session = initial_session
+                warm_sess.session = session
+                warm_sess.choices = list(choices)
+                warm_sess.discovered = dict(discovered)
+                warm_sess.session_id = thread["session"]
+                warm_sess.active_mode = thread.get("activeMode")
+                warm_sess.next_rpc_id = max(warm_sess.next_rpc_id, rpc_counter[0], turn_id + 1, 20)
+                _store_warm_session(warm_sess)
+            else:
+                teardown_ms = _close_warm_session(warm_sess, sync=has_chat_secrets)
+                if has_chat_secrets:
+                    with contextlib.suppress(Exception):
+                        sync_chat_secrets(p, chat_id, clear=True)
+            if clean_finish or attempt > 0 or not used_warm:
+                total_ms = (time.monotonic() - turn_started) * 1000.0
+                if total_ms >= 200:
+                    _perf_log(
+                        "turn_timing",
+                        chat=_quota_chat_tag(pid, chat_id),
+                        agent=current_agent,
+                        auth=auth,
+                        warm=timing["warm"],
+                        auth_refresh_ms=timing["auth_refresh_ms"],
+                        vm_boot_ms=timing["vm_boot_ms"],
+                        chat_secrets_ms=timing["chat_secrets_ms"],
+                        connect_ms=timing["connect_ms"],
+                        acp_init_ms=timing["acp_init_ms"],
+                        acp_session_ms=timing["acp_session_ms"],
+                        acp_config_ms=timing["acp_config_ms"],
+                        ttft_ms=timing["ttft_ms"],
+                        prompt_ms=timing["prompt_ms"],
+                        chunks=timing["chunks"],
+                        db_write_ms=timing["db_write_ms"],
+                        teardown_ms=teardown_ms,
+                        total_ms=total_ms,
+                        stop_reason=final_stop_reason,
+                    )
+
+    try:
+        for attempt in range(2):
+            result, retry_cold = _run_attempt(attempt)
+            if not retry_cold:
+                return result
+    finally:
+        finished.set()
+        del access
+        if _chat_has_vm_secrets(pid, chat_id):
+            with contextlib.suppress(Exception):
+                sync_chat_secrets(p, chat_id, clear=True)
 
 
 def touch(pid, completed_chat=None, *, failed=False):
@@ -9147,6 +9457,7 @@ def retention_monitor():
 def monitor():
     while True:
         try:
+            _prune_warm_sessions()
             sweep(background=True)
         except Exception as exc:
             print("Idle monitor failed", type(exc).__name__, flush=True)
@@ -9642,6 +9953,7 @@ class Handler(BaseHTTPRequestHandler):
                 with limits_lock:
                     invalidate_limits(provider="google")
                     invalidate_models("google")
+                    close_warm_sessions(auth="google")
                     result = agy_login.manage(body.get("action"), body.get("code"))
                 return self.reply(200, result)
             if parts == ["projects", "mistral"]:
@@ -9652,6 +9964,7 @@ class Handler(BaseHTTPRequestHandler):
                 with limits_lock:
                     invalidate_limits(provider="mistral")
                     invalidate_models("mistral")
+                    close_warm_sessions(auth="mistral")
                     result = vibe_login.manage(body.get("action"))
                 return self.reply(200, result)
             if parts == ["projects", "settings"]:
@@ -9712,6 +10025,7 @@ class Handler(BaseHTTPRequestHandler):
                     with limits_lock:
                         invalidate_limits(provider="chatgpt")
                         invalidate_models("chatgpt")
+                        close_warm_sessions(auth="chatgpt")
                         result = account.logout()
                     return self.reply(200, result)
                 return self.reply(400, {"error": "Unknown action"})
@@ -10285,6 +10599,8 @@ class Handler(BaseHTTPRequestHandler):
                                 return self.reply(400, {"error": "Invalid archived"})
                             thread["archived"] = body["archived"]
                             _cancel_quota_resume(thread, pid, cid, "archive")
+                            if body["archived"]:
+                                close_warm_sessions(pid=pid, chat_id=cid)
                         elif action == "quota-resume":
                             auth = chat_auth(p, cid)
                             seq = _chat_max_seq(pid, cid)

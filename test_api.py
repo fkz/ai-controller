@@ -6342,3 +6342,207 @@ class PerformanceAndLoggingTests(unittest.TestCase):
         self.assertEqual(hdrs.get("Content-Encoding"), "gzip")
         decoded = json.loads(_gzip.decompress(body))
         self.assertEqual(decoded[2]["event"]["rawOutput"], huge_out)
+
+    def test_warm_acp_pool_reuses_process_reloads_secrets_and_falls_back(self):
+        class LiveFakeAcp:
+            _poolable = True
+
+            def __init__(self, *, fail_next_prompt=False):
+                self._closed = False
+                self._fail_next_prompt = fail_next_prompt
+                self._out_q = api.queue.SimpleQueue()
+                self.sent = []
+                self.model = "gpt-5.4"
+                self.effort = "medium"
+                self.stdin = self
+                self.stdout = self
+
+            def write(self, data):
+                if self._closed:
+                    raise BrokenPipeError("closed")
+                msg = json.loads(data)
+                self.sent.append(msg)
+                mid = msg.get("id")
+                method = msg.get("method")
+                if method == "initialize":
+                    self._out_q.put(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {"agentCapabilities": {"promptCapabilities": {"image": True}}},
+                    }) + "\n")
+                elif method in ("session/new", "session/load"):
+                    self._out_q.put(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {
+                            "sessionId": "sess-warm-1",
+                            "configOptions": [
+                                {
+                                    "id": "model",
+                                    "currentValue": self.model,
+                                    "options": [{"value": "gpt-5.4"}, {"value": "gpt-5.4-mini"}],
+                                },
+                                {
+                                    "id": "reasoning_effort",
+                                    "currentValue": self.effort,
+                                    "options": [{"value": "low"}, {"value": "medium"}],
+                                },
+                            ],
+                        },
+                    }) + "\n")
+                elif method == "session/set_config_option":
+                    cid = msg["params"]["configId"]
+                    val = msg["params"]["value"]
+                    if cid == "model":
+                        self.model = val
+                    elif cid == "reasoning_effort":
+                        self.effort = val
+                    self._out_q.put(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {
+                            "configOptions": [
+                                {
+                                    "id": "model",
+                                    "currentValue": self.model,
+                                    "options": [{"value": "gpt-5.4"}, {"value": "gpt-5.4-mini"}],
+                                },
+                                {
+                                    "id": "reasoning_effort",
+                                    "currentValue": self.effort,
+                                    "options": [{"value": "low"}, {"value": "medium"}],
+                                },
+                            ],
+                        },
+                    }) + "\n")
+                elif method == "session/prompt":
+                    if self._fail_next_prompt:
+                        self._fail_next_prompt = False
+                        self._closed = True
+                        self._out_q.put(None)
+                        return
+                    self._out_q.put(json.dumps({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "sess-warm-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": f"ok:{self.model}"},
+                            },
+                        },
+                    }) + "\n")
+                    self._out_q.put(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "result": {"stopReason": "end_turn"},
+                    }) + "\n")
+
+            def flush(self):
+                pass
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                item = self._out_q.get()
+                if item is None:
+                    raise StopIteration
+                return item
+
+            def poll(self):
+                return 0 if self._closed else None
+
+            def close(self):
+                if not self._closed:
+                    self._closed = True
+                    self._out_q.put(None)
+
+            def kill(self):
+                self.close()
+
+            def wait(self, timeout=None):
+                self.close()
+                return 0
+
+        p = dict(id="warm-proj", name="WarmProj", auth="chatgpt", agent="codex", vm=77, instance="inst-77", chats={})
+        api.save(p, "running")
+        procs = []
+
+        def fake_connect(*_a, **_kw):
+            pr = LiveFakeAcp()
+            procs.append(pr)
+            return pr
+
+        secret_syncs = []
+
+        def fake_sync_chat_secrets(proj, cid, secret_map):
+            secret_syncs.append((cid, dict(secret_map)))
+
+        with patch.object(api, "start"), \
+                patch.object(account, "access", return_value='{"auth_mode":"chatgpt"}'), \
+                patch.object(worker, "connect", side_effect=fake_connect) as conn, \
+                patch.object(worker, "sync_chat_secrets", side_effect=fake_sync_chat_secrets):
+            # Turn 1: cold connect -> stored in warm pool.
+            r1 = api.chat(api.projects()["warm-proj"], "Hallo 1", chat_id="main")
+            self.assertEqual(r1["stopReason"], "end_turn")
+            self.assertEqual(conn.call_count, 1)
+            self.assertIn(("warm-proj", "main"), api._warm_acp_pool)
+            self.assertEqual(
+                [m["method"] for m in procs[0].sent],
+                ["initialize", "session/new", "session/prompt"],
+            )
+
+            # Turn 2: warm hit -> skips connect, initialize, and session/load!
+            procs[0].sent.clear()
+            r2 = api.chat(api.projects()["warm-proj"], "Hallo 2", chat_id="main")
+            self.assertEqual(r2["stopReason"], "end_turn")
+            self.assertEqual(conn.call_count, 1)
+            self.assertEqual([m["method"] for m in procs[0].sent], ["session/prompt"])
+            self.assertGreaterEqual(procs[0].sent[0]["id"], 20)
+
+            # Turn 3: warm hit with model switch -> only set_config_option + prompt.
+            procs[0].sent.clear()
+            r3 = api.chat(api.projects()["warm-proj"], "Hallo 3", model="gpt-5.4-mini", chat_id="main")
+            self.assertEqual(r3["stopReason"], "end_turn")
+            self.assertEqual(conn.call_count, 1)
+            self.assertEqual(
+                [m["method"] for m in procs[0].sent],
+                ["session/set_config_option", "session/prompt"],
+            )
+
+            # Turn 4: chat secrets present -> still warm hit, syncs before turn and clears after turn!
+            api.secrets_store.set_secret("api-tok", b"super-secret", "Token")
+            proj_cur = api.projects()["warm-proj"]
+            proj_cur["chatSecrets"] = {"main": ["api-tok"]}
+            api.save(proj_cur, "running")
+            procs[0].sent.clear()
+            r4 = api.chat(api.projects()["warm-proj"], "Mit Secret", model="gpt-5.4-mini", chat_id="main")
+            self.assertEqual(r4["stopReason"], "end_turn")
+            self.assertEqual(conn.call_count, 1)
+            self.assertEqual([m["method"] for m in procs[0].sent], ["session/prompt"])
+            self.assertEqual(secret_syncs, [("main", {"api-tok": b"super-secret"}), ("main", {})])
+            self.assertIn(("warm-proj", "main"), api._warm_acp_pool)
+
+            # Turn 5: warm pipe breaks on prompt -> transparent cold fallback without duplicate user message!
+            procs[0]._fail_next_prompt = True
+            r5 = api.chat(api.projects()["warm-proj"], "Nach Abbruch", model="gpt-5.4-mini", chat_id="main")
+            self.assertEqual(r5["stopReason"], "end_turn")
+            self.assertEqual(conn.call_count, 2)
+            self.assertEqual(
+                [m["method"] for m in procs[1].sent],
+                ["initialize", "session/load", "session/set_config_option", "session/prompt"],
+            )
+            user_texts = [
+                ev["event"]["text"]
+                for ev in api.history(api.projects()["warm-proj"], "main")
+                if ev["event"].get("role") == "user"
+            ]
+            self.assertEqual(user_texts.count("Nach Abbruch"), 1)
+
+            # Idle prune evicts and closes expired warm sessions.
+            sess = api._warm_acp_pool[("warm-proj", "main")]
+            sess.last_used -= api.WARM_ACP_IDLE_SECONDS + 5
+            api._prune_warm_sessions()
+            self.assertNotIn(("warm-proj", "main"), api._warm_acp_pool)
+            self.assertTrue(sess.closed)
