@@ -6577,3 +6577,16 @@ class PerformanceAndLoggingTests(unittest.TestCase):
         self.assertEqual(results["history"], 1)
         self.assertEqual(results["compact"], 1)
         self.assertEqual(results["runs"], [])
+
+    def test_etag_304_on_usage_scripts_and_limits(self):
+        p = dict(id="etag-proj", name="EtagProj", chats={})
+        api.save(p, "off")
+        for path in (f"/{p['id']}/usage", f"/{p['id']}/scripts", "/scripts"):
+            code1, hdrs1, raw1 = self.raw_get(path)
+            self.assertEqual(code1, 200, path)
+            etag = hdrs1.get("ETag")
+            self.assertTrue(etag, path)
+            self.assertGreater(len(raw1), 0)
+            code2, _, raw2 = self.raw_get(path, headers={"If-None-Match": etag})
+            self.assertEqual(code2, 304, path)
+            self.assertEqual(raw2, b"")

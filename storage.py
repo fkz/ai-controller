@@ -126,6 +126,80 @@ def session():
 CHUNK = 256 * 1024
 DEDUP_BUFFER_LIMIT = 8 * 1024 * 1024
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+BLOB_CACHE_DIR = None
+BLOB_CACHE_MAX_BYTES = 64 * 1024 * 1024
+BLOB_CACHE_MAX_ENTRY = 8 * 1024 * 1024
+BLOB_CACHE_MAX_FILES = 256
+_blob_cache_lock = threading.Lock()
+
+
+def _cache_get(sha, expected_size):
+    cache_dir = BLOB_CACHE_DIR
+    if not cache_dir or expected_size <= 0 or expected_size > BLOB_CACHE_MAX_ENTRY:
+        return None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return None
+    path = Path(cache_dir) / sha
+    try:
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size != expected_size:
+            return None
+        with contextlib.suppress(OSError):
+            os.utime(path, None)
+        return path
+    except OSError:
+        return None
+
+
+def _cache_put(sha, data):
+    cache_dir = BLOB_CACHE_DIR
+    if not cache_dir or not data or len(data) > BLOB_CACHE_MAX_ENTRY:
+        return
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        return
+    root = Path(cache_dir)
+    with _blob_cache_lock:
+        try:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target = root / sha
+            if not target.exists():
+                tmp = root / f".{sha}.{uuid.uuid4().hex[:8]}.tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(data)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        tmp.unlink()
+                    raise
+                os.replace(tmp, target)
+            entries = []
+            total = 0
+            for child in root.iterdir():
+                if not re.fullmatch(r"[0-9a-f]{64}", child.name):
+                    continue
+                try:
+                    st = child.stat()
+                except OSError:
+                    continue
+                entries.append((st.st_mtime, st.st_size, child))
+                total += st.st_size
+            if len(entries) > BLOB_CACHE_MAX_FILES or total > BLOB_CACHE_MAX_BYTES:
+                entries.sort(key=lambda item: item[0])
+                count = len(entries)
+                for _, sz, child in entries:
+                    if count <= BLOB_CACHE_MAX_FILES and total <= BLOB_CACHE_MAX_BYTES:
+                        break
+                    if child.name == sha:
+                        continue
+                    try:
+                        child.unlink()
+                        total -= sz
+                        count -= 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
 
 class CopyReader:
@@ -512,7 +586,18 @@ def download(snapshot, name, output):
             raise ValueError("Storage Box checksum mismatch")
         output(io.BytesIO(b""), 0)
         return
+    cached = _cache_get(sha, size)
+    if cached is not None:
+        with cached.open("rb") as src:
+            output(src, size)
+        return
     if offset is not None:
+        if BLOB_CACHE_DIR and size <= BLOB_CACHE_MAX_ENTRY:
+            with session() as box:
+                data = _read_blob_range(box, snapshot["path"] + "/blobs.bin", offset, size, sha)
+            _cache_put(sha, data)
+            output(io.BytesIO(data), size)
+            return
         with tempfile.TemporaryFile() as tmp:
             with session() as box:
                 _read_blob_range(box, snapshot["path"] + "/blobs.bin", offset, size, sha, output=tmp)
@@ -521,6 +606,8 @@ def download(snapshot, name, output):
         return
     with tempfile.TemporaryDirectory() as work:
         path = fetch(Path(work), snapshot["path"] + "/" + sha, sha, sha)
+        if BLOB_CACHE_DIR and size <= BLOB_CACHE_MAX_ENTRY:
+            _cache_put(sha, path.read_bytes())
         with path.open("rb") as src:
             output(src, size)
 
@@ -534,14 +621,33 @@ def read_file(snapshot, name, max_bytes=None):
         if sha != EMPTY_SHA256:
             raise ValueError("Storage Box checksum mismatch")
         return b"", 0
+    cached = _cache_get(sha, size)
+    if cached is not None:
+        with cached.open("rb") as src:
+            data = src.read() if max_bytes is None else src.read(max_bytes)
+        return data, size
     if offset is not None:
+        cacheable = bool(BLOB_CACHE_DIR and size <= BLOB_CACHE_MAX_ENTRY)
         with session() as box:
             data = _read_blob_range(
-                box, snapshot["path"] + "/blobs.bin", offset, size, sha, max_bytes=max_bytes
+                box,
+                snapshot["path"] + "/blobs.bin",
+                offset,
+                size,
+                sha,
+                max_bytes=None if cacheable else max_bytes,
             )
+        if cacheable:
+            _cache_put(sha, data)
+            if max_bytes is not None:
+                data = data[:max_bytes]
         return data, size
     with tempfile.TemporaryDirectory() as work:
         path = fetch(Path(work), snapshot["path"] + "/" + sha, sha, sha)
+        if BLOB_CACHE_DIR and size <= BLOB_CACHE_MAX_ENTRY:
+            raw = path.read_bytes()
+            _cache_put(sha, raw)
+            return (raw if max_bytes is None else raw[:max_bytes]), size
         with path.open("rb") as src:
             data = src.read() if max_bytes is None else src.read(max_bytes)
         return data, size

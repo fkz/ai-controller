@@ -276,7 +276,7 @@ class PackedBlobStorageTests(unittest.TestCase):
             events = []
             with patch.object(storage, "BOX", "test@localhost"), patch.object(
                 storage, "session", sess
-            ):
+            ), patch.object(storage, "BLOB_CACHE_DIR", None):
                 snap = storage.publish(
                     archive, dict(id="proj1", agent="codex"), [{"seq": 1}],
                     report=lambda *args: events.append(args),
@@ -338,3 +338,42 @@ class PackedBlobStorageTests(unittest.TestCase):
                 folder = storage.Path(root) / snap["path"]
                 self.assertEqual({p.name for p in folder.iterdir()}, {"state.tgz", "manifest.json"})
                 self.assertNotIn("blobs", snap)
+
+    def test_blob_cache_avoids_repeated_sftp_and_prunes_lru(self):
+        archive = io.BytesIO()
+        b1 = b"A" * 4096
+        b2 = b"B" * 4096
+        with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+            for name, content in [("workspace/one.png", b1), ("workspace/two.png", b2)]:
+                entry = tarfile.TarInfo(name)
+                entry.size = len(content)
+                tar.addfile(entry, io.BytesIO(content))
+        archive.seek(0)
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as cache_dir:
+            base_sess = self._make_session(root)
+            calls = []
+
+            def counted_sess():
+                calls.append(1)
+                return base_sess()
+
+            with patch.object(storage, "BOX", "test@localhost"), \
+                    patch.object(storage, "session", counted_sess), \
+                    patch.object(storage, "BLOB_CACHE_DIR", storage.Path(cache_dir)), \
+                    patch.object(storage, "BLOB_CACHE_MAX_BYTES", 5000):
+                snap = storage.publish(archive, dict(id="proj3", agent="codex"), [])
+                calls.clear()
+                # First read hits SFTP and populates cache.
+                self.assertEqual(storage.read_file(snap, "one.png"), (b1, len(b1)))
+                self.assertEqual(len(calls), 1)
+                # Second read & download hit local cache with ZERO SFTP calls!
+                self.assertEqual(storage.read_file(snap, "one.png", max_bytes=10), (b1[:10], len(b1)))
+                out = io.BytesIO()
+                storage.download(snap, "one.png", lambda src, sz: (self.assertEqual(sz, len(b1)), out.write(src.read())))
+                self.assertEqual(out.getvalue(), b1)
+                self.assertEqual(len(calls), 1)
+                # Reading two.png exceeds 5000-byte cache cap and evicts one.png via LRU.
+                self.assertEqual(storage.read_file(snap, "two.png"), (b2, len(b2)))
+                self.assertEqual(len(calls), 2)
+                cached_files = list(storage.Path(cache_dir).iterdir())
+                self.assertEqual([p.name for p in cached_files], [snap["files"]["two.png"]["sha256"]])

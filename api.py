@@ -2449,6 +2449,7 @@ def init():
     invalidate_models(clear_persisted=False)
     os.umask(0o077)
     worker.STATE.mkdir(exist_ok=True)
+    storage.BLOB_CACHE_DIR = worker.STATE / "blob-cache"
     lock_file = (worker.STATE / "controller.lock").open("a")
     fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if not worker.SSH_KEY.exists():
@@ -9832,10 +9833,10 @@ class Handler(BaseHTTPRequestHandler):
                 days = qs.get("days", ["7"])[0]
                 if window not in ("300", "10080", "43200", "all") or days not in ("1", "7", "30", "90", "180"):
                     return self.reply(400, {"error": "Ungültiger Zeitraum"})
-                return self.reply(200, quota_history(None if window == "all" else int(window), int(days)))
+                return self.reply(200, quota_history(None if window == "all" else int(window), int(days)), etag=True)
             if not post and parts == ["projects", "limits"]:
                 refresh = urllib.parse.parse_qs(url.query).get("refresh", [""])[0] in ("1", "true")
-                return self.reply(200, read_limits(refresh=refresh))
+                return self.reply(200, read_limits(refresh=refresh), etag=True)
             if not post and parts == ["projects", "search"]:
                 q = urllib.parse.parse_qs(url.query).get("q", [""])[0]
                 if len(q) > 256:
@@ -9934,7 +9935,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(404, {"error": "Unknown secret"})
             if parts == ["projects", "scripts"]:
                 if not post:
-                    return self.reply(200, list_server_scripts_public())
+                    return self.reply(200, list_server_scripts_public(), etag=True)
                 return self.reply(
                     403, {"error": "Skripte werden deklarativ über Nix verwaltet."}
                 )
@@ -10101,7 +10102,7 @@ class Handler(BaseHTTPRequestHandler):
                     cid = qs.get("chatId", [None])[0]
                     if cid is not None and cid != "main" and cid not in p.get("chats", {}):
                         return self.reply(404, {"error": "Unknown chat"})
-                    return self.reply(200, project_usage(p, chat_id=cid))
+                    return self.reply(200, project_usage(p, chat_id=cid), etag=True)
                 if action == "usage-prompt":
                     qs = urllib.parse.parse_qs(url.query)
                     seq_raw = qs.get("seq", [None])[0]
@@ -10174,7 +10175,7 @@ class Handler(BaseHTTPRequestHandler):
                     if source not in ("live", "snapshot"):
                         return self.reply(400, {"error": "Ungültige Quelle"})
                     try:
-                        return self.reply(200, preview_file(p, name, source))
+                        return self.reply(200, preview_file(p, name, source), etag=(source == "snapshot"))
                     except ValueError as exc:
                         return self.reply(400, {"error": str(exc)})
                 if action == "secrets":
@@ -10275,6 +10276,7 @@ class Handler(BaseHTTPRequestHandler):
                                 limit=30,
                             ),
                         },
+                        etag=True,
                     )
                 if action == "permissions":
                     return self.reply(
