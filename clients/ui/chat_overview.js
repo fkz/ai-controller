@@ -240,11 +240,6 @@ function sectionRunGroup(group){
   const title=group.length+' × '+latest.script
   const text=el('span','')
   text.append(el('b',title),el('code',sectionArgs(latest)))
-  const start=group.at(-1).startedAt,end=latest.startedAt
-  if(Number.isFinite(start)&&Number.isFinite(end)){
-    const dates=new Intl.DateTimeFormat('de-DE',{dateStyle:'short',timeStyle:'medium'})
-    text.append(el('span',dates.formatRange(start*1000,end*1000),'run-meta'))
-  }
   const counts=new Map()
   for(const run of group){
     const {cls}=formatRunStatusBadge(run)
@@ -261,7 +256,7 @@ function sectionRunGroup(group){
     $('sectionGroup').replaceChildren(el('h2',title),el('code',sectionArgs(latest)),
       ...group.map(run=>sectionRun(run,true)))
     showSectionPage('group')
-  })
+  },group.at(-1).startedAt,latest.startedAt)
 }
 
 function sectionRun(run,inGroup=false){
@@ -275,11 +270,11 @@ function sectionRun(run,inGroup=false){
   },inGroup?null:run.startedAt)
 }
 
-function sectionRunRow(text,output,open,startedAt){
+function sectionRunRow(text,output,open,startedAt,lastStartedAt){
   const item=el('div','','section-run')
   const button=el('button','','run-link')
   button.append(text)
-  stamp(button,startedAt)
+  stamp(button,startedAt,lastStartedAt)
   button.onclick=open
   item.append(button,output)
   return item

@@ -24,13 +24,14 @@ function setup(){
     config:{},current:'p',cid:'c1',chatId:()=>ctx.cid,
     project:()=>({id:'p',name:'Project',status:'running',model:'test'}),
     selectedChat:()=>({name:'Chat'}),draftKey:()=>ctx.cid,choices:new Map(),
-    authLabel:()=>'auth',stamp(){},formatRunTimestamp:()=>'start',
+    authLabel:()=>'auth',formatRunTimestamp:()=>'start',
     request:path=>new Promise((resolve,reject)=>requests.push({path,resolve,reject}))
   })
   vm.runInContext([
     part('function scopeFilesForDisplay','function worktreeFolderInfo'),
     part('function formatBytes','function fileBadge'),
     part('function formatCompactTokens','function formatBytes'),
+    part('function messageTime','setInterval('),
     part('function formatRunSource','function openTriggeredChat'),
     overview
   ].join('\n'),ctx)
@@ -244,6 +245,36 @@ test('only consecutive calls with identical script, target, source and argument 
   }
 })
 
+test('single and grouped runs share right-hand timestamps and keep precise start times in the tooltip',()=>{
+  const {ctx}=setup()
+  const now=new Date(2027,0,1,5,48)
+  ctx.Date=class extends Date {
+    constructor(value=now){super(value)}
+  }
+  const run=(day,hour,minute,second)=>({script:'check',source:'agent',
+    startedAt:new Date(2026,11,day,hour,minute,second).getTime()/1000})
+  const first=run(31,15,30,0),last=run(31,15,55,45)
+  function timestamp(...runs){
+    const link=ctx.sectionRunGroup(runs).children[0]
+    const [content,time]=link.children
+    assert.deepEqual(content.children.map(n=>n.tag),['b','code','span'])
+    assert.equal(time.tag,'time')
+    return time
+  }
+  assert.equal(timestamp(first).text,'Donnerstag, 15:30')
+  const range=timestamp(last,first)
+  assert.equal(range.text,'Donnerstag, 15:30–15:55')
+  assert.match(range.title,/15:30:00.*15:55:45/)
+  assert.equal(range.dataset.seconds,first.startedAt)
+  assert.equal(range.dataset.endSeconds,last.startedAt)
+  assert.equal(timestamp(run(31,15,30,20),first).text,'Donnerstag, 15:30')
+  const recent=run(32,5,45,0)
+  assert.equal(timestamp(recent).text,'vor 3 Minuten')
+  assert.equal(timestamp(recent,run(32,5,42,0)).text,'05:42–05:45')
+  assert.equal(timestamp(recent,first).text,'Donnerstag, 15:30 –\nheute, 05:45')
+  assert.equal(ctx.messageTime(first.startedAt,new Date(2027,0,10),last.startedAt),'31.12.26, 15:30–15:55')
+})
+
 test('overview and history show latest output and mixed results, with older logs in the group',async()=>{
   const {ctx,$,requests}=setup()
   ctx.openChatOverview()
@@ -254,10 +285,11 @@ test('overview and history show latest output and mixed results, with older logs
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal($('sectionRuns').childElementCount,3)
   const [link,output]=$('sectionRuns').children[0].children
-  const [title,args,range,meta]=link.children[0].children
+  const [content,range]=link.children
+  const [title,args,meta]=content.children
   assert.equal(title.text,'7 × check')
   assert.equal(args.text,'Keine Parameter')
-  assert.match(range.text,/\d+:\d+:\d+.*–.*\d+:\d+:\d+/)
+  assert.match(range.text,/\d+:\d+–\d+:\d+/)
   assert.equal(meta.children[0].text,'6 erfolgreich')
   assert.equal(meta.children[2].text,'1 fehlgeschlagen')
   function expand(panel,expected){

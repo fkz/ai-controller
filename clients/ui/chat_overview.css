@@ -74,6 +74,7 @@
 #sectionGroup>code{margin:5px 0 10px}
 .run-link code{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin:3px 0}
 .run-link time{max-width:31%;text-align:right}
+.run-link time[data-end-seconds]{max-width:40%;white-space:pre-line;text-wrap:balance}
 .run-link::after{content:"";width:6px;height:6px;transform:rotate(-45deg);border:solid #81928a;border-width:0 1.5px 1.5px 0;margin:6px 5px 0 0;flex:none}
 .run-meta{display:block;font-size:12px;color:#65736e}
 .run-meta strong{font-weight:600;color:#506e8d}

@@ -1984,41 +1984,59 @@ function empty(title,description,create=false){
   }
   return n
 }
-function messageTime(seconds,now=new Date()){
+function messageTime(seconds,now=new Date(),endSeconds){
   const date=new Date(seconds*1000)
-  const minutes=Math.floor((now-date)/60000)
-  if(minutes<1)return 'jetzt'
-  if(minutes<60)return minutes===1?'vor 1 Minute':'vor '+minutes+' Minuten'
+  const end=Number.isFinite(endSeconds)?new Date(endSeconds*1000):null
+  if(!end){
+    const minutes=Math.floor((now-date)/60000)
+    if(minutes<1)return 'jetzt'
+    if(minutes<60)return minutes===1?'vor 1 Minute':'vor '+minutes+' Minuten'
+  }
   const day=d=>Date.UTC(d.getFullYear(),d.getMonth(),d.getDate())
-  const days=(day(now)-day(date))/86400000
   if(!messageTime._fmtClock&&typeof Intl!=='undefined'&&Intl.DateTimeFormat){
     messageTime._fmtClock=new Intl.DateTimeFormat('de-DE',{hour:'2-digit',minute:'2-digit'})
     messageTime._fmtWeekday=new Intl.DateTimeFormat('de-DE',{weekday:'long'})
     messageTime._fmtShortDate=new Intl.DateTimeFormat('de-DE',{dateStyle:'short'})
     messageTime._fmtFull=new Intl.DateTimeFormat('de-DE',{dateStyle:'short',timeStyle:'medium'})
   }
-  const clock=messageTime._fmtClock?messageTime._fmtClock.format(date):date.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})
-  if(!days)return clock
-  const dayStr=days<7
-    ?(messageTime._fmtWeekday?messageTime._fmtWeekday.format(date):date.toLocaleDateString('de-DE',{weekday:'long'}))
-    :(messageTime._fmtShortDate?messageTime._fmtShortDate.format(date):date.toLocaleDateString('de-DE',{dateStyle:'short'}))
-  return dayStr+', '+clock
+  const clock=d=>messageTime._fmtClock?messageTime._fmtClock.format(d):d.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})
+  const crossesDay=end&&day(date)!==day(end)
+  function dayPrefix(d){
+    const days=(day(now)-day(d))/86400000
+    if(!days)return crossesDay?'heute, ':''
+    const name=days<7
+      ?(messageTime._fmtWeekday?messageTime._fmtWeekday.format(d):d.toLocaleDateString('de-DE',{weekday:'long'}))
+      :(messageTime._fmtShortDate?messageTime._fmtShortDate.format(d):d.toLocaleDateString('de-DE',{dateStyle:'short'}))
+    return name+', '
+  }
+  const startTime=clock(date)
+  const start=dayPrefix(date)+startTime
+  if(!end)return start
+  const endTime=clock(end)
+  if(crossesDay)return start+' –\n'+dayPrefix(end)+endTime
+  return startTime===endTime?start:start+'–'+endTime
 }
 
-function stamp(node,time){
+function stamp(node,time,endSeconds){
   if(!Number.isFinite(time))return null
-  const label=el('time',messageTime(time))
+  const label=el('time',messageTime(time,new Date(),endSeconds))
   label.dataset.seconds=time
   const d=new Date(time*1000)
   label.dateTime=d.toISOString()
   label.title=messageTime._fmtFull?messageTime._fmtFull.format(d):d.toLocaleString('de-DE')
+  if(Number.isFinite(endSeconds)){
+    label.dataset.endSeconds=endSeconds
+    label.title=messageTime._fmtFull?.formatRange?.(d,endSeconds*1000)
+      ??label.title+' – '+new Date(endSeconds*1000).toLocaleString('de-DE')
+  }
   node.append(label)
   return label
 }
 setInterval(()=>{
   if(typeof document!=='undefined'&&document.hidden)return
+  const now=new Date()
   for(const label of document.querySelectorAll('time[data-seconds]')){
-    const value=messageTime(Number(label.dataset.seconds))
+    const value=messageTime(Number(label.dataset.seconds),now,Number(label.dataset.endSeconds))
     if(label.textContent!==value)label.textContent=value
   }
 },10000)
