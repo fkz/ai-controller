@@ -6,41 +6,55 @@ let activeOverview=null
 
 function syncChatOverview(p,chat){
   const state=activeOverview
-  if(!state||!p||state.pid!==p.id||state.cid!==chatId()||state.origin!==config){
+  // A project can be opened from the list or alongside an unrelated chat.
+  if(state?.cid===null){
+    p=projects.find(item=>item.id===state.pid)
+    chat=null
+  }else if(state?.cid!==chatId())p=null
+  if(!state||!p||state.pid!==p.id||state.origin!==config){
     $('sections').close()
     return
   }
+  const isProject=state.cid===null
   const name=chat?.name||p.name
-  const model=choices.get(draftKey())?.model||chat?.model||p.model||agentDisplayName(chat?.agent||p.agent)
   const home=state.page==='home'
-  const titles={home:name,usage:'Token & Kosten',history:'Skriptläufe',group:'Einzelläufe',run:'Skriptausführung',prompt:'Anfragedetails'}
+  const titles={home:name,usage:'Token & Kosten',history:'Skriptläufe',group:'Einzelläufe',run:'Skriptausführung',prompt:'Anfragedetails',
+    files:'Dateien',secrets:'Secrets',scripts:'Skripte'}
   $('sectionHeading').textContent=titles[state.page]
+  if(isProject&&home)renderProjectChats(state,p)
   const scopedChat=state.scope===state.cid?chat:p.chats?.find(c=>c.id===state.scope)
   const scopeName=state.scope===null?p.name:scopedChat?.name||state.scope
   const promptEntry=state.page==='prompt'?state.promptEntry:null
   const promptChatName=promptEntry?(promptEntry.chatName||p.chats?.find(c=>c.id===promptEntry.chatId)?.name||(promptEntry.chatId==='main'?'Hauptchat':promptEntry.chatId)):''
-  $('sectionSubtitle').textContent=home?p.name+' · '+model:state.page==='usage'?scopeName:state.page==='prompt'?[promptChatName,promptEntry?.model||'Standardmodell'].filter(Boolean).join(' · '):p.name+' · '+name
+  let subtitle=isProject?p.name:p.name+' · '+name
+  if(home){
+    subtitle=isProject?['Projekt',p.agent&&agentDisplayName(p.agent),p.model].filter(Boolean).join(' · ')
+      :p.name+' · '+(choices.get(draftKey())?.model||chat?.model||p.model||agentDisplayName(chat?.agent||p.agent))
+  }else if(state.page==='usage')subtitle=scopeName
+  else if(promptEntry)subtitle=[promptChatName,promptEntry.model||'Standardmodell'].filter(Boolean).join(' · ')
+  $('sectionSubtitle').textContent=subtitle
   if(home||state.page==='usage')loadSectionUsage(state,p)
   $('sectionSubtitle').title=state.scope===null&&state.page==='usage'?'':authLabel((state.page==='prompt'?p.chats?.find(c=>c.id===promptEntry?.chatId):scopedChat)?.auth||p.auth)
   $('sectionRename').hidden=!home||!chat
   $('sectionVm').hidden=!home
   $('sectionVm').dataset.status=p.status
-  $('sectionVm').textContent=({running:'VM aktiv',starting:'VM startet',stopping:'VM stoppt',off:'VM aus',deleting:'Wird gelöscht'})[p.status]||p.status
+  $('sectionVm').textContent=vmLabel(p)
 }
 
-function showSectionPage(page,restore){
+function showSectionPage(page,restore,scope=activeOverview.scope){
   const state=activeOverview
   const dialog=$('sections')
   if(state.page&&!restore){
-    state.stack.push({page:state.page,scroll:dialog.scrollTop,focus:document.activeElement})
+    state.stack.push({page:state.page,scope:state.scope,scroll:dialog.scrollTop,focus:document.activeElement})
   }
   state.page=page
   state.report=null
   const usage=page==='usage'
   $('sectionHome').hidden=page!=='home'
   $('sectionCost').hidden=page!=='home'&&!usage
-  $('sectionScope').hidden=!usage
-  if(!usage&&page!=='prompt')state.scope=state.cid
+  $('sectionScope').hidden=!usage||state.cid===null
+  state.scope=usage||page==='prompt'?scope:state.cid
+  $('sectionWorkspace').hidden=!['files','secrets','scripts'].includes(page)
   $('sectionContext').hidden=true
   $('sectionUsage').hidden=!usage
   $('sectionBreakdown').hidden=!usage
@@ -53,7 +67,7 @@ function showSectionPage(page,restore){
   $('sectionRunDetail').hidden=page!=='run'
   $('sectionPromptDetail').hidden=page!=='prompt'
   const previous=state.stack.at(-1)?.page
-  $('chatTab').querySelector('span').textContent=({history:'Skriptläufe',group:'Einzelläufe',home:'Übersicht',usage:'Token & Kosten'})[previous]||'Zum Chat'
+  $('chatTab').querySelector('span').textContent=({history:'Skriptläufe',group:'Einzelläufe',home:'Übersicht',usage:'Token & Kosten'})[previous]||(state.cid===null?'Zurück':'Zum Chat')
   syncChatOverview(project(),selectedChat())
   const target=restore?.focus?.isConnected?restore.focus:$('chatTab')
   target.focus({preventScroll:true})
@@ -62,13 +76,23 @@ function showSectionPage(page,restore){
 
 function backInOverview(){
   const previous=activeOverview.stack.pop()
-  if(previous)showSectionPage(previous.page,previous)
+  if(previous)showSectionPage(previous.page,previous,previous.scope)
+  else if(activeOverview.cid===null)$('sections').close()
   else selectTab('history')
 }
 
 function openChatOverview(page='home'){
+  openOverview(current,chatId(),page)
+}
+
+function openProjectInfo(pid){
+  openOverview(pid,null,'home')
+}
+
+function openOverview(pid,cid,page){
   const dialog=$('sections')
-  const state={pid:current,cid:chatId(),origin:config,metric:'cost',stack:[],scope:chatId(),reports:new Map(),promptDetails:new Map(),promptEntry:null,promptReqId:0}
+  const isProject=cid===null
+  const state={pid,cid,origin:config,metric:'cost',stack:[],scope:cid,reports:new Map(),promptDetails:new Map(),promptEntry:null,promptReqId:0}
   activeOverview=state
   dialog.onclose=()=>{
     if(dialog.open)return
@@ -77,6 +101,9 @@ function openChatOverview(page='home'){
     state.promptDetails.clear()
     state.promptEntry=null
     state.report=null
+    for(const key of ['files','secrets','scripts'])$(key+'Tab').onclick=null
+    $('sectionChatList').replaceChildren()
+    $('sectionWorkspace').replaceChildren()
     $('sectionDetails').replaceChildren()
     $('sectionLimits').open=false
     $('sectionRuns').replaceChildren()
@@ -89,6 +116,9 @@ function openChatOverview(page='home'){
     e.preventDefault()
     backInOverview()
   }
+  $('sectionChats').hidden=!isProject
+  $('sectionRunsTitle').textContent=isProject?'Skriptläufe im Projekt':'Skriptläufe im Chat'
+  $('sectionHistoryNote').textContent='Die letzten Aufrufe aus diesem '+(isProject?'Projekt':'Chat')+', neueste zuerst'
   $('chatTab').onclick=backInOverview
   $('sectionPrice').onclick=$('sectionMini').onclick=()=>showSectionPage('usage')
   $('sectionRunHistory').disabled=true
@@ -110,31 +140,129 @@ function openChatOverview(page='home'){
   showSectionPage(page)
   if(page==='usage')return
   const loading='Wird geladen …'
-  for(const key of ['files','secrets','scripts'])setSectionRow(key,'',loading)
+  for(const key of ['files','secrets','scripts']){
+    setSectionRow(key,'',loading)
+    $(key+'Tab').disabled=isProject
+    $(key+'Tab').onclick=()=>selectTab(key)
+  }
   $('sectionRuns').textContent=loading
 
   async function load(key,renderData){
-    const query=key==='files'?'live=1&scope=':'chatId='
-    const path='/'+state.pid+'/'+key+'?'+query+encodeURIComponent(state.cid)+(key==='scripts'?'&runScope=chat':'')
+    const query=key==='files'?'?live=1&scope='+encodeURIComponent(cid??'all')
+      :isProject?'':'?chatId='+encodeURIComponent(cid)+(key==='scripts'?'&runScope=chat':'')
+    const path='/'+pid+'/'+key+query
     const data=await request(path).catch(()=>null)
     if(!dialog.open||activeOverview!==state||state.origin!==config)return
-    if(data)renderData(data)
-    else{
+    if(data){
+      renderData(data)
+      if(isProject){
+        $(key+'Tab').disabled=false
+        $(key+'Tab').onclick=()=>{
+          renderProjectWorkspace(key,data)
+          showSectionPage(key)
+        }
+      }
+    }else{
       setSectionRow(key,'–','Nicht verfügbar')
       if(key==='scripts')$('sectionRuns').textContent='Skriptläufe nicht verfügbar'
     }
   }
-  load('files',data=>setSectionRow('files',...sectionFiles(data,state.cid)))
-  load('secrets',data=>setSectionRow('secrets',...sectionSecrets(data)))
+  load('files',data=>setSectionRow('files',...sectionFiles(data,cid??'all')))
+  load('secrets',data=>setSectionRow('secrets',...sectionSecrets(data,isProject)))
   load('scripts',data=>{
     const jobs=(data.cronJobs||[]).filter(job=>job.enabled).length
     setSectionRow('scripts',data.enabled.length,jobs===1?'1 geplanter Job':jobs+' geplante Jobs')
-    const runs=chatScriptRuns(data.runs||[],state.pid,state.cid)
+    const runs=isProject?(data.runs||[]).filter(run=>run.project===pid):chatScriptRuns(data.runs||[],pid,cid)
     state.groups=groupScriptRuns(runs)
     $('sectionRuns').replaceChildren(...state.groups.slice(0,3).map(sectionRunGroup))
     $('sectionRunHistory').disabled=!runs.length
-    if(!runs.length)$('sectionRuns').textContent='Keine Skriptläufe für diesen Chat gefunden.'
+    if(!runs.length)$('sectionRuns').textContent=isProject?'Noch keine Skriptläufe in diesem Projekt.':'Keine Skriptläufe für diesen Chat gefunden.'
   })
+}
+
+function renderProjectChats(state,p){
+  const rows=(p.chats||[]).filter(c=>!c.archived).map(c=>chatRow(p,c)).sort(compareChats)
+  const add=$('sectionNewChat')
+  add.disabled=!!(p.exclusive||actions.has(p.id)||p.status==='deleting')
+  add.onclick=()=>{
+    $('sections').close()
+    newChat(p.id)
+  }
+  const limit=3
+  const shown=state.allChats?rows:rows.slice(0,limit)
+  const signature=JSON.stringify([state.allChats,rows.length,current,chatId(),
+    shown.map(({c,label,rank})=>[c.id,c.name,c.agent,c.lastReplyAt,label,rank])])
+  if(state.chatSignature===signature)return
+  state.chatSignature=signature
+  $('sectionChatCount').textContent=rows.length===1?'1 Chat':rows.length+' Chats'
+  const list=$('sectionChatList')
+  list.replaceChildren(...shown.map(row=>{
+    const button=chatButton(row)
+    button.onclick=()=>{
+      $('sections').close()
+      select(p.id,row.c.id)
+    }
+    return button
+  }))
+  if(!rows.length)list.append(el('p','Keine Chats außerhalb des Archivs.','quota-note'))
+  const more=$('sectionAllChats')
+  more.hidden=rows.length<=limit
+  more.textContent=state.allChats?'Weniger anzeigen':'Alle '+rows.length+' Chats anzeigen'
+  more.setAttribute('aria-expanded',String(!!state.allChats))
+  more.onclick=()=>{
+    state.allChats=!state.allChats
+    syncChatOverview()
+  }
+}
+
+function renderProjectWorkspace(key,data){
+  const box=$('sectionWorkspace')
+  box.replaceChildren()
+  function row(parent,name,detail){
+    const item=el('div','','workspace-item')
+    item.append(el('b',name),el('span',detail))
+    parent.append(item)
+  }
+  if(key==='files'){
+    const [count,note]=sectionFiles(data,'all')
+    row(box,count==='–'?'Dateien':count+(count==='1'?' Datei':' Dateien'),note)
+    function folder(parent,node){
+      for(const dir of node.sortedDirs){
+        const group=el('details')
+        group.append(el('summary',dir.name+' ('+dir.count+')'))
+        group.ontoggle=()=>{
+          if(group.open&&group.childElementCount===1)folder(group,dir)
+        }
+        parent.append(group)
+      }
+      for(const file of node.files)row(parent,file.name,formatBytes(file.size))
+    }
+    folder(box,buildFileTree(data.files))
+  }else if(key==='secrets'){
+    const shared=new Set(data.granted||[])
+    const chats=new Map((data.chats||[]).map(c=>[c.id,c.name]))
+    const scoped=new Map()
+    for(const [cid,names] of Object.entries(data.chatGrants||{})){
+      for(const name of names){
+        if(shared.has(name))continue
+        if(!scoped.has(name))scoped.set(name,[])
+        scoped.get(name).push(chats.get(cid)||cid)
+      }
+    }
+    for(const name of shared)row(box,name,'Projektweit')
+    for(const [name,names] of scoped)row(box,name,'Nur in Chats · '+names.join(', '))
+    if(!box.childElementCount)row(box,'Keine Secrets freigegeben','')
+  }else{
+    const scripts=new Map((data.available||[]).map(item=>[item.name,item]))
+    for(const entry of data.enabled){
+      const item=scripts.get(entry.name)
+      row(box,entry.name,[item?.description,item?.target==='worker'?'Worker-VM':item?'Controller':''].filter(Boolean).join(' · '))
+    }
+    if(!data.enabled.length)row(box,'Keine Skripte aktiviert','')
+    for(const job of data.cronJobs||[]){
+      row(box,job.name,[job.enabled?'Geplant':'Pausiert',job.schedule,job.script].filter(Boolean).join(' · '))
+    }
+  }
 }
 
 function setSectionRow(key,count,note){
@@ -156,9 +284,11 @@ function sectionFiles(data,cid){
   return [fmtDeInt(count)+(data.truncated?'+':''),label+(data.truncated?' · Auszug':data.source==='snapshot'?' · Sicherung':'')]
 }
 
-function sectionSecrets(data){
+function sectionSecrets(data,isProject=false){
   const shared=new Set(data.granted||[])
-  const all=new Set([...shared,...(data.chatGranted||[])])
+  const grants=isProject?Object.values(data.chatGrants||{}).flat():data.chatGranted||[]
+  const all=new Set([...shared,...grants])
+  if(isProject)return [all.size,shared.size+' projektweit · '+(all.size-shared.size)+' nur in Chats']
   return [all.size,shared.size+' im Projekt · '+(all.size-shared.size)+' nur im Chat']
 }
 
@@ -173,7 +303,7 @@ function groupScriptRuns(runs){
   const groups=[]
   let previous
   for(const run of runs){
-    const key=JSON.stringify([run.script,run.target,run.source,run.args])
+    const key=JSON.stringify([run.script,run.target,run.source,run.chat,run.job,run.args])
     if(key!==previous)groups.push([])
     groups.at(-1).push(run)
     previous=key
@@ -186,10 +316,17 @@ function sectionArgs(run){
   return run.args.map(arg=>/^[\w./:@%+=,-]+$/.test(arg)?arg:JSON.stringify(arg)).join(' ')
 }
 
+function sectionRunSource(run){
+  const source=formatRunSource(run.source,run.job)
+  if(activeOverview?.cid!==null||!run.chat)return source
+  const p=projects.find(item=>item.id===activeOverview.pid)
+  return source+' · '+(p?.chats?.find(c=>c.id===run.chat)?.name||run.chat)
+}
+
 function sectionRunStatus(run){
   const badge=formatRunStatusBadge(run)
   const meta=el('span','','run-meta')
-  meta.append(el('strong',badge.cls==='ok'?'Erfolgreich':badge.text,'run-'+badge.cls),' · '+formatRunSource(run.source))
+  meta.append(el('strong',badge.cls==='ok'?'Erfolgreich':badge.text,'run-'+badge.cls),' · '+sectionRunSource(run))
   if(Number.isFinite(run.durationMs))meta.append(' · '+(run.durationMs/1000).toLocaleString('de-DE',{maximumFractionDigits:2})+' s')
   return meta
 }
@@ -250,7 +387,7 @@ function sectionRunGroup(group){
   for(const [cls,count] of counts){
     meta.append(el('strong',count+' '+labels[cls],'run-'+cls),' · ')
   }
-  meta.append(formatRunSource(latest.source))
+  meta.append(sectionRunSource(latest))
   text.append(meta)
   return sectionRunRow(text,sectionRunOutput(latest,{latest:true}),()=>{
     $('sectionGroup').replaceChildren(el('h2',title),el('code',sectionArgs(latest)),
@@ -295,6 +432,7 @@ function renderRunDetail(run){
 
 function switchUsageScope(cid){
   const state=activeOverview
+  if(state.cid===null)return showSectionPage('usage',null,cid)
   state.scope=cid
   $('sections').scrollTop=0
   syncChatOverview(project(),selectedChat())
@@ -313,7 +451,7 @@ function refreshSectionUsage(){
 
 async function loadSectionUsage(state,p){
   const cid=state.scope
-  const chat=cid===state.cid?selectedChat():p.chats?.find(c=>c.id===cid)
+  const chat=cid!==null&&cid===state.cid?selectedChat():p.chats?.find(c=>c.id===cid)
   const projectScope=cid===null
   const key=JSON.stringify(projectScope
     ?[p.status,p.chats?.map(c=>[c.id,c.lastSeq,c.name,!!c.progress])]
@@ -334,7 +472,7 @@ async function loadSectionUsage(state,p){
       details.replaceChildren(...usageDetailNodes(report.data,p,switchUsageScope,report.limit,()=>{
         report.limit+=100
         renderRequests()
-      },entry=>openPromptDetail(state,entry)))
+      },entry=>openPromptDetail(state,entry),state.cid))
     }
     renderRequests()
   }

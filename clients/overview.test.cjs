@@ -166,13 +166,10 @@ test('renderTree places drafts at the very top and newly started chats at the to
   readSection()[0].onclick()
   assert.equal(panel().children[0].children[0].text,'Alt')
   assert.equal(panel().children[0].children[1].text,'Codex')
-  const dialog=$('projectInfo')
-  dialog.showModal=()=>{dialog.open=true}
+  let details
+  ctx.openProjectInfo=id=>{details=id}
   $('projectDetails').onclick()
-  assert.equal($('infoName').textContent,'Alpha')
-  assert.equal($('infoVm').textContent,'VM aktiv')
-  assert.equal($('infoChats').children.length,4)
-  dialog.open=false
+  assert.equal(details,'p1')
 
   $('projectPicker').close=()=>{}
   $('projectOptions').children[1].onclick()

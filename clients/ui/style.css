@@ -852,9 +852,8 @@ header #status.stopping::before,i.stopping{background:#e5ad19}
 #editRecoveryDraft{background:transparent;border-color:transparent}
 .agent-switch-divider time{white-space:nowrap}
 nav .children .project-row .project{display:flex;align-items:center;text-align:left}
-.project-row small,#infoChats small{color:var(--mute);white-space:nowrap}
+.project-row small{color:var(--mute);white-space:nowrap}
 nav .children .project-row .info{width:auto;color:var(--accent)}
-#infoChats button{width:100%;display:flex;justify-content:space-between;gap:12px;margin:6px 0;text-align:left;overflow-wrap:anywhere}
 #infoName,.project-row span{overflow-wrap:anywhere}
 
 .shutdown-card{background:var(--panel);border-radius:10px;padding:10px 12px;font-size:13px;overflow-wrap:anywhere}

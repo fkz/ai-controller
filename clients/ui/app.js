@@ -1268,6 +1268,8 @@ function appendReadProjects(content,matches,renderChatButton){
     }
     const info=el('button','Details','info')
     info.setAttribute('aria-label','Projektdetails für '+p.name)
+    info.setAttribute('aria-haspopup','dialog')
+    info.setAttribute('aria-controls','sections')
     info.onclick=()=>openProjectInfo(p.id)
     header.append(button,info)
     content.append(header)
@@ -1341,7 +1343,6 @@ function renderTree(){
   const stoppingProjects=projects.filter(p=>p.shutdown)
   renderShutdown($('shutdownList'),stoppingProjects.filter(p=>p.id!==current))
   renderShutdown($('shutdownChat'),stoppingProjects.filter(p=>p.id===current))
-  refreshProjectInfo()
   const list=$('list'), summary=$('summary')
   const query=$('chatSearch').value.trim().toLowerCase(), showArchived=$('showArchived').checked, showOlder=Boolean($('showOlder')?.checked)
   const activeMatches=query&&searchState.query===query?searchState.matches:null
@@ -1507,30 +1508,6 @@ function renderTree(){
 function vmLabel(p){
   return ({running:'VM aktiv',starting:'VM startet',stopping:'VM stoppt',off:'VM aus',deleting:'Wird gelöscht'})[p.status]||p.status||'VM unbekannt'
 }
-function openProjectInfo(id){
-  const dialog=$('projectInfo')
-  dialog.dataset.pid=id
-  dialog.showModal()
-  refreshProjectInfo()
-}
-function refreshProjectInfo(){
-  const dialog=$('projectInfo')
-  if(!dialog.open)return
-  const p=projects.find(item=>item.id===dialog.dataset.pid)
-  if(!p)return dialog.close()
-  $('infoName').textContent=p.name
-  $('infoVm').textContent=vmLabel(p)
-  $('infoModel').textContent=[p.agent,p.model].filter(Boolean).join(' · ')
-  const chats=(p.chats||[]).filter(c=>!c.archived).map(c=>chatRow(p,c)).sort(compareChats)
-  $('infoChats').replaceChildren(...chats.map(row=>{
-    const button=el('button',row.c.name)
-    if(row.label)button.append(el('small',row.label))
-    button.onclick=()=>{dialog.close();select(id,row.c.id)}
-    return button
-  }))
-  if(!chats.length)$('infoChats').textContent='Keine Chats außerhalb des Archivs.'
-}
-
 const DEFAULT_PLACEHOLDER='Aufgabe eingeben …'
 function activeSuggestion(){
   const p=project(), chat=selectedChat()
@@ -3236,9 +3213,6 @@ document.addEventListener('keydown',event=>{
 })
 $('title').onclick=()=>openChatOverview()
 $('sectionRename').onclick=()=>$('editChat').click()
-$('filesTab').onclick=()=>selectTab('files')
-$('secretsTab').onclick=()=>selectTab('secrets')
-$('scriptsTab').onclick=()=>selectTab('scripts')
 if($('contextUsage'))$('contextUsage').onclick=()=>openChatOverview('usage')
 
 function formatCompactTokens(n){
@@ -3373,10 +3347,9 @@ function budgetSourceNote(provider){
   }
   return 'Heuristik ohne Abo-Abfrage (Annahme ≈ '+weekly+' · Kontingente aktualisieren für Plan)'
 }
-function usageDetailNodes(data,p,onChat,limit,onMore,onPrompt){
+function usageDetailNodes(data,p,onChat,limit,onMore,onPrompt,activeCid=chatId()){
   const nodes=[]
   const fmt=n=>n==null?'–':fmtDeInt(n)
-  const activeCid=chatId()
   const activeAuth=p?.chats?.find(c=>c.id===data.chatId)?.auth||p?.auth
   const isChatScope=data.scope!=='project'
   const cards=el('div','','usage-cards')

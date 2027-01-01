@@ -21,13 +21,17 @@ function setup(){
   const requests=[]
   const ctx=vm.createContext({
     $,el,document:{activeElement:null},fmtDeInt:n=>n.toLocaleString('de-DE'),
-    config:{},current:'p',cid:'c1',chatId:()=>ctx.cid,
+    config:{},projects:[],actions:new Map(),current:'p',cid:'c1',chatId:()=>ctx.cid,
     project:()=>({id:'p',name:'Project',status:'running',model:'test'}),
     selectedChat:()=>({name:'Chat'}),draftKey:()=>ctx.cid,choices:new Map(),
     authLabel:()=>'auth',formatRunTimestamp:()=>'start',
     request:path=>new Promise((resolve,reject)=>requests.push({path,resolve,reject}))
   })
   vm.runInContext([
+    part('function vmLabel','const DEFAULT_PLACEHOLDER'),
+    part('function agentDisplayName','function isDynamicCatalogAuth'),
+    part('function isUnread','function visibleProjects'),
+    part('function buildFileTree','let fileBrowser'),
     part('function scopeFilesForDisplay','function worktreeFolderInfo'),
     part('function formatBytes','function fileBadge'),
     part('function formatCompactTokens','function formatBytes'),
@@ -440,4 +444,87 @@ test('clicking a prompt opens detail view with parallel tool groups, script/secr
   })
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(findNode($('sectionPromptDetail'),n=>n.className==='prompt-jump-btn'),null)
+})
+
+test('project overview uses the requested project without selecting its chats and preserves usage navigation',async()=>{
+  const {ctx,$,requests}=setup()
+  ctx.projects=[{id:'q',name:'Alpha',status:'running',agent:'vibe',model:'medium',chats:[
+    {id:'main',name:'Hauptchat',lastSeq:12},
+    {id:'archived',name:'Archiv',archived:true},
+    {id:'new',name:'Neuer Chat'},
+    {id:'read',name:'Gelesen',lastSeq:5},
+    {id:'unread',name:'Offen',completedAt:1}
+  ]}]
+  ctx.openProjectInfo('q')
+  assert.deepEqual(requests.map(r=>r.path),['/q/usage','/q/files?live=1&scope=all','/q/secrets','/q/scripts'])
+  assert.equal($('sectionHeading').textContent,'Alpha')
+  assert.equal($('sectionSubtitle').textContent,'Projekt · Mistral Vibe · medium')
+  assert.equal($('sectionVm').textContent,'VM aktiv')
+  assert.equal($('sectionRename').hidden,true)
+  assert.equal($('sectionChatCount').textContent,'4 Chats')
+  assert.equal($('sectionChatList').children.length,3)
+  $('sectionAllChats').onclick()
+  assert.deepEqual(Array.from($('sectionChatList').children,b=>b.children[0].text),['Neuer Chat','Offen','Hauptchat','Gelesen'])
+  const data={scope:'project',cost:{totalUsd:4},prompts:[],measured:0,totals:{},chats:[{chatId:'main',name:'Hauptchat'}]}
+  requests[0].resolve(data)
+  await new Promise(resolve=>setImmediate(resolve))
+  $('sectionPrice').onclick()
+  assert.equal($('sectionScope').hidden,true)
+  const [chat]=$('sectionDetails').children.find(n=>n.className==='usage-chat-list').children
+  assert.equal(chat.className,'usage-chat-row')
+  chat.onclick()
+  assert.equal(requests[4].path,'/q/usage?chatId=main')
+  assert.equal($('sectionSubtitle').textContent,'Hauptchat')
+  $('chatTab').onclick()
+  assert.equal($('sectionSubtitle').textContent,'Alpha')
+  assert.equal($('sectionUsd').textContent,'4,00 $')
+  $('chatTab').onclick()
+  assert.equal(ctx.current,'p')
+  assert.equal(ctx.chatId(),'c1')
+  let selected
+  ctx.select=(pid,cid)=>{selected=[pid,cid]}
+  $('sectionChatList').children[1].onclick()
+  assert.deepEqual(selected,['q','unread'])
+  assert.equal($('sections').open,false)
+})
+
+test('project workspace shows shared and chat grants, all worktrees and runs only from this project',async()=>{
+  const {ctx,$,requests}=setup()
+  const p={id:'q',name:'Alpha',status:'off',exclusive:true,chats:[]}
+  ctx.projects=[p]
+  ctx.openProjectInfo('q')
+  assert.equal($('sectionNewChat').disabled,true)
+  assert.match($('sectionChatList').children[0].text,/Keine Chats/)
+  requests[1].resolve({files:{'main.txt':{size:12},'worktrees/c2/b':{size:100}}})
+  requests[2].resolve({granted:['shared'],chatGrants:{a:['only'],b:['only']},chatGranted:['unrelated']})
+  const run={project:'q',source:'agent',script:'test',status:'completed'}
+  requests[3].resolve({enabled:[{name:'test'}],runs:[
+    {...run,chat:'a'},{...run,chat:'b'},{...run,source:'cron',job:'task'},{...run,project:'p'}
+  ]})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal($('filesCount').textContent,'2')
+  assert.equal($('secretsCount').textContent,2)
+  assert.equal($('sectionRuns').children.length,3)
+  $('filesTab').onclick()
+  const folder=$('sectionWorkspace').children[1]
+  assert.equal(folder.children[0].text,'worktrees (1)')
+  folder.open=true
+  folder.ontoggle()
+  assert.equal(folder.children[1].children[0].text,'c2 (1)')
+  $('chatTab').onclick()
+  $('secretsTab').onclick()
+  assert.equal($('sectionWorkspace').children[1].children[1].text,'Nur in Chats · a, b')
+  $('chatTab').onclick()
+  $('scriptsTab').onclick()
+  assert.equal($('sectionWorkspace').children[0].children[0].text,'test')
+  $('chatTab').onclick()
+  p.status='running'
+  ctx.syncChatOverview()
+  assert.equal($('sectionVm').textContent,'VM aktiv')
+  ctx.projects=[]
+  ctx.syncChatOverview()
+  assert.equal($('sections').open,false)
+  ctx.openChatOverview()
+  assert.equal($('sectionChats').hidden,true)
+  assert.equal($('sectionRename').hidden,false)
 })

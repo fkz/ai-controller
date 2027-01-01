@@ -33,7 +33,7 @@
       <div id="filterMeta"></div>
       <div class="filter-actions">
         <button id="projectNewChat"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Neuer Chat</button>
-        <button id="projectDetails" aria-haspopup="dialog" aria-controls="projectInfo"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg>Projektdetails</button>
+        <button id="projectDetails" aria-haspopup="dialog" aria-controls="sections"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg>Projektdetails</button>
       </div>
     </div>
   </section>
@@ -46,12 +46,6 @@
   </button>
   <button id="updateNotice" hidden></button>
 </aside>
-<main>
-<header><button id="backToList" type="button" aria-label="Zurück zur Chatliste" title="Zurück zur Chatliste"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button><div class="header-name"><h2><button id="title" disabled aria-haspopup="dialog" aria-controls="sections" title="Chatbereiche öffnen">Projekte</button></h2><span id="status"></span></div>
-<button id="toggle" hidden></button>
-<button type="button" id="moreChat" aria-label="Weitere Chataktionen" aria-expanded="false" aria-controls="headerActions">⋮</button>
-<div id="headerActions" class="header-actions"><button hidden id="editChat" aria-label="Chat umbenennen" title="Chat umbenennen">✎</button><button hidden id="regenTitle" type="button" aria-label="Titel neu generieren" title="Titel neu generieren"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg></button><button hidden id="moveChat" type="button" aria-label="Chat in anderes Projekt verschieben" title="Chat in anderes Projekt verschieben"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M10 13h6m-2.5-2.5L16 13l-2.5 2.5"/></svg></button></div></header>
-<div id="shutdownChat" hidden></div>
 <dialog id="sections" aria-labelledby="sectionHeading">
   <div class="section-toolbar">
     <button id="chatTab"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19 12H5m7-7-7 7 7 7"/></svg><span>Zum Chat</span></button>
@@ -73,6 +67,16 @@
   </div>
   <div id="sectionContext" hidden></div>
   <div id="sectionHome">
+    <section id="sectionChats" hidden>
+      <div class="section-line">
+        <h2 id="sectionChatCount"></h2>
+        <button id="sectionNewChat"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Neuer Chat</button>
+      </div>
+      <div class="project-card">
+        <div id="sectionChatList"></div>
+        <button id="sectionAllChats" aria-controls="sectionChatList" hidden></button>
+      </div>
+    </section>
     <h2>Arbeitsbereich</h2>
     <div id="tabs">
       <button id="filesTab">
@@ -88,11 +92,12 @@
         <span>Skripte<span id="scriptsDetail"></span></span><b id="scriptsCount"></b>
       </button>
     </div>
-    <h2 class="runs-title"><button id="sectionRunHistory">Skriptläufe im Chat <span>Verlauf ›</span></button></h2>
+    <h2 class="runs-title"><button id="sectionRunHistory"><b id="sectionRunsTitle">Skriptläufe im Chat</b> <span>Verlauf ›</span></button></h2>
     <div id="sectionRuns" class="section-runs"></div>
   </div>
+  <div id="sectionWorkspace" class="project-card" hidden></div>
   <div id="sectionHistory" hidden>
-    <p>Die letzten Aufrufe aus diesem Chat, neueste zuerst</p>
+    <p id="sectionHistoryNote"></p>
     <div id="sectionHistoryList" class="section-runs"></div>
   </div>
   <div id="sectionGroup" class="section-runs" hidden></div>
@@ -117,6 +122,12 @@
     <div id="sectionDetails"></div>
   </div>
 </dialog>
+<main>
+<header><button id="backToList" type="button" aria-label="Zurück zur Chatliste" title="Zurück zur Chatliste"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></svg></button><div class="header-name"><h2><button id="title" disabled aria-haspopup="dialog" aria-controls="sections" title="Chatbereiche öffnen">Projekte</button></h2><span id="status"></span></div>
+<button id="toggle" hidden></button>
+<button type="button" id="moreChat" aria-label="Weitere Chataktionen" aria-expanded="false" aria-controls="headerActions">⋮</button>
+<div id="headerActions" class="header-actions"><button hidden id="editChat" aria-label="Chat umbenennen" title="Chat umbenennen">✎</button><button hidden id="regenTitle" type="button" aria-label="Titel neu generieren" title="Titel neu generieren"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg></button><button hidden id="moveChat" type="button" aria-label="Chat in anderes Projekt verschieben" title="Chat in anderes Projekt verschieben"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M10 13h6m-2.5-2.5L16 13l-2.5 2.5"/></svg></button></div></header>
+<div id="shutdownChat" hidden></div>
 <div id="warning" hidden></div>
 <div id="login" hidden><strong>Mit ChatGPT anmelden</strong><p>Öffne OpenAI und gib dort diesen Gerätecode ein. Teile ihn mit niemandem.</p><code id="code"></code> <button id="verify" class="primary">OpenAI öffnen ↗</button></div>
 <div id="loading" hidden role="status"><progress aria-label="Ansicht wird geladen"></progress><span id="loadingText"></span><time id="loadingElapsed"></time></div>
@@ -159,7 +170,6 @@
   <div class="filter-heading"><h2 id="pickerHeading">Alle Projekte</h2><form method="dialog"><button>Schließen</button></form></div>
   <div id="projectOptions"></div>
 </dialog>
-<dialog id="projectInfo" aria-labelledby="infoName"><form method="dialog"><button>Schließen</button></form><h1 id="infoName"></h1><p id="infoVm"></p><p id="infoModel"></p><h2>Chats</h2><div id="infoChats"></div></dialog>
 <dialog id="connection" aria-labelledby="settingsTitle">
 <div id="connectionBrand" class="brand"><b class="logo">›_</b> Controller</div>
 <div id="settingsBar">
