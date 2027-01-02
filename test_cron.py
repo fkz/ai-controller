@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -116,6 +117,337 @@ class CronAndScriptTriggerTests(unittest.TestCase):
             "AI_CRON_JOBS": str(cron_file),
         }
 
+    def test_widget_cli_and_snapshot(self):
+        pid = self.call("", {"name": "Server"}, 201)["id"]
+        cid = self.call(f"/{pid}/chats", {"name": "Update"}, 201)["id"]
+        scripts = {"check": {"target": "controller", "content": f"""#!/bin/sh
+set -e
+echo normal
+test "$AI_WIDGET_SUPPORTED" = 1
+echo "<strong>$AI_TRIGGER_TOKEN &amp; a&amp;bcd</strong>" | ai-chat --widget 'Status a&bcd' --chat {cid}
+if echo '<p>second</p>' | ai-chat --widget 'Duplicate'; then exit 1; fi
+"""}}
+        jobs = {"daily": {"schedule": "@daily", "script": "check", "project": pid}}
+        with patch.dict(os.environ, self._write_configs(scripts, jobs)), patch.object(
+            scripts_store, "resolve_bound_secrets", return_value={"key": b"a&bcd"}
+        ):
+            self.call("/widgets", {}, code=405)
+            self.assertEqual(self.call("/widgets"), [])
+            run = self.call("/cron", {"action": "run", "name": "daily", "wait": True})
+            self.assertEqual(run["exitCode"], 0, run["stderr"])
+            self.assertEqual(run["stdout"], "normal\n")
+            self.assertEqual(run["triggers"], [])
+            widget, = self.call("/widgets")
+            self.assertEqual(widget["title"], "Status [REDACTED]")
+            self.assertEqual(widget["content"][0], ["strong", ["[REDACTED] & [REDACTED]"]])
+            self.assertEqual(widget["chats"][0]["chatId"], cid)
+            self.assertEqual(widget["job"], "daily")
+            self.assertFalse(widget["stale"])
+            self.assertNotIn("stdout", widget)
+            def start():
+                return api.create_script_run("check", project_id=pid, chat_id="main", job_name="daily")
+            older, newer = start(), start()
+            api.finish_script_run(newer, status="completed", widget={"title": "New", "content": ["ok"]})
+            api.finish_script_run(older, status="completed", widget={"title": "Old", "content": ["old"]})
+            latest, = self.call("/widgets")
+            self.assertEqual(latest["title"], "New")
+            self.assertEqual(latest["id"], widget["id"])
+            self.assertFalse(latest["stale"])
+            self.assertEqual(latest["chats"], [])
+            api.finish_script_run(start(), status="failed", widget={"title": "Invalid"})
+            with patch.object(api, "MAX_SCRIPT_RUNS", 1):
+                api.create_script_run("other")
+            stale, = self.call("/widgets")
+            self.assertEqual(stale["runId"], newer)
+            self.assertTrue(stale["stale"])
+            self.assertEqual(stale["lastStatus"], "failed")
+        with patch.dict(os.environ, self._write_configs({}, {})):
+            self.assertEqual(self.call("/widgets"), [])
+
+    def test_json_data_feeds_multiple_views_and_combines_sources(self):
+        pid = self.call("", {"name": "Controller"}, 201)["id"]
+        cid = self.call(f"/{pid}/chats", {"name": "Release"}, 201)["id"]
+        scripts = {"publish": {"content": f"""#!/bin/sh
+set -e
+test "$AI_DATA_SUPPORTED" = 1
+echo normal
+echo '{{"rev":"abc","extra":"internal"}}' | ai-chat --data --chat {cid}
+if echo '<p>second</p>' | ai-chat --widget 'Duplicate'; then exit 1; fi
+"""}, "status": {"content": "echo test"}}
+        jobs = {"daily": {"schedule": "@daily", "script": "publish", "project": pid}}
+        env = self._write_configs(scripts, jobs)
+        manifest = self.tmp / "views.json"
+        env["AI_WIDGETS"] = str(manifest)
+
+        def view(inputs, code):
+            return dict(title="Check", inputs=inputs, storePaths=["/nix/store/test"],
+                        content=f"""#!{sys.executable}
+import json, os, sys
+assert 'AI_TRIGGER_TOKEN' not in os.environ
+data = json.load(sys.stdin)
+assert set(data) == {set(inputs)!r}
+{code}
+""")
+
+        manifest.write_text(json.dumps({
+            "compare": view({"published":"publish", "active":"status"}, """
+left, right = data["published"], data["active"]
+if right["data"] == {"rev": "broken"}:
+    print("<script>bad</script>")
+elif left["stale"]:
+    print(left["status"])
+elif left["data"] is None or right["data"] is None:
+    print("partial")
+else:
+    print("match" if left["data"]["rev"] == right["data"]["rev"] else "diff")
+"""),
+            "summary": view({"p":"publish"}, 'print((data["p"]["data"] or {}).get("rev", "unknown"))'),
+        }))
+
+        def cards():
+            return {item["id"]: item for item in self.call("/widgets")}
+
+        def status(rev):
+            rid = api.create_script_run("status")
+            api.finish_script_run(rid, status="completed", widget={"data":{"rev":rev}})
+
+        # Use the local Python interpreter for these trusted test fixtures only.
+        with patch.dict(os.environ, env), patch.object(scripts_store, "_resolve_bwrap_binary", return_value=None), \
+                patch.object(scripts_store, "render_widget", wraps=scripts_store.render_widget) as render:
+            api.refresh_widget_views()
+            self.assertEqual(render.call_count, 2)
+            self.assertIn("partial", str(cards()["view:compare"]["content"]))
+            run = self.call("/cron", {"action": "run", "name": "daily", "wait": True})
+            self.assertEqual(run["exitCode"], 0, run["stderr"])
+            self.assertEqual(run["stdout"], "normal\n")
+            self.assertEqual(render.call_count, 4)
+            self.assertIn("abc", str(cards()["view:summary"]["content"]))
+            status("xyz")
+            self.assertIn("diff", str(cards()["view:compare"]["content"]))
+            status("abc")
+            card = cards()["view:compare"]
+            self.assertIn("match", str(card["content"]))
+            self.assertEqual(card["chats"][0]["chatId"], cid)
+            self.assertNotIn("internal", str(cards()))
+            self.assertTrue(all(card["inputTimes"].values()))
+            self.assertEqual(render.call_count, 6)  # Reads never render.
+            status("broken")
+            stale = cards()["view:compare"]
+            self.assertEqual(stale["lastStatus"], "render_error")
+            self.assertEqual(stale["content"], card["content"])
+            self.assertEqual(stale["inputTimes"], card["inputTimes"])
+            status("xyz")
+            self.assertFalse(cards()["view:compare"]["stale"])
+            # A removed chat cannot invalidate a visible source, even on a failed attempt.
+            hidden = api.create_script_run("publish", project_id=pid, chat_id="removed")
+            api.finish_script_run(hidden, status="failed")
+            self.assertIn("diff", str(cards()["view:compare"]["content"]))
+            rid = api.create_script_run("publish", project_id=pid, chat_id=cid)
+            api.finish_script_run(rid, status="failed", stderr="hidden log")
+            self.assertIn("failed", str(cards()["view:compare"]["content"]))
+            self.assertNotIn("hidden log", str(cards()))
+            with patch.dict(os.environ, self._write_configs(scripts, {})):
+                self.assertEqual(cards()["view:compare"]["content"], [])
+
+    def test_widget_actions_require_manifest_and_project_enablement(self):
+        pid = self.call("", {"name": "Controller"}, 201)["id"]
+        env = self._write_configs({"probe": {"content": "echo manual"}}, {})
+        manifest = self.tmp / "views.json"
+        env["AI_WIDGETS"] = str(manifest)
+        html = "<h3>Sample</h3><widget-action>sample</widget-action>"
+        view = dict(title="Card", inputs={"sample": "probe"}, storePaths=["/nix/store/test"],
+                    content="echo test", actions={"sample": {"label": "Check", "confirmation": "Run?"}})
+        manifest.write_text(json.dumps({"check": view}))
+        with patch.dict(os.environ, env), patch.object(scripts_store, "run_on_controller") as run:
+            run.return_value = dict(exitCode=0, timedOut=False, truncated=False, stdout=html, stderr="", durationMs=5)
+            api.refresh_widget_views()
+
+            def action():
+                card, = self.call("/widgets")
+                entry, = card["actions"]
+                return entry
+
+            self.assertEqual(action()["projects"], [])
+            path = f"/{pid}/scripts"
+            self.call(path, {"action": "enable", "name": "probe"})
+            self.assertEqual(action(), dict(alias="sample", script="probe", label="Check",
+                                            confirmation="Run?", running=False, projectless=False,
+                                            projects=[dict(id=pid, name="Controller")]))
+            self.assertEqual(run.call_count, 1)
+            rid = api.create_script_run("probe", project_id=pid)
+            self.assertTrue(action()["running"])
+            api.finish_script_run(rid, status="completed")
+            self.assertFalse(action()["running"])
+            body = {"action": "run", "name": "probe", "args": [], "chatId": "main"}
+            self.assertEqual(self.call(path, body)["exitCode"], 0)
+            self.call(path, {"action": "disable", "name": "probe"})
+            self.assertEqual(action()["projects"], [])
+            self.call(path, body, code=403)
+            view["actions"] = {}
+            manifest.write_text(json.dumps({"check": view}))
+            self.assertEqual(self.call("/widgets")[0]["actions"], [])
+        with self.assertRaises(ValueError):
+            scripts_store.parse_widget({"html": html, "title": "Direct"}, {}, None)
+
+    def test_widget_history_migration_preserves_manual_runs(self):
+        rid = api.create_script_run("probe", source="manual", project_id="app", chat_id="main")
+        api.finish_script_run(rid, status="completed", stdout="previous")
+        with api.db:
+            api.db.execute("ALTER TABLE script_runs DROP COLUMN widget")
+        api.db.close()
+        api.lock_file.close()
+        api.init()
+        self.addCleanup(api.db.close)
+        self.addCleanup(api.lock_file.close)
+        row, = self.call("/script-runs")
+        self.assertEqual((row["source"], row["chat"], row["stdout"], row["widget"]),
+                         ("manual", "main", "previous", None))
+
+    def test_widget_runs_have_no_originating_chat_and_require_explicit_permission(self):
+        pid = self.call("", {"name": "Controller"}, 201)["id"]
+        env = self._write_configs({"probe": {"content": """#!/bin/sh
+set -e
+echo "$AI_RUN_SOURCE/$AI_PROJECT_ID/$AI_CHAT_ID"
+echo '{"rev":1}' | ai-chat --data
+"""}}, {})
+        manifest = self.tmp / "views.json"
+        env["AI_WIDGETS"] = str(manifest)
+        action = {"label": "Check", "confirmation": "Run?"}
+        views = {"check": dict(title="Card", inputs={"sample": "probe"}, storePaths=["/nix/store/test"],
+                               content="echo test", actions={"sample": action})}
+        manifest.write_text(json.dumps(views))
+        path = "/widgets/run"
+        body = dict(widget="view:check", action="sample", project=pid)
+        with patch.dict(os.environ, env), patch.object(scripts_store, "_resolve_bwrap_binary", return_value=None):
+            self.call(path, code=405)
+            self.call(path, body, 403)
+            self.call(f"/{pid}/scripts", {"action": "enable", "name": "probe"})
+            self.call(path, dict(body, project=None), 403)
+            self.call(path, dict(body, action="probe"), 403)
+            self.call(path, dict(body, args=["extra"]), 400)
+            self.call(path, dict(body, chatId="main"), 400)
+            self.assertEqual(self.call("/script-runs"), [])
+            run = self.call(path, body)
+            self.assertEqual(run["exitCode"], 0, run)
+            self.assertEqual(run["stdout"].strip(), f"widget/{pid}/")
+            self.assertEqual(api._script_outputs()[1]["probe"]["data"], {"rev": 1})
+            row, = self.call(f"/{pid}/scripts")["runs"]
+            self.assertEqual((row["source"], row["widget"], row["project"], row["chat"]),
+                             ("widget", "Card", pid, None))
+            self.assertEqual(self.call(f"/{pid}/scripts?runScope=chat")["runs"], [])
+            self.assertNotIn("runs", self.call("/cron?jobsOnly=1"))
+            self.assertEqual(self.call("/script-runs?id=" + str(run["runId"])), [row])
+            self.call("/script-runs?id=99999999999999999999", code=400)
+            api.create_script_run("other", source="widget")
+            api.create_script_run("probe", source="agent")
+            summary, = self.call("/script-runs?summary=1&script=missing&script=probe&source=widget&limit=1")
+            self.assertEqual(summary["id"], run["runId"])
+            self.assertFalse({"args","stdout","stderr","triggers","error"} & summary.keys())
+            self.call(f"/{pid}/scripts", {"action": "disable", "name": "probe"})
+            self.call(path, body, 403)
+            action["projectless"] = True
+            manifest.write_text(json.dumps(views))
+            self.assertTrue(self.call("/widgets")[0]["actions"][0]["projectless"])
+            self.call(path, body, 400)
+            result = self.call(path, dict(body, project=None))
+            self.assertEqual(result["stdout"].strip(), "widget//")
+            self.assertIsNone(self.call("/script-runs")[0]["project"])
+
+    def test_device_specific_widget_uses_cached_history_without_exposing_other_entries(self):
+        env = self._write_configs({"probe": {"content": "echo test"}}, {})
+        manifest = self.tmp / "views.json"
+        env["AI_WIDGETS"] = str(manifest)
+        html = ("<p><client-revision></client-revision><client-behind>history</client-behind></p>"
+                "<code><client-revision>full</client-revision></code>"
+                "<client-build>history</client-build>")
+        manifest.write_text(json.dumps({"versions": {
+            "inputs": {"history": "probe"}, "title": "Versionen", "storePaths": ["/nix/store/test"],
+            "content": "echo test",
+        }}))
+        old, new = "a"*40, "a"*39 + "b"
+        with patch.dict(os.environ, env), patch.object(scripts_store, "run_on_controller") as run:
+            run.return_value = dict(exitCode=0, timedOut=False, truncated=False, stdout=html)
+            api.finish_script_run(api.create_script_run("probe"), status="completed",
+                                  widget={"data": {"build": 204, "behind": {old: 5, new: 0}}})
+
+            def content(revision):
+                card, = self.call("/widgets?clientRevision=" + revision)
+                return card["content"]
+
+            self.assertEqual(content(old), [["p", [old[:10], "5"]], ["code", [old]], "199"])
+            self.assertEqual(content(new), [["p", [new[:10], "0"]], ["code", [new]], "204"])
+            self.assertEqual(content("b"*40)[0][1][1], "–")
+            self.assertEqual(content("bad")[0][1], ["–", "–"])
+            self.assertEqual(run.call_count, 1)
+            api.finish_script_run(api.create_script_run("probe"), status="failed")
+            self.assertEqual(content(old)[0][1][1], "–")
+            self.assertEqual(content(old)[-1], "199")
+            run.return_value["exitCode"] = 1
+            api.finish_script_run(api.create_script_run("probe"), status="completed",
+                                  widget={"data": {"behind": {old: 9}}})
+            self.assertEqual(content(old)[0][1][1], "–")
+        with self.assertRaises(ValueError):
+            scripts_store.parse_widget({"html": html, "title": "Direct"}, {}, None)
+
+    def test_json_validation_redaction_and_renderer_restrictions(self):
+        cleaned = scripts_store.parse_widget(
+            {"data":{"a&bcd":[{"token":"abc123xyz", "numeric":56789}]}},
+            {"key":b"a&bcd","pin":b"56789"}, "abc123xyz")
+        self.assertEqual(cleaned["data"]["[REDACTED]"], [{"token":"[REDACTED]", "numeric":"[REDACTED]"}])
+        deep = {}
+        for _ in range(34):
+            deep = {"nested": deep}
+        for data in ([], 1, None, deep, {"k":float("inf")}, {"k":float("nan")}, {"k":"x"*65536}):
+            with self.assertRaises(ValueError):
+                scripts_store.parse_widget({"data":data}, {}, None)
+        view = dict(content="echo ok", title="Widget", network=True, writePaths=["/tmp"])
+        with self.assertRaises(ValueError):
+            scripts_store.render_widget("check", view, {})
+        view["storePaths"] = ["/nix/store/test"]
+        with patch.object(scripts_store, "run_on_controller") as run:
+            run.return_value = dict(exitCode=0, timedOut=False, truncated=False, stdout="ok")
+            scripts_store.render_widget("check", view, {"input":{}})
+            script, secrets = run.call_args.args
+            self.assertFalse(script["network"])
+            self.assertTrue(script["sandbox"])
+            self.assertNotIn("writePaths", script)
+            self.assertEqual(secrets, {})
+            self.assertEqual(set(run.call_args.kwargs), {"source", "stdin_bytes"})
+            self.assertEqual(json.loads(run.call_args.kwargs["stdin_bytes"]), {"input":{}})
+
+    def test_cron_watch_paths_skip_unchanged_retry_failures_and_allow_manual(self):
+        signal = Path(self.enterContext(tempfile.TemporaryDirectory())) / "status"
+        job = {"script": "probe", "schedule": "* * * * *", "watchPaths": [str(signal)]}
+        env = self._write_configs({"probe": {"content": "echo ok"}}, {"watch": job})
+        with patch.dict(os.environ, env), patch.object(scripts_store, "run_on_controller") as run:
+            run.return_value = dict(exitCode=0, timedOut=False, durationMs=1, stdout="ok", stderr="", truncated=False)
+            t = 1800000000
+            self.assertEqual(api.cron_tick(t, wait=True), [])
+            self.assertEqual(api.cron_tick(t + 60, wait=True), ["watch"])
+            self.assertEqual(api.cron_tick(t + 120, wait=True), [])
+            self.assertEqual(len(self.call("/script-runs")), 1)
+            self.call("/cron", {"action": "run", "name": "watch", "wait": True})
+            signal.write_text("pending")
+            run.return_value["exitCode"] = 1
+            self.assertEqual(api.cron_tick(t + 180, wait=True), ["watch"])
+            run.return_value["exitCode"] = 0
+            self.assertEqual(api.cron_tick(t + 240, wait=True), ["watch"])
+            self.assertEqual(api.cron_tick(t + 300, wait=True), [])
+            signal.unlink()
+            self.assertEqual(api.cron_tick(t + 360, wait=True), ["watch"])
+            self.assertEqual(run.call_count, 5)
+
+    def test_widget_markup_limits(self):
+        for html in ("<script>alert(1)</script>", "<img src=x>", "<b onclick=x>bad</b>",
+                     "<a href='file:///'>link</a>", "<p>", "x"*32769, "<br>"*1025,
+                     "<b>"*13 + "x" + "</b>"*13):
+            with self.assertRaises(ValueError):
+                scripts_store.parse_widget({"title": "Test", "html": html}, {}, "token")
+        widget = scripts_store.parse_widget(
+            {"title": "Test", "html": "<p>&lt;script&gt;<br/>Text</p>"}, {}, "token"
+        )
+        self.assertEqual(widget["content"], [["p", ["<script>", ["br", []], "Text"]]])
+
     def test_chat_runs_filter_origin_before_limit_and_preserve_project_view(self):
         pid = self.call("", {"name": "Werkstatt"}, 201)["id"]
         cid = self.call(f"/{pid}/chats", {"name": "Tests"}, 201)["id"]
@@ -135,6 +467,7 @@ class CronAndScriptTriggerTests(unittest.TestCase):
             runs = self.call(path + "&runScope=chat")["runs"]
             self.assertEqual([r["id"] for r in runs], [manual, agent])
             self.assertEqual(runs[1]["args"], ["--label", "two words"])
+            self.assertEqual(runs[1]["chatName"], "Tests")
             self.assertEqual(runs[1]["stdout"], "result")
             self.assertEqual(runs[1]["stderr"], "warning")
             self.assertTrue(runs[1]["truncated"])
@@ -290,6 +623,7 @@ class CronAndScriptTriggerTests(unittest.TestCase):
                         "set -e\n"
                         "echo \"LEAK_TEST:$AI_TRIGGER_TOKEN\"\n"
                         "echo \"URL:$AI_TRIGGER_URL\"\n"
+                        "echo '<p>Check</p>' | ai-chat --widget Disk\n"
                         "ai-chat --list-projects >/dev/null\n"
                         "if [ \"$1\" = \"trigger\" ]; then\n"
                         "  printf 'Fehler in service-x: Disk 95%% voll\\nBitte pruefen!' | "
@@ -330,6 +664,9 @@ class CronAndScriptTriggerTests(unittest.TestCase):
             trig = res["triggers"][0]
             self.assertEqual(trig["projectId"], pid)
             self.assertEqual(trig["chatName"], "Disk-Warnung")
+            widget = next(w for w in self.call("/widgets") if w["job"] == "disk-watch")
+            self.assertEqual(widget["chats"][0]["chatId"], trig["chatId"])
+            self.assertNotIn("promptPreview", widget["chats"][0])
             self.assertTrue(trig["created"])
             self.assertIn("Disk 95% voll", trig["promptPreview"])
 

@@ -1,4 +1,4 @@
-{ pkgs ? import <nixpkgs> {} }:
+{ pkgs ? import <nixpkgs> {}, revision ? "" }:
 let
   icons = pkgs.runCommand "ai-controller-icons" {
     nativeBuildInputs = [ pkgs.librsvg ];
@@ -15,6 +15,7 @@ let
     cp -r ${../ui} "$out/ui"
     chmod u+w "$out/ui" "$out/ui/index.html"
     substituteInPlace "$out/ui/index.html" --replace-fail '@appVersion@' '${pkgs.lib.removeSuffix "\n" (builtins.readFile ../../VERSION)}'
+    substituteInPlace "$out/ui/index.html" --replace-fail '@appRevision@' ${pkgs.lib.escapeShellArg revision}
     cp ${./package.json} "$out/desktop/package.json"
     cp ${./main.cjs} "$out/desktop/main.cjs"
     cp ${./preload.cjs} "$out/desktop/preload.cjs"

@@ -2,6 +2,7 @@
 
 import base64
 import hmac
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -937,6 +938,154 @@ class _ScriptCgroup:
         self.path = None
 
 
+class _WidgetParser(HTMLParser):
+    """Turn a small, static HTML subset into data, never browser markup."""
+
+    TAGS = frozenset("p br strong b em i code pre mark ul ol li table thead tbody tr th td details summary".split())
+
+    def __init__(self, *, renderer=False):
+        super().__init__()
+        self.tags = self.TAGS
+        if renderer:
+            self.tags |= {
+                "client-revision", "client-behind", "client-build", "client-version",
+                "widget-android", "widget-desktop", "widget-pair", "widget-distance",
+                "widget-status", "widget-ref", "widget-action", "widget-action-disabled", "h3", "small", "span",
+            }
+        self.nodes = []
+        self.stack = [(None, self.nodes)]
+        self.count = 0
+
+    def handle_starttag(self, tag, attrs):
+        self.count += 1
+        if tag not in self.tags or attrs:
+            raise ValueError("Widget enthält ein nicht erlaubtes Element oder Attribute.")
+        if len(self.stack) > 12 or self.count > 1024:
+            raise ValueError("Widget ist zu komplex.")
+        children = []
+        self.stack[-1][1].append([tag, children])
+        if tag != "br":
+            self.stack.append((tag, children))
+
+    def handle_startendtag(self, tag, attrs):
+        if tag == "br":
+            self.handle_starttag(tag, attrs)
+        else:
+            super().handle_startendtag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if self.stack[-1][0] != tag:
+            raise ValueError("Widget-Tags sind nicht korrekt verschachtelt.")
+        self.stack.pop()
+
+    def handle_data(self, data):
+        self.stack[-1][1].append(data)
+
+
+def parse_widget(body, secret_map, token, *, renderer=False):
+    """Accept one redacted JSON object or a direct HTML fragment per run."""
+    needles = _redaction_needles(secret_map, (token,))
+
+    def redact(value):
+        for needle in needles:
+            value = value.replace(needle, "[REDACTED]")
+        return value
+
+    def clean(value, depth=0):
+        if depth > 32:
+            raise ValueError("JSON zu tief verschachtelt.")
+        if isinstance(value, dict):
+            return {redact(k): clean(v, depth+1) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(v, depth+1) for v in value]
+        if isinstance(value, str):
+            return redact(value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            text = str(value)
+            if redact(text) != text:
+                return "[REDACTED]"
+        return value
+
+    if "data" in body:
+        if not isinstance(body["data"], dict) or "html" in body:
+            raise ValueError("Ein JSON-Objekt wird erwartet.")
+        result = {"data": clean(body["data"])}
+    else:
+        title, html = body.get("title"), body.get("html")
+        if not isinstance(title, str) or not title.strip() or len(title) > 100:
+            raise ValueError("Widget-Titel muss 1 bis 100 Zeichen haben.")
+        if not isinstance(html, str) or not html.strip() or len(html) > 32768:
+            raise ValueError("Widget muss 1 bis 32768 Zeichen haben.")
+        parser = _WidgetParser(renderer=renderer)
+        try:
+            parser.feed(html)
+            parser.close()
+            if len(parser.stack) != 1:
+                raise ValueError("Nicht geschlossene Widget-Tags.")
+        except (AssertionError, ValueError):
+            raise ValueError("Ungültiges Widget-HTML. Nur einfache Tags ohne Attribute sind erlaubt.") from None
+        result = {"title": redact(title.strip()), "content": clean(parser.nodes)}
+
+    chat_id = body.get("chatId")
+    project = body.get("project")
+    if chat_id is not None:
+        if not all(isinstance(v, str) and 0 < len(v) <= 128 for v in (project, chat_id)):
+            raise ValueError("Widget-Chat benötigt Projekt und Chat-ID.")
+        result["links"] = [[redact(project), redact(chat_id)]]
+    if len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode()) > MAX_OUTPUT_CHARS:
+        raise ValueError("Widget ist zu groß.")
+    return result
+
+
+def widget_views():
+    path = os.getenv("AI_WIDGETS")
+    if not path:
+        return {}
+    try:
+        views = json.loads(Path(path).read_text("utf-8"))
+        if not isinstance(views, dict):
+            raise ValueError
+        for name, view in views.items():
+            validate_name(name)
+            if not isinstance(view, dict) or not isinstance(view.get("inputs"), dict) or not view["inputs"]:
+                raise ValueError
+            for source in view["inputs"].values():
+                validate_name(source)
+            actions = view.get("actions", {})
+            if not isinstance(actions, dict):
+                raise ValueError
+            for alias, action in actions.items():
+                if alias not in view["inputs"] or not isinstance(action, dict):
+                    raise ValueError
+                if not isinstance(action.get("projectless", False), bool):
+                    raise ValueError
+                if not all(isinstance(action.get(k), str) and action[k].strip() for k in ("label", "confirmation")):
+                    raise ValueError
+            validate_content(view.get("content"))
+            if not isinstance(view.get("title"), str) or not 1 <= len(view["title"].strip()) <= 100:
+                raise ValueError
+    except (OSError, ValueError):
+        print("Invalid AI_WIDGETS manifest", flush=True)
+        return {}
+    return views
+
+
+def render_widget(name, view, inputs):
+    # Reuse the controller sandbox without a trigger session, secrets, host mounts or network.
+    paths = validate_store_paths(view.get("storePaths"))
+    if not paths:
+        raise ValueError("Widget-Renderer benötigt eine Nix-Closure.")
+    script = dict(
+        name=name, content=view["content"], storePaths=paths,
+        shell=view.get("shell"), envBin=view.get("envBin"), pathDirs=view.get("pathDirs"),
+        network=False, sandbox=True, timeout=5, memoryMax="128M", cpuQuota="100%", tasksMax=16,
+    )
+    output = run_on_controller(script, {}, source="widget", stdin_bytes=json.dumps(inputs).encode())
+    if output["timedOut"] or output["exitCode"] != 0 or output["truncated"]:
+        raise ValueError("Widget-Renderer fehlgeschlagen.")
+    return parse_widget({"title": view["title"], "html": output["stdout"]}, {}, None, renderer=True)
+
+
 class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -1002,7 +1151,7 @@ class ScriptTriggerServer:
                     return self._send_json(500, {"error": str(exc)})
 
             def do_POST(self):
-                if self.path != "/trigger":
+                if self.path not in ("/trigger", "/widget"):
                     return self._send_json(404, {"error": "Not found"})
                 session = self._auth()
                 if not session:
@@ -1015,10 +1164,20 @@ class ScriptTriggerServer:
                     return self._send_json(413, {"error": "Payload too large"})
                 try:
                     body = json.loads(self.rfile.read(length))
-                except (ValueError, UnicodeDecodeError):
+                except (ValueError, RecursionError):
                     return self._send_json(400, {"error": "Invalid JSON"})
                 if not isinstance(body, dict):
                     return self._send_json(400, {"error": "Expected JSON object"})
+                if self.path == "/widget":
+                    with session["lock"]:
+                        if not session["on_widget"]:
+                            return self._send_json(409, {"error": "Nur eine Daten- oder Widget-Ausgabe pro Lauf erlaubt."})
+                        try:
+                            session["on_widget"](body)
+                        except ValueError as exc:
+                            return self._send_json(400, {"error": str(exc)})
+                        session["on_widget"] = None
+                    return self._send_json(200, {"ok": True})
                 with session["lock"]:
                     if session["count"] >= session["max_triggers"]:
                         return self._send_json(
@@ -1069,12 +1228,13 @@ class ScriptTriggerServer:
                 self._unix_path = None
             return self._server.server_port
 
-    def register(self, on_trigger, on_list_projects=None, max_triggers=MAX_TRIGGERS_PER_RUN):
+    def register(self, on_trigger, on_list_projects=None, max_triggers=MAX_TRIGGERS_PER_RUN, *, on_widget=None):
         port = self.ensure_started()
         token = pysecrets.token_urlsafe(32)
         with self._lock:
             self._sessions[token] = {
                 "on_trigger": on_trigger,
+                "on_widget": on_widget,
                 "on_list_projects": on_list_projects,
                 "max_triggers": max_triggers,
                 "count": 0,
@@ -1127,6 +1287,7 @@ def run_on_controller(
     trigger_socket=None,
     job_name="",
     source="manual",
+    stdin_bytes=None,
 ):
     """Run a script directly on the controller with isolated secrets, bwrap sandbox, and cgroups v2."""
     clean_args = validate_args(list(args))
@@ -1190,6 +1351,8 @@ def run_on_controller(
             bin_dir = _resolve_ai_chat_bin(root)
             env["PATH"] = f"{bin_dir}:{env['PATH']}"
             env["AI_TRIGGER_TOKEN"] = str(trigger_token)
+            env["AI_WIDGET_SUPPORTED"] = "1"
+            env["AI_DATA_SUPPORTED"] = "1"
             if trigger_socket:
                 env["AI_TRIGGER_SOCKET"] = (
                     str(root / "trigger.sock") if bwrap_bin else str(trigger_socket)
@@ -1245,7 +1408,15 @@ def run_on_controller(
                 popen_kwargs["preexec_fn"] = preexec
             else:
                 popen_kwargs["start_new_session"] = True
-            proc = subprocess.Popen(cmd, **popen_kwargs)
+            if stdin_bytes is None:
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+            else:
+                # A file avoids blocking on a full pipe before the timeout starts.
+                with tempfile.TemporaryFile(dir=root) as input_file:
+                    input_file.write(stdin_bytes)
+                    input_file.seek(0)
+                    popen_kwargs["stdin"] = input_file
+                    proc = subprocess.Popen(cmd, **popen_kwargs)
             out_chunks, err_chunks = [], []
             out_over, err_over = [False], [False]
             t_out = threading.Thread(

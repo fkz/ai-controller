@@ -202,7 +202,7 @@ nav .children .waiting{color:#9a5b00}
 #settingsTabs button[aria-pressed=true] svg{color:inherit}
 .settings-view #settingsDetail{padding:22px 16px 36px}
 .settings-view #settingsDetail>*,.settings-view #settingsDetail>section>form{max-width:720px}
-.settings-view #settingsDetail>:is(#secretsSettings,#scriptsSettings,#cronSettings,#diagnostics,#errors){max-width:1100px}
+.settings-view #settingsDetail>:is(#secretsSettings,#scriptsSettings,#scriptHistory,#cronSettings,#diagnostics,#errors){max-width:1100px}
 .settings-view #settingsDetail h2{font-size:21px;letter-spacing:-.45px;white-space:normal;overflow:visible}
 .settings-view #accountSettings h2:not(:first-child){margin-top:28px;padding-top:24px;border-top:1px solid var(--stroke)}
 .settings-view #settingsDetail :is(input,textarea,select,button){min-width:0;max-width:100%}
@@ -1019,4 +1019,34 @@ nav .children button[data-rank="3.5"]>time{grid-column:2/-1;grid-row:auto;text-a
   .compaction-divider{font-size:13px}
   .compaction-counts{display:block}
   .compaction-counts::before{content:none}
+}
+
+.history-filters{display:flex;flex-wrap:wrap;align-items:end;gap:10px}
+.history-filters label{margin:0;display:grid;gap:4px;flex:1 1 148px;min-width:0;font-size:12px;font-weight:600;color:var(--mute)}
+.history-filters select{margin:0;color:#182026;min-width:0;width:100%;font-size:14px;font-weight:450;background:white;border:1px solid var(--stroke);border-radius:8px;padding:7px}
+.history-filters select,.history-filters button{height:40px}
+.history-info{font-size:13px;color:var(--mute);margin:12px 0 6px}
+.history-run{border-top:1px solid #e6eaed;overflow-wrap:anywhere}
+.history-run summary{cursor:pointer;display:grid;grid-template-columns:12px minmax(0,1fr) auto;gap:3px 8px;align-items:center;padding:12px 0;font-size:14px}
+.history-run summary::-webkit-details-marker{display:none}
+.history-run summary::before{content:'';border:solid var(--mute);border-width:0 1.5px 1.5px 0;width:6px;height:6px;transform:rotate(-45deg)}
+.history-run[open] summary::before{transform:rotate(45deg)}
+.history-run summary:hover strong{color:var(--accent)}
+.history-title{display:flex;align-items:center;gap:5px 10px;flex-wrap:wrap}
+.history-title strong{font-weight:620}
+.history-context,.history-time{font-size:13px;color:var(--mute);font-variant-numeric:tabular-nums}
+.history-context{grid-column:2/-1}
+.history-time{grid-area:1/3}
+.history-output{margin:0 0 14px 20px}
+.history-filters button,#scriptHistoryList>button,.widget-history button{font-size:13px;padding:8px 10px}
+.widget-history{margin-top:12px;font-size:14px}
+.widget-history>summary{cursor:pointer;color:var(--accent);font-weight:550;padding:4px 0}
+.widget-history[open]>summary{margin-bottom:6px}
+.widget-history button{margin:4px 6px 0 0}
+.widget-history .history-run summary{grid-template-columns:12px minmax(0,1fr)}
+.widget-history .history-time{grid-area:3/2}
+.widget-history .history-output{margin-left:0}
+@media(max-width:940px){
+  .history-run summary{grid-template-columns:12px minmax(0,1fr)}
+  .history-time{grid-area:3/2}
 }

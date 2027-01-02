@@ -324,7 +324,7 @@ const slowLimit=500, runningRequests=new Set()
 const errorLimit=100, errorGroupWindow=60000, loggedErrors=new WeakSet()
 const routeNames={
   history:'Chatverlauf',usage:'Verbrauch','usage-prompt':'Anfragedetails',limits:'Kontingente','limits-history':'Kontingentverlauf',files:'Dateien',file:'Dateivorschau',
-  images:'Bilder',secrets:'Secrets',scripts:'Skripte',cron:'Cron-Jobs','script-runs':'Skript-Läufe',account:'Kontostatus',google:'Google-Konto',mistral:'Mistral-Konto',
+  images:'Bilder',secrets:'Secrets',scripts:'Skripte',cron:'Cron-Jobs',widgets:'Widgets','script-runs':'Skript-Läufe',account:'Kontostatus',google:'Google-Konto',mistral:'Mistral-Konto',
   models:'Modelle','model-options':'Modelloptionen',chats:'Chats',fork:'Chat forken',move:'Chat verschieben',route:'Projektauswahl',settings:'Einstellungen',answer:'Rückfrage beantworten',
   chat:'Chat-Auftrag',start:'VM starten',stop:'VM stoppen',download:'Download',push:'Benachrichtigungen',
   archive:'Archivieren',read:'Als gelesen markieren',later:'Für später vormerken','quota-resume':'Kontingent-Fortsetzung',permissions:'Freigaben',
@@ -475,7 +475,7 @@ function requestContext(route,queryString,body){
 async function request(path='',body=null,download='',credentials=config,extra=null) {
   const [cleanPath,queryString='']=path.split('?')
   const route=cleanPath.split('/').filter(Boolean)
-  const labelKey=(route[0]==='limits'&&route[1]==='history')?'limits-history':(route[1]==='images'?'images':route.at(-1))
+  const labelKey=cleanPath==='/widgets/run'?'widgets':(route[0]==='limits'&&route[1]==='history')?'limits-history':(route[1]==='images'?'images':route.at(-1))
   const method=(body||extra?.uploadImage)?'POST':'GET'
   const operation=method+' '+(routeNames[labelKey]||(body&&!route.length?'Projekt anlegen':'Projekte'))
   const fullPath='/projects'+path
@@ -3190,6 +3190,7 @@ function selectTab(tab){
 // the toolbar. Handle Escape before native dialog dismissal so repeated
 // back actions cannot skip an intermediate page.
 window.chatOverviewBack=()=>{
+  if($('widgetDialog')?.open){$('widgetDialog').close();return true}
   if($('connection').open){
     if(!config||document.querySelector('dialog[open]:not(#connection):not(#sections)'))return false
     backInSettings()
@@ -4782,7 +4783,8 @@ function formatRunTimestamp(ts){
   return d.toLocaleString('de-DE',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})
 }
 
-function formatRunSource(source,job){
+function formatRunSource(source,job,widget){
+  if(source==='widget')return widget?'Widget · '+widget:'Widget'
   if(source==='cron')return job?'Cron · '+job:'Cron'
   if(source==='agent')return 'Agent'
   if(job)return 'Manuell · '+job
@@ -4801,6 +4803,7 @@ function formatRunStatusBadge(run){
 
 function openTriggeredChat(projectId,chatIdTarget){
   if(!projectId)return
+  if($('widgetDialog')?.open)$('widgetDialog').close()
   if($('connection').open&&config)$('connection').close()
   select(projectId,chatIdTarget||'main')
   if(!projects.some(pr=>pr.id===projectId))refreshList()
@@ -4828,7 +4831,7 @@ function renderScriptRunRow(run){
   title.append(el('strong',run.script||'(unbekannt)'))
   const badge=formatRunStatusBadge(run)
   title.append(el('span',badge.text,'secret-pill '+badge.cls))
-  title.append(el('span',formatRunSource(run.source,run.job),'secret-pill target'))
+  title.append(el('span',formatRunSource(run.source,run.job,run.widget),'secret-pill target'))
   if(run.target==='worker')title.append(el('span','Worker-VM','secret-pill'))
   col.append(title)
 
@@ -5247,10 +5250,13 @@ function renderProjectScriptsView(data,p,feed){
   const manageBtn=el('button','Alle Nix-Skripte anzeigen')
   manageBtn.type='button'
   manageBtn.onclick=()=>{openSettings('scriptsSettings');loadServerScripts()}
-  const cronBtn=el('button','Cron-Jobs & globaler Verlauf')
+  const cronBtn=el('button','Cron-Jobs')
   cronBtn.type='button'
   cronBtn.onclick=()=>{openSettings('cronSettings');loadServerCron()}
-  footerBtns.append(manageBtn,cronBtn)
+  const historyBtn=el('button','Skriptverlauf')
+  historyBtn.type='button'
+  historyBtn.onclick=()=>scriptHistoryUI.open({project:p.id})
+  footerBtns.append(manageBtn,cronBtn,historyBtn)
   availSec.append(footerBtns)
   wrap.append(availSec)
   if(grants?.others)wrap.append(grants.others)
@@ -5759,30 +5765,23 @@ async function loadServerScripts(){
   }
 }
 
-let serverCronData={jobs:[],runs:[]}
+let serverCronData={jobs:[]}
 function renderServerCron(){
   const jobsList=$('serverCronJobsList')
-  const runsList=$('serverScriptRunsList')
   const jobs=serverCronData.jobs||[]
-  const runs=serverCronData.runs||[]
   if(!jobs.length){
     jobsList.replaceChildren(el('p','Noch keine Cron-Jobs über Nix (services.ai-controller.cronJobs) konfiguriert.','muted-note'))
   }else{
     jobsList.replaceChildren(...jobs.map(job=>renderCronJobRow(job,()=>loadServerCron())))
-  }
-  if(!runs.length){
-    runsList.replaceChildren(el('p','Noch keine Skript-Ausführungen aufgezeichnet.','muted-note'))
-  }else{
-    runsList.replaceChildren(...runs.map(run=>renderScriptRunRow(run)))
   }
 }
 async function loadServerCron(){
   const origin=config
   $('cronSettingsError').hidden=true
   try{
-    const data=await request('/cron')
+    const data=await request('/cron?jobsOnly=1')
     if(config!==origin)return
-    serverCronData={jobs:Array.isArray(data?.jobs)?data.jobs:[],runs:Array.isArray(data?.runs)?data.runs:[]}
+    serverCronData={jobs:Array.isArray(data?.jobs)?data.jobs:[]}
     renderServerCron()
   }catch(e){
     if(config===origin){
@@ -5808,7 +5807,7 @@ function selectSettings(section){
   $('settingsTabs').hidden=!wideSettings.matches&&!!section
   $('settingsBack').hidden=wideSettings.matches||!section
   $('settingsDetail').hidden=!section
-  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['defaultsTab','defaultsSettings'],['secretsSettingsTab','secretsSettings'],['scriptsSettingsTab','scriptsSettings'],['cronSettingsTab','cronSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
+  for(const [tab,panel] of [['connectionTab','connect'],['accountTab','accountSettings'],['defaultsTab','defaultsSettings'],['secretsSettingsTab','secretsSettings'],['scriptsSettingsTab','scriptsSettings'],['scriptHistoryTab','scriptHistory'],['cronSettingsTab','cronSettings'],['notificationsTab','notificationsSettings'],['diagnosticsTab','diagnostics'],['errorsTab','errors'],['versionsTab','versions']]){
     const active=panel===section
     $(tab).setAttribute('aria-pressed',String(active))
     $(panel).hidden=!active

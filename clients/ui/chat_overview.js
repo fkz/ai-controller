@@ -303,7 +303,7 @@ function groupScriptRuns(runs){
   const groups=[]
   let previous
   for(const run of runs){
-    const key=JSON.stringify([run.script,run.target,run.source,run.chat,run.job,run.args])
+    const key=JSON.stringify([run.script,run.target,run.source,run.chat,run.job,run.widget,run.args])
     if(key!==previous)groups.push([])
     groups.at(-1).push(run)
     previous=key
@@ -317,7 +317,7 @@ function sectionArgs(run){
 }
 
 function sectionRunSource(run){
-  const source=formatRunSource(run.source,run.job)
+  const source=formatRunSource(run.source,run.job,run.widget)
   if(activeOverview?.cid!==null||!run.chat)return source
   const p=projects.find(item=>item.id===activeOverview.pid)
   return source+' · '+(p?.chats?.find(c=>c.id===run.chat)?.name||run.chat)

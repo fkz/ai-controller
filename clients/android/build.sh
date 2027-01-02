@@ -11,6 +11,7 @@ esac
 umask 077
 mkdir -p dist
 version=$(git rev-list --count HEAD)
+version_name=$(cat VERSION)
 if [[ $(git rev-parse --is-shallow-repository) == true && ${1:-} != --check ]]; then
   echo "Full Git history required for versionCode" >&2
   exit 1
@@ -18,10 +19,18 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/classes"
+cp -R clients/ui "$tmp/ui"
+revision=""
+if [[ -z $(git status --porcelain -- clients/ui clients/android VERSION) ]]; then
+  revision=$(git rev-parse HEAD)
+fi
+[[ $version_name =~ ^[0-9][0-9A-Za-z.+-]*$ ]]
+sed -i -e "s/@appRevision@/$revision/g" -e "s/@appVersion@/$version_name/g" \
+  -e "s/data-build=\"\"/data-build=\"$version\"/" "$tmp/ui/index.html"
 loader=()
 if [[ -f /etc/NIXOS ]]; then loader=(ld.so); fi
 "${loader[@]}" "$tools/aapt2" compile --dir clients/android/res -o "$tmp/res.zip"
-"${loader[@]}" "$tools/aapt2" link "$tmp/res.zip" --replace-version --version-name "$(cat VERSION)" --version-code "$version" -I "$platform" --manifest clients/android/AndroidManifest.xml -A clients/ui -o "$tmp/base.apk"
+"${loader[@]}" "$tools/aapt2" link "$tmp/res.zip" --replace-version --version-name "$version_name" --version-code "$version" -I "$platform" --manifest clients/android/AndroidManifest.xml -A "$tmp/ui" -o "$tmp/base.apk"
 # Scrib Open Transcribe API, https://github.com/23rd/Scrib/tree/master/app/src/main/aidl
 api=org/opentranscribe/api
 mkdir -p "$tmp/generated/$api"

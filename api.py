@@ -2043,6 +2043,7 @@ def _store_warm_session(sess):
 trigger_server = scripts_store.ScriptTriggerServer()
 cron_lock = threading.Lock()
 cron_running = set()
+cron_watch_state = {}
 MAX_SCRIPT_RUNS = 500
 
 PREVIEW_TEXT_MAX = 256 * 1024
@@ -2511,6 +2512,7 @@ def init():
         CREATE TABLE IF NOT EXISTS search_meta(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS script_runs(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            widget TEXT,
             script TEXT NOT NULL,
             job TEXT,
             source TEXT NOT NULL,
@@ -2534,6 +2536,19 @@ def init():
         CREATE INDEX IF NOT EXISTS script_runs_project ON script_runs(project, started_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS script_runs_job ON script_runs(job, started_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS script_runs_script ON script_runs(script, started_at DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS widget_cache(
+            name TEXT PRIMARY KEY,
+            card TEXT NOT NULL,
+            failed INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS script_widgets(
+            scope TEXT PRIMARY KEY,
+            run_id INTEGER NOT NULL,
+            updated_at REAL NOT NULL,
+            widget TEXT NOT NULL,
+            last_run_id INTEGER NOT NULL,
+            last_status TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS cron_state(
             job TEXT PRIMARY KEY,
             enabled INTEGER,
@@ -2607,12 +2622,17 @@ def init():
 
     with db:
         _migrate_quota_history_locked()
+        if "widget" not in {row[1] for row in db.execute("PRAGMA table_info(script_runs)")}:
+            db.execute("ALTER TABLE script_runs ADD COLUMN widget TEXT")
+        for (rid,) in db.execute("SELECT id FROM script_runs WHERE status='running'").fetchall():
+            _finish_widget_locked(rid, "interrupted", time.time(), None, None)
         db.execute(
             "UPDATE script_runs SET status='interrupted', finished_at=COALESCE(finished_at, ?) WHERE status='running'",
             (time.time(),),
         )
     with cron_lock:
         cron_running.clear()
+        cron_watch_state.clear()
 
     if "chat" not in {row[1] for row in db.execute("PRAGMA table_info(events)")}:
         db.execute("ALTER TABLE events ADD COLUMN chat TEXT DEFAULT 'main'")
@@ -2635,6 +2655,7 @@ def init():
     push.init(db)
     path = os.getenv("AI_PROJECTS")
     configure_projects(json.loads(Path(path).read_text()) if path else None)
+    refresh_widget_views()
 
 
 def notify_push(event, pid=None, cid=None, question=None):
@@ -4868,58 +4889,30 @@ def disable_project_script(pid, name):
     return _enabled_scripts_list(_script_view(p))
 
 
-def _format_script_run_row(row, project_names=None):
-    (
-        run_id,
-        script_name,
-        job_name,
-        source,
-        project_id,
-        chat_id,
-        target,
-        args_json,
-        started_at,
-        finished_at,
-        duration_ms,
-        exit_code,
-        timed_out,
-        status,
-        stdout,
-        stderr,
-        truncated,
-        error,
-        triggers_json,
-    ) = row
-    try:
-        parsed_args = json.loads(args_json) if args_json else []
-    except ValueError:
-        parsed_args = []
-    try:
-        parsed_triggers = json.loads(triggers_json) if triggers_json else []
-    except ValueError:
-        parsed_triggers = []
-    return {
-        "id": run_id,
-        "script": script_name,
-        "job": job_name,
-        "source": source,
-        "project": project_id,
-        "projectName": (project_names or {}).get(project_id) if project_id else None,
-        "chat": chat_id,
-        "target": target,
-        "args": parsed_args,
-        "startedAt": started_at,
-        "finishedAt": finished_at,
-        "durationMs": duration_ms,
-        "exitCode": exit_code,
-        "timedOut": bool(timed_out),
-        "status": status,
-        "stdout": stdout or "",
-        "stderr": stderr or "",
-        "truncated": bool(truncated),
-        "error": error,
-        "triggers": parsed_triggers,
-    }
+def _format_script_run_row(row, all_projects):
+    (run_id, script_name, job_name, source, widget, pid, cid, target,
+     started_at, finished_at, duration_ms, exit_code, timed_out, status, *details) = row
+    project = all_projects.get(pid, {})
+    chat_name = None
+    if cid and project:
+        chat_name = (project.get("main_name") or "Hauptchat") if cid == "main" else (
+            project.get("chats", {}).get(cid, {}).get("name")
+        )
+    run = dict(
+        id=run_id, script=script_name, job=job_name, source=source, widget=widget,
+        project=pid, projectName=project.get("name"), chat=cid, chatName=chat_name,
+        target=target, startedAt=started_at, finishedAt=finished_at, durationMs=duration_ms,
+        exitCode=exit_code, timedOut=bool(timed_out), status=status,
+    )
+    if details:
+        args, stdout, stderr, truncated, error, triggers = details
+        run.update(stdout=stdout or "", stderr=stderr or "", truncated=bool(truncated), error=error)
+        for key, raw in (("args", args), ("triggers", triggers)):
+            try:
+                run[key] = json.loads(raw) if raw else []
+            except ValueError:
+                run[key] = []
+    return run
 
 
 def create_script_run(
@@ -4931,14 +4924,15 @@ def create_script_run(
     job_name=None,
     project_id=None,
     chat_id=None,
+    widget_name=None,
 ):
     now = time.time()
     with db_lock, db:
         cur = db.execute(
             """
             INSERT INTO script_runs
-                (script, job, source, project, chat, target, args, started_at, status)
-            VALUES (?,?,?,?,?,?,?,?,?)
+                (script, job, source, project, chat, target, args, started_at, status, widget)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 script_name,
@@ -4950,6 +4944,7 @@ def create_script_run(
                 json.dumps(list(args or []), ensure_ascii=False),
                 now,
                 "running",
+                widget_name,
             ),
         )
         run_id = cur.lastrowid
@@ -4975,6 +4970,216 @@ def update_script_run_triggers(run_id, triggers):
         )
 
 
+def _finish_widget_locked(run_id, status, now, widget, triggers):
+    row = db.execute(
+        "SELECT script, job, project, chat FROM script_runs WHERE id=?", (run_id,)
+    ).fetchone()
+    if not row:
+        return
+    scope = json.dumps(row)
+    if status == "completed" and widget:
+        links = widget.get("links", [[t["projectId"], t["chatId"]] for t in triggers or ()])
+        db.execute(
+            """
+            INSERT INTO script_widgets(scope, run_id, updated_at, widget, last_run_id, last_status)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scope) DO UPDATE SET
+                run_id=excluded.run_id, updated_at=excluded.updated_at, widget=excluded.widget
+            WHERE excluded.run_id > script_widgets.run_id
+            """,
+            (scope, run_id, now, json.dumps(dict(widget, links=links)), run_id, status),
+        )
+    # A failed run keeps the last good data. Overlapping runs can finish out of order.
+    db.execute(
+        "UPDATE script_widgets SET last_run_id=?, last_status=? WHERE scope=? AND last_run_id<?",
+        (run_id, status, scope, run_id),
+    )
+    return row[0]
+
+
+def _script_outputs(*, for_render=False, all_projects=None):
+    """Only collect configured sources from projects and chats still visible."""
+    if all_projects is None:
+        all_projects = projects()
+    scripts = {s["name"] for s in scripts_store.list_metadata() if s["target"] == "controller"}
+    jobs = {j["name"]: j for j in cron_store.list_jobs()}
+
+    def accessible(pid, cid):
+        p = all_projects.get(pid)
+        return p and visible(p) and (cid == "main" or cid in p.get("chats", {}))
+
+    def configured(script, job, pid, cid):
+        if script not in scripts or (pid and not accessible(pid, cid or "main")):
+            return False
+        if not job:
+            return True
+        cfg = jobs.get(job)
+        return cfg and cfg["script"] == script and cfg["project"] == pid and (not pid or cfg["chat"] == cid)
+
+    with _read_db() as rdb:
+        rows = rdb.execute(
+            "SELECT scope, run_id, updated_at, widget, last_run_id, last_status FROM script_widgets ORDER BY scope"
+        ).fetchall()
+        if for_render:
+            # The bounded run history also includes failed attempts without an earlier snapshot.
+            attempts = rdb.execute(
+                "SELECT script, job, project, chat, id, status FROM script_runs "
+                "WHERE status != 'running' ORDER BY id DESC"
+            ).fetchall()
+    direct, sources = [], {}
+    for scope, rid, updated, raw, last_id, status in rows:
+        script, job, pid, cid = json.loads(scope)
+        if not configured(script, job, pid, cid):
+            continue
+        widget = json.loads(raw)
+        chats = []
+        for project, chat in widget.pop("links"):
+            if accessible(project, chat):
+                p = all_projects[project]
+                name = p.get("main_name", "Hauptchat") if chat == "main" else p["chats"][chat]["name"]
+                chats.append(dict(projectId=project, chatId=chat, chatName=name, projectName=p["name"]))
+        if "data" in widget:
+            if rid > sources.get(script, {}).get("runId", 0):
+                sources[script] = dict(data=widget["data"], runId=rid, updatedAt=updated,
+                                       status=status, stale=last_id != rid, chats=chats, scope=scope)
+            continue
+        direct.append(dict(
+            widget, id=scope, script=script, job=job, project=pid, chat=cid,
+            projectName=all_projects[pid]["name"] if pid else None, chats=chats,
+            chatName=all_projects[pid]["chats"][cid]["name"] if pid and cid and cid != "main" else None,
+            runId=rid, updatedAt=updated, stale=last_id != rid, lastStatus=status,
+        ))
+    if for_render:
+        seen = set()
+        for script, job, pid, cid, rid, status in attempts:
+            if script in seen or not configured(script, job, pid, cid):
+                continue
+            seen.add(script)
+            source = sources.setdefault(script, {})
+            if rid > source.get("runId", 0):
+                source.update(stale=True, status="no_data" if status == "completed" else status)
+    return direct, sources, scripts
+
+
+widget_render_lock = threading.Lock()
+
+
+def refresh_widget_views(changed_script=None):
+    """Render only on startup and input changes. Do not hold the DB lock across subprocesses."""
+    views = {name: v for name, v in scripts_store.widget_views().items()
+             if changed_script is None or changed_script in v["inputs"].values()}
+    if not views:
+        return
+    with widget_render_lock:
+        _, sources, scripts = _script_outputs(for_render=True)
+        for name, view in views.items():
+            if not scripts.issuperset(view["inputs"].values()):
+                continue
+            inputs, observations = {}, {}
+            for alias, script in view["inputs"].items():
+                source = sources.get(script, {})
+                inputs[alias] = dict(data=source.get("data"), updatedAt=source.get("updatedAt"),
+                                     status=source.get("status", "missing"), stale=source.get("stale", False))
+                observations[script] = {key: source.get(key) for key in ("scope", "runId", "updatedAt", "stale")}
+            try:
+                card = scripts_store.render_widget(name, view, inputs)
+            except Exception as exc:
+                print("Widget rendering failed", name, type(exc).__name__, flush=True)
+                with db_lock, db:
+                    db.execute("UPDATE widget_cache SET failed=1 WHERE name=?", (name,))
+                continue
+            card.update(observations=observations, updatedAt=max(i["updatedAt"] or 0 for i in inputs.values()))
+            with db_lock, db:
+                db.execute("INSERT OR REPLACE INTO widget_cache(name, card, failed) VALUES (?, ?, 0)",
+                           (name, json.dumps(card)))
+
+
+def _widget_client_content(nodes, revision, inputs, observations, sources):
+    """Resolve client-specific text on read, keeping the shared render cache device-independent."""
+    result = []
+    for node in nodes:
+        if isinstance(node, str):
+            result.append(node)
+            continue
+        tag, children = node
+        if tag == "client-revision":
+            result.append((revision if children == ["full"] else revision[:10]) or "–")
+        elif tag in ("client-behind", "client-build"):
+            alias = children[0] if len(children) == 1 and isinstance(children[0], str) else None
+            script = inputs.get(alias)
+            obs = observations.get(script, {})
+            source = sources.get(script, {})
+            count = None
+            if revision and obs.get("runId") == source.get("runId"):
+                data = source.get("data", {})
+                distances = data.get("behind")
+                distance = distances.get(revision) if isinstance(distances, dict) else None
+                if type(distance) is int and distance >= 0:
+                    if tag == "client-build":
+                        # Build numbers are immutable even if a later history refresh failed.
+                        build = data.get("build")
+                        if type(build) is int and build > distance:
+                            count = build - distance
+                    elif not obs.get("stale"):
+                        count = distance
+            result.append(str(count) if count is not None else "–")
+        else:
+            result.append([tag, _widget_client_content(children, revision, inputs, observations, sources)])
+    return result
+
+
+def list_script_widgets(client_revision=""):
+    if not re.fullmatch(r"[0-9a-f]{40}", client_revision):
+        client_revision = ""
+    all_projects = projects()
+    direct, sources, scripts = _script_outputs(all_projects=all_projects)
+    views = scripts_store.widget_views()
+    if not views:
+        return direct
+    with _read_db() as rdb:
+        cache = {name: (json.loads(card), failed) for name, card, failed in
+                 rdb.execute("SELECT name, card, failed FROM widget_cache")}
+        running = {row[0] for row in rdb.execute("SELECT script FROM script_runs WHERE status='running'")}
+    for name, view in views.items():
+        names = list(dict.fromkeys(view["inputs"].values()))
+        if not scripts.issuperset(names):
+            continue
+        card, failed = cache.get(name, ({}, True))
+        # Never reuse HTML from a removed source or a now inaccessible project.
+        observations = card.get("observations", {})
+        if set(observations) != set(names) or any(
+            obs["scope"] and sources.get(script, {}).get("scope") != obs["scope"]
+            for script, obs in observations.items()
+        ):
+            card, observations, failed = {}, {}, True
+        chats = {}
+        for script, obs in observations.items():
+            source = sources.get(script, {})
+            # A newer result may already be available while the renderer is still running or failed.
+            if source.get("runId") == obs["runId"]:
+                for chat in source.get("chats", []):
+                    chats[chat["projectId"], chat["chatId"]] = chat
+        # The run endpoint resolves these aliases again from the trusted manifest.
+        actions = []
+        for alias, action in view.get("actions", {}).items():
+            script = view["inputs"][alias]
+            eligible = [dict(id=pid, name=p["name"]) for pid, p in all_projects.items()
+                        if not action.get("projectless") and visible(p) and script in (p.get("scripts") or {})]
+            actions.append(dict(alias=alias, script=script, label=action["label"],
+                                projectless=action.get("projectless", False),
+                                confirmation=action["confirmation"], running=script in running,
+                                projects=sorted(eligible, key=lambda p: (p["name"], p["id"]))))
+        direct.append(dict(
+            actions=actions, id="view:" + name, title=view["title"], sources=names, chats=list(chats.values()),
+            inputTimes={script: obs["updatedAt"] for script, obs in observations.items()},
+            content=_widget_client_content(card.get("content", []), client_revision,
+                                           view["inputs"], observations, sources),
+            updatedAt=card.get("updatedAt"),
+            stale=bool(failed), lastStatus="render_error" if failed else "completed",
+        ))
+    return direct
+
+
 def finish_script_run(
     run_id,
     *,
@@ -4987,6 +5192,7 @@ def finish_script_run(
     truncated=False,
     error=None,
     triggers=None,
+    widget=None,
 ):
     if not run_id:
         return
@@ -5035,10 +5241,17 @@ def finish_script_run(
                     run_id,
                 ),
             )
+        changed = _finish_widget_locked(run_id, status, now, widget, triggers)
+    if changed:
+        try:
+            refresh_widget_views(changed)
+        except Exception as exc:
+            print("Widget refresh failed", changed, type(exc).__name__, flush=True)
 
 
-def list_script_runs(*, project_id=None, originating_chat=None, script_name=None, job_name=None, limit=50):
-    limit = max(1, min(int(limit or 50), 200))
+def list_script_runs(*, project_id=None, originating_chat=None, script_name=None, job_name=None,
+                     source=None, run_id=None, summary=False, limit=50):
+    limit = max(1, min(int(limit or 50), MAX_SCRIPT_RUNS if summary else 200))
     clauses = []
     params = []
     if project_id:
@@ -5050,19 +5263,26 @@ def list_script_runs(*, project_id=None, originating_chat=None, script_name=None
         clauses.append("chat=? AND job IS NULL AND source IN ('agent', 'manual')")
         params.append(originating_chat)
     if script_name:
-        clauses.append("script=?")
-        params.append(script_name)
+        names = [script_name] if isinstance(script_name, str) else script_name
+        clauses.append("script IN (" + ",".join("?" for _ in names) + ")")
+        params.extend(names)
+    if source:
+        clauses.append("source=?")
+        params.append(source)
+    if run_id is not None:
+        clauses.append("id=?")
+        params.append(run_id)
     if job_name:
         clauses.append("job=?")
         params.append(job_name)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    project_names = {pid: p["name"] for pid, p in projects().items()}
+    all_projects = projects()
+    details = "" if summary else ", args, stdout, stderr, truncated, error, triggers"
     with _read_db() as rdb:
         rows = rdb.execute(
             f"""
-            SELECT id, script, job, source, project, chat, target, args,
-                   started_at, finished_at, duration_ms, exit_code, timed_out,
-                   status, stdout, stderr, truncated, error, triggers
+            SELECT id, script, job, source, widget, project, chat, target,
+                   started_at, finished_at, duration_ms, exit_code, timed_out, status{details}
             FROM script_runs
             {where}
             ORDER BY started_at DESC, id DESC
@@ -5070,7 +5290,7 @@ def list_script_runs(*, project_id=None, originating_chat=None, script_name=None
             """,
             (*params, limit),
         ).fetchall()
-    return [_format_script_run_row(row, project_names) for row in rows]
+    return [_format_script_run_row(row, all_projects) for row in rows]
 
 
 def _latest_run_summary_by_col(col):
@@ -5364,14 +5584,19 @@ def execute_project_script(
     source="manual",
     job_name=None,
     record_run=True,
+    widget_name=None,
 ):
     name = scripts_store.validate_name(name)
     clean_args = scripts_store.validate_args(list(args) if args is not None else [])
-    if p is not None and chat_id != "main" and chat_id not in (p.get("chats") or {}):
+    if source == "widget":
+        chat_id = None
+    elif p is not None and chat_id != "main" and chat_id not in (p.get("chats") or {}):
         raise ValueError("Unbekannter Chat.")
     script = scripts_store.get_script(name)
     if not script:
         raise KeyError(name)
+    if source == "widget" and script["target"] != "controller":
+        raise ValueError("Widgets können nur Controller-Skripte ausführen.")
     if script["target"] == "worker" and p is None:
         raise ValueError("Worker-Skripte benötigen ein zugeordnetes Projekt.")
     secret_map = scripts_store.resolve_bound_secrets(script["secrets"])
@@ -5386,59 +5611,67 @@ def execute_project_script(
             job_name=job_name,
             project_id=pid,
             chat_id=chat_id if p is not None else None,
+            widget_name=widget_name,
         )
         if record_run
         else None
     )
     triggers = []
+    widget = {}
     trig_token = None
     try:
-        if script["target"] == "controller":
-            trig_token, trig_url = trigger_server.register(
-                lambda payload: _trigger_chat_from_script(
-                    payload,
-                    default_project_id=pid,
+        try:
+            if script["target"] == "controller":
+                trig_token, trig_url = trigger_server.register(
+                    lambda payload: _trigger_chat_from_script(
+                        payload,
+                        default_project_id=pid,
+                        source=source,
+                        script_name=name,
+                        job_name=job_name,
+                        run_id=run_id,
+                        triggers_list=triggers,
+                    ),
+                    on_list_projects=_list_trigger_projects,
+                    on_widget=lambda body: widget.update(scripts_store.parse_widget(body, secret_map, trig_token)),
+                )
+                res = scripts_store.run_on_controller(
+                    script,
+                    secret_map,
+                    clean_args,
+                    project_id=pid or "",
+                    project_name=pname,
+                    chat_id=(chat_id or "") if p is not None else "",
+                    vm_running=(p["status"] == "running") if p is not None else False,
+                    trigger_url=trig_url,
+                    trigger_token=trig_token,
+                    trigger_socket=trigger_server.socket_path,
+                    job_name=job_name or "",
                     source=source,
-                    script_name=name,
-                    job_name=job_name,
-                    run_id=run_id,
-                    triggers_list=triggers,
-                ),
-                on_list_projects=_list_trigger_projects,
-            )
-            res = scripts_store.run_on_controller(
-                script,
-                secret_map,
-                clean_args,
-                project_id=pid or "",
-                project_name=pname,
-                chat_id=chat_id if p is not None else "",
-                vm_running=(p["status"] == "running") if p is not None else False,
-                trigger_url=trig_url,
-                trigger_token=trig_token,
-                trigger_socket=trigger_server.socket_path,
-                job_name=job_name or "",
-                source=source,
-            )
-        else:
-            if p["status"] != "running":
-                raise Conflict("VM ist nicht aktiv. Starte zuerst das Projekt.")
-            raw = worker.run_isolated_script(
-                p, script, secret_map, clean_args, chat_id=chat_id
-            )
-            stdout, stderr, cut = scripts_store.finalize_output(
-                raw.get("stdout", ""), raw.get("stderr", ""), secret_map
-            )
-            res = {
-                "name": script["name"],
-                "target": "worker",
-                "exitCode": raw.get("exitCode"),
-                "timedOut": bool(raw.get("timedOut")),
-                "durationMs": int(raw.get("durationMs", 0)),
-                "stdout": stdout,
-                "stderr": stderr,
-                "truncated": bool(cut or raw.get("truncated")),
-            }
+                )
+            else:
+                if p["status"] != "running":
+                    raise Conflict("VM ist nicht aktiv. Starte zuerst das Projekt.")
+                raw = worker.run_isolated_script(
+                    p, script, secret_map, clean_args, chat_id=chat_id
+                )
+                stdout, stderr, cut = scripts_store.finalize_output(
+                    raw.get("stdout", ""), raw.get("stderr", ""), secret_map
+                )
+                res = {
+                    "name": script["name"],
+                    "target": "worker",
+                    "exitCode": raw.get("exitCode"),
+                    "timedOut": bool(raw.get("timedOut")),
+                    "durationMs": int(raw.get("durationMs", 0)),
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "truncated": bool(cut or raw.get("truncated")),
+                }
+        finally:
+            if trig_token:
+                trigger_server.unregister(trig_token)
+            secret_map.clear()
         status = (
             "timeout"
             if res["timedOut"]
@@ -5454,6 +5687,7 @@ def execute_project_script(
             stderr=res["stderr"],
             truncated=res["truncated"],
             triggers=triggers,
+            widget=widget,
         )
         res["runId"] = run_id
         res["triggers"] = list(triggers)
@@ -5466,10 +5700,6 @@ def execute_project_script(
             triggers=triggers,
         )
         raise
-    finally:
-        if trig_token:
-            trigger_server.unregister(trig_token)
-        secret_map.clear()
 
 
 def _get_cron_state_map():
@@ -5584,12 +5814,27 @@ def _record_cron_run_meta(job_name, run_id, run_ts):
         )
 
 
+def _watch_signature(paths):
+    # Snapshot before execution so a change during the run triggers a retry.
+    signature = []
+    for path in paths:
+        try:
+            st = os.stat(path, follow_symlinks=False)
+            signature.append((path, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+        except OSError as exc:
+            signature.append((path, exc.errno))
+    return tuple(signature)
+
+
 def run_cron_job(job_name, *, source="cron", wait=False):
     job_name = cron_store.validate_name(job_name)
     job = cron_store.get_job_with_schedule(job_name)
     if not job:
         raise KeyError(job_name)
+    signature = _watch_signature(job["watchPaths"])
     with cron_lock:
+        if signature and source == "cron" and cron_watch_state.get(job_name) == signature:
+            return None
         if job["overlap"] == "skip" and job_name in cron_running:
             raise Conflict(f"Cron-Job „{job_name}“ läuft bereits.")
         cron_running.add(job_name)
@@ -5688,6 +5933,9 @@ def run_cron_job(job_name, *, source="cron", wait=False):
                 with writer(p["id"]):
                     touch(p["id"])
             _record_cron_run_meta(job_name, res.get("runId"), run_ts)
+            if signature and not res["timedOut"] and res["exitCode"] == 0:
+                with cron_lock:
+                    cron_watch_state[job_name] = signature
             return res
         except Exception as exc:
             if wait:
@@ -5743,8 +5991,8 @@ def cron_tick(now=None, *, wait=False):
                     (now, name),
                 )
             try:
-                run_cron_job(name, source="cron", wait=wait)
-                fired.append(name)
+                if run_cron_job(name, source="cron", wait=wait) is not None:
+                    fired.append(name)
             except Conflict:
                 pass
     return fired
@@ -9701,6 +9949,8 @@ class Handler(BaseHTTPRequestHandler):
     def _endpoint_label(self):
         parts = urllib.parse.urlsplit(self.path).path.strip("/").split("/")
         # Log only known endpoint names, never IDs, query strings or bodies.
+        if parts == ["projects", "widgets", "run"]:
+            return "widgets"
         if parts == ["projects", "limits", "history"]:
             return "limits-history"
         action = (
@@ -9708,7 +9958,7 @@ class Handler(BaseHTTPRequestHandler):
             else parts[-1] if len(parts) in (2, 3) else "projects"
         )
         if action not in {
-            "projects", "account", "google", "mistral", "limits", "models", "history", "usage", "usage-prompt", "files", "file", "images", "secrets", "scripts", "cron", "script-runs",
+            "projects", "account", "google", "mistral", "limits", "models", "history", "usage", "usage-prompt", "files", "file", "images", "secrets", "scripts", "cron", "script-runs", "widgets",
             "download", "chat", "start", "stop", "model-options", "chats", "fork", "move", "route", "settings", "answer", "read", "later", "quota-resume", "archive", "push", "search", "title", "transcribe", "permissions",
         }:
             return "unknown"
@@ -10001,15 +10251,48 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(
                     403, {"error": "Skripte werden deklarativ über Nix verwaltet."}
                 )
+            if parts == ["projects", "widgets", "run"]:
+                if not post:
+                    return self.reply(405, {"error": "Method not allowed"})
+                wid, alias, pid = body.get("widget"), body.get("action"), body.get("project")
+                if (set(body) - {"widget", "action", "project"} or not isinstance(wid, str)
+                        or not wid.startswith("view:") or not isinstance(alias, str)
+                        or (pid is not None and not isinstance(pid, str))):
+                    return self.reply(400, {"error": "Ungültige Widget-Aktion."})
+                view = scripts_store.widget_views().get(wid[5:])
+                action = view.get("actions", {}).get(alias) if view else None
+                if not action:
+                    return self.reply(403, {"error": "Widget-Aktion nicht freigegeben."})
+                name = view["inputs"][alias]
+                p = None
+                if action.get("projectless"):
+                    if pid is not None:
+                        return self.reply(400, {"error": "Diese Aktion läuft ohne Projekt."})
+                else:
+                    p = projects().get(pid)
+                    if not p or not visible(p) or name not in (p.get("scripts") or {}):
+                        return self.reply(403, {"error": "Skript ist für dieses Projekt nicht aktiviert."})
+                try:
+                    res = execute_project_script(p, name, source="widget", widget_name=view["title"])
+                except ValueError as exc:
+                    return self.reply(400, {"error": str(exc)})
+                except KeyError:
+                    return self.reply(404, {"error": "Unbekanntes Skript."})
+                if p:
+                    with writer(pid):
+                        touch(pid)
+                return self.reply(200, res)
+            if parts == ["projects", "widgets"]:
+                if post:
+                    return self.reply(405, {"error": "Method not allowed"})
+                revision = urllib.parse.parse_qs(url.query).get("clientRevision", [""])[0]
+                return self.reply(200, list_script_widgets(revision), etag=True)
             if parts == ["projects", "cron"]:
                 if not post:
-                    return self.reply(
-                        200,
-                        {
-                            "jobs": list_cron_jobs_public(),
-                            "runs": list_script_runs(limit=50),
-                        },
-                    )
+                    data = {"jobs": list_cron_jobs_public()}
+                    if urllib.parse.parse_qs(url.query).get("jobsOnly") != ["1"]:
+                        data["runs"] = list_script_runs(limit=50)
+                    return self.reply(200, data)
                 act = body.get("action")
                 try:
                     if act == "toggle":
@@ -10031,13 +10314,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(405, {"error": "Method not allowed"})
                 qs = urllib.parse.parse_qs(url.query)
                 limit_raw = qs.get("limit", ["50"])[0]
-                if not re.fullmatch(r"\d+", limit_raw):
+                run_id = qs.get("id", [None])[0]
+                if not re.fullmatch(r"[0-9]{1,10}", limit_raw):
                     return self.reply(400, {"error": "Invalid limit"})
+                if run_id is not None and (not re.fullmatch(r"[0-9]{1,19}", run_id) or int(run_id) >= 2**63):
+                    return self.reply(400, {"error": "Invalid run id"})
                 return self.reply(
                     200,
                     list_script_runs(
                         project_id=qs.get("project", [None])[0],
-                        script_name=qs.get("script", [None])[0],
+                        script_name=qs.get("script"),
+                        source=qs.get("source", [None])[0],
+                        run_id=int(run_id) if run_id is not None else None,
+                        summary=qs.get("summary") == ["1"],
                         job_name=qs.get("job", [None])[0],
                         limit=int(limit_raw),
                     ),

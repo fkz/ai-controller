@@ -89,26 +89,33 @@ let
     journalctl = "${pkgs.systemd}/bin/journalctl";
     inherit (journalCfg) allowedUnits defaultLines maxLines maxOutputBytes timeout;
   });
-  scriptsJson = pkgs.runCommand "ai-scripts.json" {
+  # Renderers share the closure builder, but never enter the runnable script registry.
+  scriptManifest = rendering: specs: pkgs.runCommand (if rendering then "ai-widgets.json" else "ai-scripts.json") {
     nativeBuildInputs = [ pkgs.python3 ];
     passAsFile = [ "baseJson" ];
-    baseJson = builtins.toJSON (lib.mapAttrs (name: spec:
+    baseJson = builtins.toJSON (lib.mapAttrs (name: entry:
       let
+        spec = if rendering then {
+          content = entry.render;
+          target = "controller";
+          network = false;
+          sandbox = true;
+          nixDaemon = false;
+          packages = [];
+        } else entry;
         scriptFile = pkgs.writeText "ai-script-${name}" spec.content;
-        binPackages = cfg.scriptPackages ++ spec.packages;
+        binPackages = if rendering then [] else cfg.scriptPackages ++ spec.packages;
         closure = pkgs.closureInfo {
           rootPaths = [
             scriptFile
             pkgs.bash
             pkgs.coreutils
-            app
-          ] ++ lib.optional spec.network pkgs.cacert
+          ] ++ lib.optional (!rendering) app
+            ++ lib.optional spec.network pkgs.cacert
             ++ binPackages;
         };
       in {
-        inherit (spec) description target content secrets timeout
-          sandbox network nixDaemon readPaths writePaths
-          memoryMax cpuQuota tasksMax;
+        inherit (spec) content;
         pathDirs = lib.optionals (spec.target == "controller") (
           map (p: "${p}/bin") ([ pkgs.bash pkgs.coreutils ] ++ binPackages)
         );
@@ -118,8 +125,11 @@ let
           "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         closureFile = lib.optionalString (spec.target == "controller" && spec.sandbox && !spec.nixDaemon)
           "${closure}/store-paths";
-      }
-    ) cfg.scripts);
+      } // (if rendering then { inherit (entry) inputs title actions; } else {
+        inherit (spec) description target secrets timeout sandbox network
+          nixDaemon readPaths writePaths memoryMax cpuQuota tasksMax;
+      })
+    ) specs);
   } ''
     python3 - "$baseJsonPath" "$out" <<'PY'
     import json, pathlib, sys
@@ -318,12 +328,49 @@ in {
         description = "Timeout in seconds for journalctl script requests.";
       };
     };
+    widgets = lib.mkOption {
+      default = {};
+      description = "Named views over the latest JSON data from one or more controller scripts.";
+      type = with lib.types; attrsOf (submodule ({ name, ... }: {
+        options = {
+          title = lib.mkOption { type = str; default = name; };
+          inputs = lib.mkOption {
+            type = attrsOf str;
+            description = "Input aliases mapped to controller script names.";
+          };
+          actions = lib.mkOption {
+            default = {};
+            description = "Manual run buttons keyed by input alias, using existing project script permissions.";
+            type = attrsOf (submodule {
+              options = {
+                label = lib.mkOption { type = str; };
+                confirmation = lib.mkOption { type = str; };
+                projectless = lib.mkOption {
+                  type = bool;
+                  default = false;
+                  description = "Explicitly allow this action to run without a project or project script grant.";
+                };
+              };
+            });
+          };
+          render = lib.mkOption {
+            type = lines;
+            description = "Offline renderer. Reads a JSON object from stdin and writes a static HTML fragment to stdout.";
+          };
+        };
+      }));
+    };
     cronJobs = lib.mkOption {
       default = {};
       description = "Declarative recurring cron jobs executing controller-managed scripts. Scripts can optionally trigger AI chats via the built-in ai-chat CLI.";
       type = with lib.types; attrsOf (submodule {
         options = {
           description = lib.mkOption { type = str; default = ""; };
+          watchPaths = lib.mkOption {
+            type = listOf str;
+            default = [];
+            description = "Only run at scheduled times when these paths changed since the last success or after controller restart. Manual runs are unaffected.";
+          };
           schedule = lib.mkOption {
             type = str;
             description = "Standard 5-field cron expression (e.g. '*/15 * * * *') or shorthand (@hourly, @daily, @weekly, @monthly).";
@@ -420,9 +467,18 @@ in {
   config.assertions = lib.optional (cfg.enable && cfg.worker.enable) {
     assertion = cfg.projects != null && lib.all (p: p.packages == []) (lib.attrValues cfg.projects);
     message = "NixOS workers require projects and use environment.systemPackages instead of Ubuntu packages.";
+  } ++ lib.optional (cfg.enable && cfg.widgets != {}) {
+    assertion = lib.all (view: view.inputs != {}
+      && lib.all (alias: lib.hasAttr alias view.inputs) (lib.attrNames view.actions)
+      && lib.all
+      (name: (cfg.scripts.${name}.target or null) == "controller") (lib.attrValues view.inputs)
+    ) (lib.attrValues cfg.widgets);
+    message = "Each widget needs existing controller scripts as inputs and actions must refer to input aliases.";
   } ++ lib.optional (cfg.enable && cfg.cronJobs != {}) {
-    assertion = lib.all (job: lib.hasAttr job.script cfg.scripts) (lib.attrValues cfg.cronJobs);
-    message = "Every services.ai-controller.cronJobs entry must reference an existing script in services.ai-controller.scripts.";
+    assertion = lib.all (job:
+      lib.hasAttr job.script cfg.scripts && lib.all isSafeScriptPath job.watchPaths
+    ) (lib.attrValues cfg.cronJobs);
+    message = "Each ai-controller.cronJobs entry needs an existing script and safe absolute watchPaths.";
   } ++ lib.optional (cfg.enable && cfg.scripts != {}) {
     assertion = lib.all (spec:
       lib.all isSafeScriptPath (spec.readPaths ++ spec.writePaths)
@@ -554,7 +610,9 @@ in {
     } // lib.optionalAttrs (cfg.projectSecretsDir != null) {
       PROJECT_SECRETS_DIRECTORY = cfg.projectSecretsDir;
     } // lib.optionalAttrs (cfg.scripts != {}) {
-      AI_SCRIPTS = toString scriptsJson;
+      AI_SCRIPTS = toString (scriptManifest false cfg.scripts);
+    } // lib.optionalAttrs (cfg.widgets != {}) {
+      AI_WIDGETS = toString (scriptManifest true cfg.widgets);
     } // lib.optionalAttrs (cfg.cronJobs != {}) {
       AI_CRON_JOBS = toString (pkgs.writeText "cron-jobs.json" (builtins.toJSON cfg.cronJobs));
     };

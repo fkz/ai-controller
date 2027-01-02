@@ -6,7 +6,10 @@
   outputs = { self, nixpkgs }:
     let
       system = "x86_64-linux";
-      desktop = import ./clients/desktop { pkgs = nixpkgs.legacyPackages.${system}; };
+      desktop = import ./clients/desktop {
+        pkgs = nixpkgs.legacyPackages.${system};
+        revision = self.rev or "";
+      };
     in {
       nixosModules.default = import ./default.nix;
       packages.${system} = {

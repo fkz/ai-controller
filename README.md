@@ -275,7 +275,133 @@ services.ai-controller = {
 
 - **KI-Chats aus Skripten triggern (`ai-chat`)**: Bei jedem Controller-Skriptlauf stellt der Controller das Hilfsprogramm `ai-chat` im `PATH` bereit, abgesichert über einen kurzlebigen, auf diesen einzelnen Skriptlauf begrenzten Loopback-Token (`AI_TRIGGER_TOKEN`, maximal 10 Trigger pro Lauf, automatisch aus Ausgaben redigiert und nach Laufende sofort ungültig). Optionen: `--project <id>` (Standard `$AI_PROJECT_ID`), `--new-chat` (Standard) oder `--chat <id>` (z. B. `main`), `--title`, `--auth`, `--model`, `--effort`, `--permission-mode`, `--prompt <text>` sowie `--stdin` (oder direkt per Pipe). Standardmäßig startet der KI-Turn asynchron im Hintergrund; nach Abschluss erscheint der Chat wie gewohnt unter **Aufmerksamkeit** inklusive Benachrichtigung. Mit `ai-chat --list-projects` lassen sich die verfügbaren Projekte als JSON abfragen.
 - **Worker-Skripte in Cron-Jobs**: Zielt ein referenziertes Skript auf `target = "worker"`, wird ein zugeordnetes `project` benötigt. Standardmäßig bleibt `startVm = false`, sodass eine gestoppte VM nicht unerwartet kostenpflichtig gestartet wird; mit `startVm = true` startet der Controller die VM bei Bedarf automatisch.
-- **Verlauf & UI-Steuerung**: Alle Skript-Ausführungen (Cron, manuell und per Agent) werden dauerhaft in SQLite (`script_runs`, die letzten 500 Läufe) mit Zeitstempel, Auslöser, Exit-Code, Dauer, redigierter Ausgabe und direkt anklickbaren Links zu ausgelösten KI-Chats protokolliert. Unter **Einstellungen → Cron-Jobs** (`GET/POST /projects/cron`, `GET /projects/script-runs`) sowie im Bereich **Skripte** lassen sich Cron-Jobs einsehen, pausieren/aktivieren und manuell anstoßen.
+- **Einstellungen → Cron-Jobs** zeigt Zeitpläne und erlaubt Pausieren, Aktivieren und manuelles Ausführen. Ein manuell gestarteter Cron-Job erscheint als „Manuell“ mit dem Namen des Jobs.
+
+### Skriptverlauf
+
+Unter **Einstellungen → Skriptverlauf** kannst du die letzten 500 Aufrufe des Controllers nach Skript, Projekt und Herkunft filtern. Der Filter **Ohne Projekt** erfasst auch systemweite Aufrufe. Ein aufgeklappter Lauf zeigt Ausgabe, Fehler und Links zu ausgelösten Chats. Der Controller speichert die redigierte Ausgabe einmal in SQLite. Die Projektansicht enthält alle dem Projekt zugeordneten Läufe. Der Chatverlauf enthält nur die direkten Aufrufe des Agenten und der manuellen Skriptverwaltung in diesem Chat. Ein durch ein Skript ausgelöster Chat ist ein Ziel und bleibt getrennt von der Herkunft.
+
+Unter **Letzte Ausführungen** zeigt jede Kachel die jüngsten Aufrufe ihrer Skripte aus allen Projekten und Chats, einschließlich automatischer und fehlgeschlagener Läufe. Bei mehreren Eingaben kannst du nach Skript filtern. **Im Skriptverlauf öffnen** übernimmt diese Auswahl.
+
+`GET /projects/script-runs?summary=1&limit=500` liefert die Übersicht ohne Ausgabe, Argumente und ausgelöste Chats. Die Parameter `project`, `source`, `job` und `script` filtern vor dem Limit. Mehrere `script`-Parameter wählen mehrere Skripte aus. `GET /projects/script-runs?id=123` lädt den einzelnen Lauf mit seiner Ausgabe, solange er noch gespeichert ist.
+
+### Widgets aus Controller-Skripten
+
+Über das Kachelsymbol **Widgets** neben den Einstellungen öffnest du die gemeinsame Ansicht von Desktop und Android. **Anpassen** zeigt Griffe zum Ziehen, Pfeile für die Reihenfolge und Schaltflächen für Breite und Sichtbarkeit. Ausgeblendete Widgets kannst du dort wieder hinzufügen. Die Anordnung gilt pro Gerät und Controller-Adresse. Neue Quellen erscheinen automatisch.
+
+#### Daten veröffentlichen
+
+Ein Controller-Skript kann pro Lauf ein JSON-Objekt an `ai-chat --data` übergeben. Seine normale Textausgabe bleibt im Laufprotokoll. Die Datenübertragung startet keinen Chat. Der folgende Ausschnitt zeigt eine Meldung mit Testdaten. Die Umgebungsvariable ermöglicht den Betrieb mit älteren Controllern.
+
+```sh
+if [ "${AI_DATA_SUPPORTED:-}" = 1 ]; then
+  printf '%s\n' '{"revision":"abc123","changed":true}' | ai-chat --data
+fi
+```
+
+Der Controller prüft die Struktur und maskiert wie bei den Laufprotokollen bekannte Secret-Werte und den Trigger-Token. Veröffentliche nur für die Anzeige geeignete Daten. Für die JSON-Ausgabe gelten maximal 64 KiB und 32 Verschachtelungsebenen. SQLite speichert die letzte erfolgreiche Ausgabe je Skript, Cron-Job, Projekt und Quellchat unabhängig vom Laufverlauf.
+
+#### Widgets konfigurieren
+
+Ein Widget hat einen stabilen Namen, einen Titel, benannte Eingaben und einen Renderer. Mehrere Widgets dürfen dasselbe Skript verwenden. Jede Eingabe erhält die jüngste erfolgreiche JSON-Ausgabe des angegebenen Skripts über alle sichtbaren Projekte, Chats und Cron-Jobs hinweg. Verwende daher Skripte, deren Läufe dieselbe Sache beschreiben.
+
+```nix
+services.ai-controller.widgets.deployment = {
+  title = "Deployment";
+  inputs = {
+    client = "client-update";
+    server = "server-update";
+    deployment = "server-deploy-status";
+  };
+  render = "exec ${pkgs.python3}/bin/python3 ${./deployment-widget.py}";
+};
+```
+
+Der Renderer liest ein JSON-Objekt von stdin. Die Schlüssel sind die frei gewählten Namen aus `inputs`. Die Zeit ist in Unix-Sekunden angegeben. Fehlende Daten sind `null`. Wenn ein späterer Lauf fehlschlägt oder keine Daten liefert, bleibt die bisherige Ausgabe mit `stale = true` erhalten. Der Renderer kann dann einen Hinweis ausgeben und auf einen Vergleich verzichten.
+
+```json
+{
+  "client": {"data":null, "updatedAt":null, "stale":false, "status":"missing"},
+  "server": {"data":{"revision":"abc123","changed":true}, "updatedAt":1760000000, "stale":false, "status":"completed"},
+  "deployment": {"data":{"controllerRevision":"def456","phase":"building"}, "updatedAt":1760000060, "stale":false, "status":"completed"}
+}
+```
+
+Ein einfacher Renderer in `deployment-widget.py` kann die Eingaben direkt vergleichen und das Ergebnis als statisches HTML auf stdout ausgeben.
+
+```python
+import json, sys
+
+inputs = json.load(sys.stdin)
+server, active = inputs["server"], inputs["deployment"]
+published = (server["data"] or {}).get("revision")
+running = (active["data"] or {}).get("controllerRevision")
+if server["stale"] or active["stale"] or not published or not running:
+    print("<p>Kein aktueller Vergleich möglich.</p>")
+elif published == running:
+    print("<p>Die veröffentlichte Revision ist aktiv.</p>")
+else:
+    print("<p><mark>Die Revisionen weichen ab.</mark></p>")
+```
+
+Das Nix-Modul erzeugt das Manifest `AI_WIDGETS` mit einer separaten Nix-Closure je Renderer. Der Controller startet die Renderer beim Start und nach Abschluss eines ihrer Quellskripte. Die Sandbox hat keinen Netzwerkzugang, keine eingebundenen Hostdaten, keine Skript-Secrets und keinen Chat-Zugriff. Pro Aufruf gelten 5 Sekunden, 128 MiB Speicher, ein CPU-Kern und 16 Tasks. Bei einem Renderer-Fehler bleibt der letzte gültige Stand mit einem Fehlerhinweis sichtbar, solange die Quellen zugänglich bleiben.
+
+Die App lädt `GET /projects/widgets` beim Öffnen, manuell und außerhalb der Bearbeitung jede Minute. Sie erhält die geprüfte Darstellung, Zeitstempel und Chat-Links. Die Rohdaten bleiben beim Controller. Abrufe führen weder Quellskripte noch Renderer aus.
+
+#### Chat-Links und HTML
+
+Der Controller verlinkt automatisch die Chats, die ein Quellskript im selben Lauf gestartet hat. Für einen bestehenden Chat kannst du `ai-chat --data --project server --chat "$chat_id"` verwenden. Die ID steht im Feld `chatId` der JSON-Antwort eines früheren `ai-chat`-Aufrufs. Dadurch kann ein täglicher Check bei unveränderten Updates denselben Chat verlinken. Der Link öffnet den Chat ohne eine Nachricht zu senden. Sobald alles aktuell ist, veröffentliche die Daten ohne Chat-ID und ohne neuen Chat.
+
+Alternativ kann ein Skript ein einzelnes Widget direkt ausgeben, etwa mit `echo '<p>Aktuell</p>' | ai-chat --widget "Nextcloud"` bei `AI_WIDGET_SUPPORTED=1`. Pro Lauf ist genau eine Daten- oder Widget-Ausgabe möglich. Für Renderer und direkte Ausgabe gelten dieselben Grenzen.
+
+- Zulässig sind `p br strong b em i code pre mark ul ol li table thead tbody tr th td details summary` ohne Attribute. Tags außer `br` müssen geschlossen sein. Dynamische Texte vorher z. B. mit Pythons `html.escape` maskieren. Die App erzeugt nur die erlaubten Elemente und Textknoten.
+- Der Titel darf bis zu 100 Zeichen enthalten, das Fragment bis zu 32.768 Zeichen, 1.024 Elemente und 12 Ebenen. Die strukturierte Ausgabe ist auf 64 KiB begrenzt.
+
+#### Skript aus einem Widget starten
+
+Optional kann ein Widget einzelne Eingaben als manuelle Aktionen anbieten. Der Name unter `actions` muss einem Schlüssel unter `inputs` entsprechen. Für das obige Beispiel lässt sich der Server-Button so konfigurieren.
+
+```nix
+services.ai-controller.widgets.deployment.actions.server = {
+  label = "Server-Repo aktualisieren";
+  confirmation = "Die aktuelle Controller-Revision auf stable2 veröffentlichen? Die Änderung kann ein automatisches Deployment auslösen.";
+};
+```
+
+Der Renderer platziert den Button mit `<h3>Server</h3><widget-action>server</widget-action>` auf oberster Ebene. Die Konfiguration legt Skript, Beschriftung und Bestätigungstext fest. Aus dem HTML sind keine Argumente oder URLs zulässig. Mit `<widget-action-disabled>server</widget-action-disabled>` kann der Renderer denselben Button ausgegraut anzeigen, etwa wenn die gewünschte Revision bereits im Repo steht. Das betrifft nur die Widget-Ansicht und ändert keine Projektberechtigungen.
+
+Die App zeigt vor dem Start das Skript und das Projekt an. Sind mehrere sichtbare Projekte für das Skript freigeschaltet, lässt sich eines auswählen. Ohne Freigabe bleibt der Button deaktiviert. **Ausführen** sendet die Widget-ID, den Aktionsalias und das gewählte Projekt an `POST /projects/widgets/run`. Der Controller bestimmt das Skript über die Nix-Konfiguration und prüft die Projektfreigabe beim Start erneut. Er akzeptiert keine Argumente oder Chat-ID. Der Lauf erhält die Herkunft **Widget** und den Titel der Kachel, zum Beispiel „Widget · Deployment“. Das Skript erhält `AI_RUN_SOURCE=widget` und eine leere `AI_CHAT_ID`. Bestehende Einträge behalten ihre bisherige Zuordnung. Anschließend lädt die App den gespeicherten Stand neu.
+
+Nur für bewusst projektunabhängige Controller-Aktionen lässt sich `projectless = true;` in der jeweiligen Aktion setzen. Damit darf jeder angemeldete Nutzer diese Aktion nach Bestätigung ohne Projektfreigabe ausführen. Die App zeigt „Ohne Projekt“. Die Voreinstellung ist `false`. Keine der beiden Varianten erteilt Freigaben an Chat-Agenten.
+
+#### Commit des geöffneten Clients
+
+Desktop und Android geben beim Laden des Dashboards die beim Build hinterlegte Git-Revision als `clientRevision` mit. Der Controller akzeptiert dafür eine vollständige 40-stellige Commit-ID. Dieser Wert dient nur der Anzeige. Die Identität oder Berechtigungen eines Clients lassen sich daraus nicht ableiten.
+
+Renderer können dafür zusätzliche Platzhalter ausgeben. Der Controller setzt sie erst beim Abruf als Text ein. Dadurch funktioniert eine gespeicherte Kachel für Geräte mit unterschiedlichen Versionen.
+
+- `<client-revision></client-revision>` zeigt zehn Zeichen. `<client-revision>full</client-revision>` zeigt die ganze Commit-ID.
+- `<client-behind>history</client-behind>` verwendet den Eingabenamen `history`. Bei `inputs.history = "controller-history";` liefert dieses Skript ein JSON-Objekt mit dem Feld `behind`, das vollständige Commit-IDs auf die jeweilige Anzahl fehlender Commits abbildet. Der Client erhält nur seinen eigenen Wert. Fehlt die Revision, ist der Stand veraltet oder gehört die Historie zu einem anderen Lauf als die gerenderte Kachel, erscheint ein Gedankenstrich.
+- `<client-build>history</client-build>` ergibt die Buildnummer des geöffneten Clients aus dem Zähler `build` am Kopf der Historie abzüglich des Rückstands. Auf Android nutzt `<client-version><client-build>history</client-build></client-version>` die direkt beim APK-Build eingetragene Version und Buildnummer. Auf dem Desktop kombiniert die App ihre eigene Version mit dieser berechneten Nummer.
+
+Für Vergleiche können Renderer `widget-pair` mit zwei Absätzen, `widget-distance` mit einer Anzahl fehlender Commits, `widget-ref` für den Referenzstand und `widget-status` für die Kopfzeile verwenden. Sie dürfen dazu auch `h3`, `small` und `span` ausgeben. Die App zeigt Gruppen in `widget-android` oder `widget-desktop` je nach Plattform an. Beide Gruppen werden übertragen, die Auswahl dient nur der Darstellung. Für alle Elemente gilt weiterhin das Attributverbot.
+
+#### Status bei Dateiänderungen aktualisieren
+
+```nix
+services.ai-controller.cronJobs.deployment-status = {
+  schedule = "* * * * *";
+  script = "server-deploy-status";
+  watchPaths = [
+    "/var/lib/ai-controller/server-deploy.request"
+    "/run/ai-controller-deploy/status"
+  ];
+};
+```
+
+Bei gesetzten `watchPaths` prüft der Controller zu den geplanten Terminen die Dateimetadaten. Der erste Termin nach einem Neustart, ein geänderter Pfad oder eine neu angelegte bzw. gelöschte Datei löst die Prüfung aus. Bei einem Fehler bleibt die Änderung für den nächsten Termin vorgemerkt. Manuelle Starts sind jederzeit möglich. Die Dateibeobachtung erteilt dem Skript keine Leserechte. Dafür bleiben dessen `readPaths` zuständig.
+
+Im Beispiel aktualisiert nur der lesende Statuscheck die Anzeige automatisch. Die Update-Skripte laufen weiterhin ausschließlich bei regulärer Ausführung. Das Öffnen und Aktualisieren der Ansicht fragt nur gespeicherte Ergebnisse ab.
 
 ## Automatischer Stopp
 

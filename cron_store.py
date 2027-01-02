@@ -347,6 +347,7 @@ def _all_entries():
             enabled = bool(spec.get("enabled", True))
             tz_name = validate_timezone(spec.get("timezone"))
             start_vm = bool(spec.get("startVm", False))
+            watch_paths = scripts_store.validate_host_paths(spec.get("watchPaths", []), field="watchPaths")
             overlap = validate_overlap(spec.get("overlap", "skip"))
         except ValueError:
             continue
@@ -361,6 +362,7 @@ def _all_entries():
             "enabled": enabled,
             "timezone": tz_name,
             "startVm": start_vm,
+            "watchPaths": watch_paths,
             "overlap": overlap,
             "updatedAt": st.st_mtime,
             "readonly": True,
@@ -383,6 +385,7 @@ def _public_entry(entry):
         "defaultEnabled": entry["enabled"],
         "timezone": entry["timezone"],
         "startVm": entry["startVm"],
+        "watchPaths": list(entry["watchPaths"]),
         "overlap": entry["overlap"],
         "updatedAt": entry["updatedAt"],
         "readonly": True,

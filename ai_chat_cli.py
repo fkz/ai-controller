@@ -53,9 +53,18 @@ def _request(method, path, *, token, url="", socket_path="", payload=None, timeo
 def main():
     parser = argparse.ArgumentParser(
         prog="ai-chat",
-        description="Trigger an AI chat turn on the controller from a script.",
+        description="Start a chat or publish a widget from a controller script.",
     )
-    parser.add_argument(
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument(
+        "--data", action="store_true",
+        help="Publish a JSON object from stdin as this script's data for dashboard views.",
+    )
+    action.add_argument(
+        "--widget", metavar="TITLE",
+        help="Publish a static HTML fragment from stdin as this run's widget.",
+    )
+    action.add_argument(
         "--list-projects",
         action="store_true",
         help="List available project IDs as JSON.",
@@ -102,6 +111,27 @@ def main():
     if (not url and not socket_path) or not token:
         print("ai-chat: AI_TRIGGER_URL/AI_TRIGGER_SOCKET/AI_TRIGGER_TOKEN not configured.", file=sys.stderr)
         return 2
+
+    if args.data or args.widget is not None:
+        try:
+            payload = {"project": args.project, "chatId": args.chat}
+            if args.data:
+                raw = sys.stdin.buffer.read(65537)
+                if len(raw) > 65536:
+                    raise ValueError("JSON-Ausgabe ist größer als 64 KiB.")
+                payload["data"] = json.loads(raw.decode("utf-8"))
+            else:
+                payload.update(title=args.widget, html=sys.stdin.read(32769))
+            status, raw = _request(
+                "POST", "/widget", token=token, url=url, socket_path=socket_path,
+                payload=payload,
+            )
+            if 200 <= status < 300:
+                return 0
+            print("ai-chat:", raw, file=sys.stderr)
+        except Exception as exc:
+            print(f"ai-chat: {exc}", file=sys.stderr)
+        return 1
 
     if args.list_projects:
         try:
