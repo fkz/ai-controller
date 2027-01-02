@@ -23,7 +23,7 @@ const steps={
   system:'Projektsystem wird geladen',snapshot:'Basis-Snapshot wird erstellt',
   unpack:'Sicherung wird entpackt',secrets:'Secrets werden synchronisiert',connect:'Agent verbindet sich',
   session:'Sitzung wird geöffnet',working:'Agent arbeitet',thinking:'Agent denkt nach',
-  review:'Freigabe wird geprüft',tool:'Agent führt ein Werkzeug aus',answer:'Agent antwortet'
+  compacting:'Kontext wird komprimiert',review:'Freigabe wird geprüft',tool:'Agent führt ein Werkzeug aus',answer:'Agent antwortet'
 }
 function tick(){
   if(typeof document!=='undefined'&&document.hidden)return
@@ -2175,12 +2175,19 @@ function historyNodes(data,feed,opts=null){
     answerStamp=created.stampNode
     chunk=null
   }
-  let lastContext=null,pendingCompaction=null
+  let lastContext=null,pendingCompaction=null,pendingCompactionTurns=0
   for(const {event:e,time,seq} of data){
     if(e.agentSwitch||e.sessionRecovered||e.projectMove){
       lastContext=pendingCompaction=null
+      pendingCompactionTurns=0
     }
-    if(e.stopReason||e.role==='user')pendingCompaction=null
+    if(e.stopReason&&pendingCompaction){
+      pendingCompactionTurns+=1
+      if(pendingCompactionTurns>1){
+        pendingCompaction=null
+        pendingCompactionTurns=0
+      }
+    }
     if(Number.isSafeInteger(e.contextSample)){
       const used=e.contextSample
       if(pendingCompaction&&lastContext>used){
@@ -2190,6 +2197,7 @@ function historyNodes(data,feed,opts=null){
         pendingCompaction.title='Letzte Kontextmessung vor und erste nach der Komprimierung'
       }
       pendingCompaction=null
+      pendingCompactionTurns=0
       lastContext=used
       continue
     }
@@ -2202,6 +2210,7 @@ function historyNodes(data,feed,opts=null){
       nodes.push(box)
       if(pendingCompaction)lastContext=null
       pendingCompaction=label
+      pendingCompactionTurns=0
       continue
     }
     if(e.sessionUpdate==='agent_message_chunk'&&e.content?.type==='text'){

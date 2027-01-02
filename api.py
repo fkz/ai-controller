@@ -1033,6 +1033,13 @@ def sync_usage_index():
                      AND json_extract(body, '$.stopReason') IS NULL
                      AND json_extract(body, '$.vmEvent') IS NULL
                      AND json_extract(body, '$.compaction') IS NULL
+                     AND COALESCE(json_extract(body, '$.title'), '') NOT IN (
+                         'Compact conversation',
+                         'Compacting conversation history...',
+                         'Compacted conversation history',
+                         'Compaction failed'
+                     )
+                     AND COALESCE(json_extract(body, '$._meta.checkpoint_kind'), '') != 'compaction'
                 THEN NULL
                 ELSE body
             END,
@@ -1095,7 +1102,7 @@ def sync_usage_index():
                             if cs["in_turn"]:
                                 cs["turn_had_update"] = 1
                             dirty_ctx.add(key)
-                    elif update_kind in ("tool_call", "tool_call_update"):
+                    elif update_kind in ("tool_call", "tool_call_update") or usage.compaction_event_state(e) is not None:
                         cs = get_ctx(key)
                         if cs["in_turn"] and not cs["turn_has_tools"]:
                             cs["turn_has_tools"] = 1
@@ -1178,7 +1185,11 @@ def sync_usage_index():
             if key in open_prompts:
                 op = open_prompts[key]
                 update_kind = e.get("sessionUpdate")
-                if update_kind in ("tool_call", "tool_call_update"):
+                if usage.compaction_tool_state(e) is not None:
+                    if not op["compacted"]:
+                        op["compacted"] = 1
+                        op["dirty"] = True
+                elif update_kind in ("tool_call", "tool_call_update"):
                     tool_id = e.get("toolCallId") or f"anon-{seq}"
                     if tool_id not in op["tool_ids"]:
                         op["tool_ids"].add(tool_id)
@@ -3019,6 +3030,7 @@ def compact_history(p, chat_id, after=None):
         ).fetchall()
     events = []
     seen_terminal_tools = set()
+    seen_compactions = set()
     buf_kind = None
     buf_tool_id = None
     buf_parts = []
@@ -3046,9 +3058,14 @@ def compact_history(p, chat_id, after=None):
             if type(used) is not int or used < 0:
                 continue
             e = {"contextSample": used}
-        elif kind == "compaction_update" and not e.get("usageCall"):
-            if e.get("status") != "completed":
+        elif (comp_state := usage.compaction_event_state(e)) is not None:
+            if comp_state != "completed":
                 continue
+            cid_key = e.get("compactionId") or e.get("toolCallId")
+            if cid_key:
+                if cid_key in seen_compactions:
+                    continue
+                seen_compactions.add(cid_key)
             e = {"contextCompacted": True}
         elif not _is_ui_event(e):
             continue
@@ -8382,6 +8399,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
     turn_answer = []
     turn_tool_calls = set()
     turn_had_usage_update = False
+    turn_had_compaction = False
     discovered = {}
     phase(p, "connect")
     progress = time.monotonic()
@@ -8574,7 +8592,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         return True
 
     def _run_attempt(attempt):
-        nonlocal progress, user_recorded_once, recover_session, request_id, turn_had_usage_update
+        nonlocal progress, user_recorded_once, recover_session, request_id, turn_had_usage_update, turn_had_compaction
         warm_sess = None
         need_handoff = bool(
             saved_session_id
@@ -8705,7 +8723,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
         def rpc(i, method, params):
             setting_model = method == "session/set_config_option" and params.get("configId") == "model"
             send(dict(id=i, method=method, params=params))
-            nonlocal progress, turn_had_usage_update
+            nonlocal progress, turn_had_usage_update, turn_had_compaction
             cancelled = False
             while True:
                 if method == "session/prompt" and state.get("interrupt") and not cancelled:
@@ -8803,7 +8821,20 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     elif method == "session/prompt" and msg["method"] == "session/update":
                         update = msg["params"]["update"]
                         kind = update.get("sessionUpdate")
-                        if kind in ("tool_call", "tool_call_update"):
+                        comp_state = usage.compaction_event_state(update)
+                        if comp_state is not None:
+                            turn_had_compaction = True
+                            reset_thought_progress()
+                            if comp_state == "started":
+                                phase(p, "compacting", progress_ctx["plan_detail"])
+                            else:
+                                remaining_detail = current_tool_detail()
+                                phase(
+                                    p,
+                                    "tool" if progress_ctx["active_tools"] else "working",
+                                    remaining_detail or progress_ctx["plan_detail"],
+                                )
+                        elif kind in ("tool_call", "tool_call_update"):
                             turn_tool_calls.add(update.get("toolCallId") or f"anon-{len(turn_tool_calls)}")
                             reset_thought_progress()
                             tid = update.get("toolCallId")
@@ -8985,7 +9016,9 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                     (o for o in session.get("configOptions", []) if o["id"] == "model"), {}
                 )
             else:
-                capabilities = {"elicitation": {"form": {}}} if forms else {}
+                capabilities = {"session": {"compaction": {}}}
+                if forms:
+                    capabilities["elicitation"] = {"form": {}}
                 t_init0 = time.monotonic()
                 init_result = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": capabilities})
                 if auth in ("api-key", "gemini-api-key"):
@@ -9181,6 +9214,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 turn_answer.clear()
                 turn_tool_calls.clear()
                 turn_had_usage_update = False
+                turn_had_compaction = False
                 last_prompt = text or "[Bild]"
                 current_user_prompt = last_prompt
                 if switched_from is not None:
@@ -9256,6 +9290,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 if (
                     not turn_had_usage_update
                     and not turn_tool_calls
+                    and not turn_had_compaction
                     and not (isinstance(text, str) and text.strip().lower().startswith("/compact"))
                 ):
                     res_counts, res_model = usage._extract_usage_counts(result)
@@ -9323,6 +9358,7 @@ def chat(p, prompt, model=None, request_id=None, chat_id="main", forms=False, ef
                 and used_warm
                 and not turn_answer
                 and not turn_tool_calls
+                and not turn_had_compaction
                 and timing["chunks"] == 0
                 and (
                     isinstance(exc, (BrokenPipeError, OSError))

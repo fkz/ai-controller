@@ -427,6 +427,55 @@ def infer_user_purpose(e):
 _infer_user_purpose = infer_user_purpose
 
 
+def compaction_tool_state(e):
+    """Return 'started', 'completed', 'failed', or None for tool-call-encoded compactions.
+
+    Recognizes legacy Codex `CompactionReporter` tool calls and Mistral Vibe
+    compaction checkpoints / `/compact` tool calls.
+    """
+    if not isinstance(e, dict) or e.get("usageCall"):
+        return None
+    kind = e.get("sessionUpdate")
+    if kind not in ("tool_call", "tool_call_update"):
+        return None
+    meta = e.get("_meta")
+    title = e.get("title")
+    status = e.get("status")
+    is_vibe_checkpoint = isinstance(meta, dict) and meta.get("checkpoint_kind") == "compaction"
+    is_codex_tool = (
+        title == "Compact conversation"
+        and (kind == "tool_call_update" or e.get("kind") == "think")
+    )
+    is_vibe_cmd = (
+        (kind == "tool_call" and title == "Compacting conversation history...")
+        or (
+            kind == "tool_call_update"
+            and title in ("Compacted conversation history", "Compaction failed")
+        )
+    )
+    if not (is_vibe_checkpoint or is_codex_tool or is_vibe_cmd):
+        return None
+    if status == "completed":
+        return "completed"
+    if status in ("failed", "cancelled"):
+        return "failed"
+    return "started"
+
+
+def compaction_event_state(e):
+    """Return 'started', 'completed', 'failed', or None for any ACP compaction event."""
+    if not isinstance(e, dict) or e.get("usageCall"):
+        return None
+    if e.get("sessionUpdate") == "compaction_update":
+        status = e.get("status")
+        if status == "completed":
+            return "completed"
+        if status in ("failed", "cancelled"):
+            return "failed"
+        return "started"
+    return compaction_tool_state(e)
+
+
 def context_usage(events, model=None, auth=None):
     """Determine latest context-window usage for a single chat's ordered events."""
     last_model = model
@@ -462,8 +511,8 @@ def context_usage(events, model=None, auth=None):
                 if in_turn:
                     turn_had_update = True
             continue
-        if in_turn and update_kind in ("tool_call", "tool_call_update"):
-            tid = e.get("toolCallId") or f"anon-{seq}"
+        if in_turn and (update_kind in ("tool_call", "tool_call_update") or compaction_event_state(e) is not None):
+            tid = e.get("toolCallId") or e.get("compactionId") or f"anon-{seq}"
             turn_tools.add(tid)
             continue
         if "stopReason" in e and in_turn:
@@ -1410,7 +1459,9 @@ def report(
             continue
         if cid in pending:
             update_kind = e.get("sessionUpdate")
-            if update_kind in ("tool_call", "tool_call_update"):
+            if compaction_tool_state(e) is not None:
+                pending[cid]["compacted"] = True
+            elif update_kind in ("tool_call", "tool_call_update"):
                 tid = e.get("toolCallId") or f"anon-{row.get('seq', len(prompts))}"
                 pending[cid]["_toolIds"].add(tid)
                 pending[cid]["toolCalls"] = len(pending[cid]["_toolIds"])
@@ -2303,6 +2354,8 @@ def extract_prompt_tools(turn_events):
 
         update_kind = e.get("sessionUpdate")
         if update_kind in ("tool_call", "tool_call_update"):
+            if compaction_tool_state(e) is not None:
+                continue
             tid = e.get("toolCallId") or f"anon-{seq}"
             call = acp_by_id.get(tid)
             if call is None:
@@ -2537,7 +2590,11 @@ def prompt_detail(
                 stop_ts = ts
         elif opening is not None:
             uk = e.get("sessionUpdate")
-            if uk in ("compaction_update", "compaction_summary_chunk") or e.get("compaction"):
+            if (
+                uk in ("compaction_update", "compaction_summary_chunk")
+                or e.get("compaction")
+                or compaction_tool_state(e) is not None
+            ):
                 compacted = True
             if uk == "agent_message_chunk":
                 content = e.get("content")

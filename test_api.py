@@ -1285,6 +1285,7 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(future.result()["stopReason"], "end_turn")
         calls = list(map(json.loads, proc.stdin.getvalue().splitlines()))
         self.assertIn("form", calls[0]["params"]["clientCapabilities"]["elicitation"])
+        self.assertEqual(calls[0]["params"]["clientCapabilities"]["session"], {"compaction": {}})
         if asynchronous:
             self.assertEqual(calls[-1]["method"], "session/prompt")
             self.assertEqual(calls[-1]["params"]["sessionId"], "test")
@@ -1333,7 +1334,7 @@ class Lifecycle(unittest.TestCase):
             self.assertEqual(ready.call_args.args[1], "restored")
             calls = list(map(json.loads, b.stdin.getvalue().splitlines()))
             load = calls[1]
-            self.assertEqual(calls[0]["params"]["clientCapabilities"], {})
+            self.assertEqual(calls[0]["params"]["clientCapabilities"], {"session": {"compaction": {}}})
             self.assertEqual(load["method"], "session/load")
             self.assertEqual(load["params"]["sessionId"], "first")
             self.assertEqual(len(self.call("/history")), 9)
@@ -2337,6 +2338,194 @@ class Lifecycle(unittest.TestCase):
         )
         c3_rep = self.call(f"/{pid}/usage?chatId={c3['id']}")
         self.assertIsNone(c3_rep["windowUsage"])
+
+    def test_compaction_events_codex_vibe_and_dedup(self):
+        p = self.call("", {"name": "comp-demo", "auth": "chatgpt"}, 201)
+        pid = p["id"]
+        proj = api.projects()[pid]
+
+        # 1) Legacy Codex CompactionReporter tool call + regular tool call in same turn
+        api.event(proj, {"role": "user", "text": "Work", "model": "gpt-6.2-sol"}, "main")
+        api.event(proj, {"sessionUpdate": "usage_update", "used": 200_000, "size": 1_050_000}, "main")
+        api.event(proj, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "read", "status": "completed"}, "main")
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-codex",
+                "kind": "think",
+                "title": "Compact conversation",
+                "status": "in_progress",
+            },
+            "main",
+        )
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-codex",
+                "title": "Compact conversation",
+                "status": "completed",
+            },
+            "main",
+        )
+        # Duplicate completion for the same toolCallId must be deduplicated in compact history.
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-codex",
+                "title": "Compact conversation",
+                "status": "completed",
+            },
+            "main",
+        )
+        api.event(proj, {"sessionUpdate": "usage_update", "used": 40_000, "size": 1_050_000}, "main")
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {"totalTokens": 240_000, "inputTokens": 230_000, "outputTokens": 10_000},
+            },
+            "main",
+        )
+
+        # 2) Mistral Vibe auto-compaction checkpoint + /compact tool call
+        api.event(proj, {"role": "user", "text": "More work", "model": "mistral-vibe"}, "main")
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-vibe-auto",
+                "kind": "think",
+                "title": "Compacting conversation",
+                "status": "in_progress",
+                "_meta": {"checkpoint_kind": "compaction"},
+            },
+            "main",
+        )
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-vibe-auto",
+                "kind": "think",
+                "title": "Compacted conversation",
+                "status": "completed",
+                "_meta": {"checkpoint_kind": "compaction"},
+            },
+            "main",
+        )
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-vibe-cmd",
+                "kind": "other",
+                "title": "Compacting conversation history...",
+                "status": "in_progress",
+            },
+            "main",
+        )
+        api.event(
+            proj,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-vibe-cmd",
+                "title": "Compacted conversation history",
+                "status": "completed",
+            },
+            "main",
+        )
+        api.event(
+            proj,
+            {
+                "stopReason": "end_turn",
+                "usage": {"totalTokens": 60_000, "inputTokens": 55_000, "outputTokens": 5_000},
+            },
+            "main",
+        )
+
+        compact = self.call(f"/{pid}/history?chatId=main&compact=1")["events"]
+        compact_events = [row["event"] for row in compact]
+        # No compaction tool calls leak as UI tool calls; exactly 3 contextCompacted dividers appear.
+        tool_ids = [ev.get("toolCallId") for ev in compact_events if ev.get("sessionUpdate") in ("tool_call", "tool_call_update")]
+        self.assertEqual(tool_ids, ["t1"])
+        self.assertEqual(sum(1 for ev in compact_events if ev.get("contextCompacted")), 3)
+
+        rep = self.call(f"/{pid}/usage?chatId=main")
+        self.assertEqual(len(rep["prompts"]), 2)
+        self.assertEqual(rep["prompts"][0]["toolCalls"], 1)
+        self.assertTrue(rep["prompts"][0]["compacted"])
+        self.assertEqual(rep["prompts"][1]["toolCalls"], 0)
+        self.assertTrue(rep["prompts"][1]["compacted"])
+
+        detail0 = self.call(f"/{pid}/usage-prompt?chatId=main&seq={rep['prompts'][0]['seq']}")
+        self.assertTrue(detail0["compacted"])
+        self.assertEqual(detail0["toolCallsCount"], 1)
+        detail1 = self.call(f"/{pid}/usage-prompt?chatId=main&seq={rep['prompts'][1]['seq']}")
+        self.assertTrue(detail1["compacted"])
+        self.assertEqual(detail1["toolCallsCount"], 0)
+
+    def test_live_compaction_phase(self):
+        p = self.call("", {"name": "phase-comp", "auth": "chatgpt"}, 201)
+        pid = p["id"]
+        seen_phases = []
+        orig_phase = api.phase
+
+        def record_phase(proj, step, detail=None):
+            seen_phases.append(step)
+            return orig_phase(proj, step, detail)
+
+        class CompactionAdapter:
+            def __init__(self):
+                self.stdin = io.StringIO()
+                self.stdout = self._stream()
+                self.stderr = io.StringIO()
+
+            def _stream(self):
+                yield json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {}}}) + "\n"
+                yield json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1"}}) + "\n"
+                yield json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"update": {"sessionUpdate": "compaction_update", "compactionId": "c1", "status": "in_progress"}},
+                }) + "\n"
+                yield json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"update": {"sessionUpdate": "compaction_update", "compactionId": "c1", "status": "completed"}},
+                }) + "\n"
+                yield json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}) + "\n"
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        self.enterContext(patch.object(account, "access", return_value="tok"))
+        self.enterContext(patch.object(api, "phase", side_effect=record_phase))
+        with patch.object(worker, "secret", return_value="key"), \
+             patch.object(worker, "cloud", return_value={"server": {"id": 1}}), \
+             patch.object(worker, "create", return_value={"id": 1, "public_net": {"ipv4": {"ip": "localhost"}}}), \
+             patch.object(worker, "ready"), \
+             patch.object(worker, "connect", return_value=CompactionAdapter()), \
+             patch.object(worker, "backup"), \
+             patch.object(worker, "remove"), \
+             patch.object(storage, "publish", return_value={"files": {}, "path": "x"}):
+            self.call(f"/{pid}/chat", {"prompt": "hi"})
+        self.assertIn("compacting", seen_phases)
+        idx = seen_phases.index("compacting")
+        self.assertEqual(seen_phases[idx + 1], "working")
+        compact = self.call(f"/{pid}/history?chatId=main&compact=1")["events"]
+        self.assertTrue(any(row["event"].get("contextCompacted") for row in compact))
 
     def test_usage_index_incremental_parity_and_rebuild(self):
         now = api.time.time()

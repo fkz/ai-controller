@@ -61,7 +61,7 @@ final class HistoryCache {
         if (raw == null) return null;
         try {
             JSONObject obj = new JSONObject(raw);
-            if (!(obj.opt("events") instanceof JSONArray)) return null;
+            if (obj.optInt("v", 0) != 3 || !(obj.opt("events") instanceof JSONArray)) return null;
             return obj;
         } catch (Exception ignored) {
             return null;
@@ -182,7 +182,7 @@ final class HistoryCache {
         if (!changed && nextSeq == prevLastSeq) return;
         try {
             JSONObject entry = new JSONObject();
-            entry.put("v", 2);
+            entry.put("v", 3);
             entry.put("lastSeq", nextSeq);
             entry.put("events", base);
             put(context, url, projectId, chatId, entry);

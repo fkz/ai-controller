@@ -379,12 +379,16 @@ test('successful session recovery has a timestamped divider',()=>{
 
 test('compaction divider updates when the next context sample arrives',()=>{
   const rows=[{event:{contextSample:120000}},{event:{contextCompacted:true}}]
-  const render=()=>ctx.historyNodes(rows,{querySelectorAll:()=>[]})[0].children[0]
+  const render=()=>ctx.historyNodes(rows,{querySelectorAll:()=>[]}).find(n=>n.cls.includes('compaction-divider')).children[0]
   assert.equal(render().text,'↻ Kontext komprimiert')
   assert.equal(render().children.length,0)
   rows.push({event:{contextSample:18000}})
   assert.equal(render().children[0].text,'120.000 → 18.000 Tokens (≈ −85 %)')
-  rows.splice(2,0,{event:{stopReason:'end_turn'}})
+  // Still updates when compaction finishes a turn (e.g. /compact) and the next turn brings the first sample.
+  rows.splice(2,0,{event:{stopReason:'end_turn'}},{event:{role:'user',text:'weiter'}})
+  assert.equal(render().children[0].text,'120.000 → 18.000 Tokens (≈ −85 %)')
+  // Does not attach a stale sample after another full turn ends without a context measurement.
+  rows.splice(4,0,{event:{stopReason:'end_turn'}})
   assert.equal(render().children.length,0)
 })
 

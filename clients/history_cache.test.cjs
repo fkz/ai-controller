@@ -65,7 +65,7 @@ test('createHistoryCache loads from disk, applies compact deltas, persists and c
 
   // Seed disk before load.
   disk.set(key(url, 'p1', 'main'), {
-    v: 2,
+    v: 3,
     lastSeq: 5,
     events: [{ seq: 5, time: 100, event: { role: 'user', text: 'Cached' } }]
   })
@@ -100,10 +100,11 @@ test('createHistoryCache loads from disk, applies compact deltas, persists and c
   assert.deepEqual(plain(calls.at(-1)), { historyCache: 'clear' })
 })
 
-test('Android HistoryCache.mergeAndPut persists schema v2 matching history_cache.js', () => {
+test('Android HistoryCache.mergeAndPut persists schema v3 matching history_cache.js', () => {
   const javaSrc = fs.readFileSync(__dirname + '/android/HistoryCache.java', 'utf8')
-  assert.match(javaSrc, /entry\.put\("v",\s*2\)/)
-  assert.doesNotMatch(javaSrc, /entry\.put\("v",\s*1\)/)
+  assert.match(javaSrc, /entry\.put\("v",\s*3\)/)
+  assert.match(javaSrc, /optInt\("v",\s*0\)\s*!=\s*3/)
+  assert.doesNotMatch(javaSrc, /entry\.put\("v",\s*[12]\)/)
   assert.match(javaSrc, /MAX_ENTRY_BYTES\s*=\s*25\s*\*\s*1024\s*\*\s*1024/)
   assert.match(javaSrc, /MAX_BYTES\s*=\s*60L\s*\*\s*1024L\s*\*\s*1024L/)
 })
